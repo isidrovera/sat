@@ -105,7 +105,7 @@ class TicketRepuestoHistorial(models.Model):
 
     contometro_cambio = fields.Char(
         string='Contómetro al momento del cambio',
-        readonly=True,
+        readonly=False,
         help=(
             "Valor del contómetro guardado al momento del cambio.\n"
             "- tipo 'bn'    → contómetro K\n"
