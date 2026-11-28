@@ -1383,28 +1383,43 @@
         <!-- ================================================= -->
         <!-- ticket.repuesto.historial — LIST (sin cambios)     -->
         <!-- ================================================= -->
-        <record id="view_ticket_repuesto_historial_list" model="ir.ui.view">
-            <field name="name">ticket.repuesto.historial.list</field>
-            <field name="model">ticket.repuesto.historial</field>
-            <field name="arch" type="xml">
-                <list default_order="fecha_cambio desc" decoration-success="copias_duracion &gt; 50000" decoration-warning="copias_duracion &gt; 20000 and copias_duracion &lt;= 50000" decoration-danger="copias_duracion &gt; 0 and copias_duracion &lt;= 20000">
-                    <field name="equipo_id" string="Equipo"/>
-                    <field name="serie"/>
-                    <field name="cliente_id"/>
-                    <field name="subparte_id" string="Subparte / Repuesto"/>
-                    <field name="color_id" optional="show" string="Color"/>
-                    <field name="tipo_contometro" widget="badge" optional="show" string="Tipo" decoration-info="tipo_contometro == 'color'" decoration-success="tipo_contometro == 'total'" decoration-muted="tipo_contometro == 'bn'"/>
-                    <field name="cantidad"/>
-                    <field name="fecha_cambio" string="Fecha Cambio"/>
-                    <field name="contometro_cambio" string="Contómetro"/>
-                    <field name="meses_duracion" string="Meses"/>
-                    <field name="copias_duracion" string="Copias"/>
-                    <field name="tecnico_id" optional="show"/>
-                    <field name="ticket_id" optional="hide"/>
-                    <field name="pedido_id" optional="hide"/>
-                </list>
-            </field>
-        </record>
+       <record id="view_ticket_repuesto_historial_list" model="ir.ui.view">
+    <field name="name">ticket.repuesto.historial.list</field>
+    <field name="model">ticket.repuesto.historial</field>
+    <field name="arch" type="xml">
+        <list editable="bottom"
+              edit="1"
+              default_order="fecha_cambio desc"
+              decoration-success="copias_duracion &gt; 50000"
+              decoration-warning="copias_duracion &gt; 20000 and copias_duracion &lt;= 50000"
+              decoration-danger="copias_duracion &gt; 0 and copias_duracion &lt;= 20000">
+
+            <field name="equipo_id" string="Equipo"/>
+            <field name="serie"/>
+            <field name="cliente_id"/>
+            <field name="subparte_id" string="Subparte / Repuesto"/>
+            <field name="color_id" optional="show" string="Color"/>
+
+            <field name="tipo_contometro"
+                   widget="badge"
+                   optional="show"
+                   string="Tipo"
+                   decoration-info="tipo_contometro == 'color'"
+                   decoration-success="tipo_contometro == 'total'"
+                   decoration-muted="tipo_contometro == 'bn'"/>
+
+            <field name="cantidad"/>
+            <field name="fecha_cambio" string="Fecha Cambio"/>
+            <field name="contometro_cambio" string="Contómetro"/>
+            <field name="meses_duracion" string="Meses"/>
+            <field name="copias_duracion" string="Copias"/>
+            <field name="tecnico_id" optional="show"/>
+            <field name="ticket_id" optional="hide"/>
+            <field name="pedido_id" optional="hide"/>
+
+        </list>
+    </field>
+</record>
         <!-- ================================================= -->
         <!-- ticket.repuesto.historial — FORM (sin cambios)     -->
         <!-- ================================================= -->
