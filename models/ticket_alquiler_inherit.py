@@ -254,14 +254,16 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
     # VALIDACIONES
     # ============================================================
 
-    @api.constrains(
-        'agenda',
-        'responsable',
-        'tecnico_apoyo_ids',
-        'duracion_programada_horas',
-        'tipo_servicio_id',
-        'estado',
-    )
+    def _snapshot_programacion_planificador(self):
+        self.ensure_one()
+        return (
+            self.agenda,
+            self.responsable.id,
+            tuple(sorted(self.tecnico_apoyo_ids.ids)),
+            self._get_duracion_planificador_ticket(),
+            self.tipo_servicio_id,
+        )
+
     def _check_tecnicos_disponibles_planificador(self):
         """
         Valida disponibilidad y cruces para mantenimientos.
@@ -387,20 +389,29 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
                         % (tecnico.name, fecha.strftime('%d/%m/%Y'))
                     )
 
+                # El servicio completo debe caber en un intervalo continuo.
+                # Esto evita programar durante refrigerios o bloqueos parciales.
+                intervalos = disp.get('intervalos', [])
+                dentro_horario = any(
+                    hora_inicio >= inicio - 1e-9
+                    and hora_fin <= fin + 1e-9
+                    for inicio, fin in intervalos
+                )
+                if not dentro_horario:
+                    raise ValidationError(
+                        _("El técnico %s no está disponible en el horario %s - %s.")
+                        % (tecnico.name, agenda_dt.strftime('%H:%M'),
+                           fin_dt.strftime('%H:%M'))
+                    )
+
                 if disp.get('permite_asignaciones_multiples'):
                     _logger.warning(
-                        "🧭 [PLANIFICADOR VALIDACION][ASIGNACIONES_MULTIPLES] ticket=%s tecnico=%s fecha=%s: se omite validación de horario y cruces",
+                        "🧭 [PLANIFICADOR VALIDACION][ASIGNACIONES_MULTIPLES] ticket=%s tecnico=%s fecha=%s: se omite únicamente la validación de cruces",
                         rec.name,
                         tecnico.name,
                         fecha,
                     )
                     continue
-
-                if hora_inicio < disp.get('hora_inicio') or hora_fin > disp.get('hora_fin'):
-                    raise ValidationError(
-                        _("El técnico %s no está disponible en el horario %.2f - %.2f.")
-                        % (tecnico.name, hora_inicio, hora_fin)
-                    )
 
                 tickets_cruzados = self.search([
                     ('id', '!=', rec.id),
@@ -495,6 +506,7 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
         )
 
         tickets = super().create(prepared_vals_list)
+        tickets._check_tecnicos_disponibles_planificador()
 
         for ticket in tickets:
             if ticket.planificador_linea_id:
@@ -504,10 +516,40 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
         return tickets
 
     def write(self, vals):
-        if vals.get('tipo_servicio_id') == 'mantenimiento_preventivo':
-            vals.setdefault('duracion_programada_horas', 1.0)
+        vals = vals.copy()
+        # Comparar valores efectivos, no solo las claves recibidas.
+        anteriores = {
+            rec.id: (rec._snapshot_programacion_planificador(), rec.estado)
+            for rec in self
+        }
+
+        # No reiniciar una duración existente si el tipo no cambia.
+        # El onchange ya establece la duración para cambios desde el formulario.
+        if (vals.get('tipo_servicio_id') == 'mantenimiento_preventivo'
+                and 'duracion_programada_horas' not in vals):
+            cambiados = self.filtered(
+                lambda rec: rec.tipo_servicio_id != 'mantenimiento_preventivo'
+            )
+            if cambiados and cambiados != self:
+                restantes = self - cambiados
+                cambiados.write(dict(vals, duracion_programada_horas=1.0))
+                restantes.write(vals)
+                return True
+            if cambiados:
+                vals['duracion_programada_horas'] = 1.0
 
         res = super().write(vals)
+
+        if not self.env.context.get('skip_planificador_validation'):
+            validar = self.filtered(
+                lambda rec: (
+                    rec._snapshot_programacion_planificador() != anteriores[rec.id][0]
+                    or (anteriores[rec.id][1] == 'finalizado'
+                        and rec.estado != 'finalizado')
+                )
+            )
+            if validar:
+                validar._check_tecnicos_disponibles_planificador()
 
         campos_sync = {
             'agenda',
@@ -694,7 +736,7 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
 
             agenda_dt = linea._get_agenda_datetime()
 
-            rec.with_context(skip_planificador_validation=True).write({
+            rec.write({
                 'responsable': linea.tecnico_id.id,
                 'tecnico_apoyo_ids': [(6, 0, linea.tecnico_apoyo_ids.ids)],
                 'agenda': agenda_dt,

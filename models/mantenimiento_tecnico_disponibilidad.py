@@ -233,8 +233,9 @@ class MantenimientoTecnicoPerfil(models.Model):
         """Disponibilidad operativa local; conserva las claves originales.
 
         Los intervalos son la fuente de verdad para validar cada servicio.
-        El horario general y los cierres no se pueden ampliar mediante una
-        excepción individual. Los bloqueos parciales restan solo sus horas.
+        Una excepción aprobada puede ampliar el horario habitual. Los cierres
+        generales y los horarios especiales de empresa conservan prioridad.
+        Los bloqueos parciales restan solo sus horas.
         """
         self.ensure_one()
         if not fecha:
@@ -265,11 +266,28 @@ class MantenimientoTecnicoPerfil(models.Model):
                 origen = 'bloqueado' if excepcion.dia_completo else 'bloqueo_parcial'
 
         intervalos = []
+        # Una excepción individual puede ampliar el horario habitual, incluso
+        # en días sin atención regular. No puede levantar cierres generales
+        # ni alterar un evento especial de empresa (incluido su refrigerio).
+        origen_calendario = calendario.get('origen')
+        restriccion_general = (
+            bool(calendario.get('evento_id'))
+            or bool(calendario.get('feriado'))
+            or origen_calendario in (
+                'cierre_calendario', 'conflicto_horarios_especiales',
+                'horario_especial_invalido', 'horario_especial',
+            )
+        )
+        excepcion_positiva = bool(excepcion and excepcion.disponible)
+        ampliar_horario = excepcion_positiva and not restriccion_general
+
         if (self.active and self.tecnico_id.active and trabaja
-                and calendario['disponible'] and capacidad > 0
-                and 0 <= inicio < fin <= 24):
-            intervalos = self._intersectar_intervalos(
-                calendario['intervalos'], inicio, fin)
+                and capacidad > 0 and 0 <= inicio < fin <= 24):
+            if ampliar_horario:
+                intervalos = [(inicio, fin)]
+            elif calendario['disponible']:
+                intervalos = self._intersectar_intervalos(
+                    calendario['intervalos'], inicio, fin)
 
         if bloqueo:
             if bloqueo.dia_completo:
@@ -280,10 +298,10 @@ class MantenimientoTecnicoPerfil(models.Model):
             else:
                 intervalos = []
 
-        if not calendario['disponible']:
-            origen = calendario['origen']
-        elif not self.active or not self.tecnico_id.active:
+        if not self.active or not self.tecnico_id.active:
             origen = 'inactivo'
+        elif not calendario['disponible'] and not ampliar_horario:
+            origen = calendario['origen']
 
         horas = sum(b - a for a, b in intervalos)
         cupos_horarios = sum(int((b - a + 1e-9) / self.duracion_servicio_horas)
