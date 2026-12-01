@@ -999,7 +999,7 @@
                                             <div>
 
                                                 <strong
-                                                    t-esc="Math.max(0, (ev.dashboard_encuestas_requeridas || 0) - (ev.dashboard_encuestas_respondidas || 0))"/>
+                                                    t-esc="ev.dashboard_encuestas_faltantes || 0"/>
 
                                                 <span>
                                                     Faltan para el mínimo
@@ -1467,7 +1467,7 @@
                                 <select id="eval_chart_tecnico" class="form-select" t-att-value="state.chartTecnico" t-on-change="onChangeChartTecnico">
                                     <option value="todos" t-att-selected="state.chartTecnico === 'todos'">Todos los técnicos del periodo</option>
                                     <t t-foreach="state.evaluaciones" t-as="ev" t-key="ev.id">
-                                        <option t-if="ev.usuario_id" t-att-value="String(ev.usuario_id[0])" t-att-selected="state.chartTecnico === String(ev.usuario_id[0])" t-esc="getTecnicoName(ev)"/>
+                                        <option t-if="ev.usuario_id" t-att-value="(ev.usuario_id[0] + '')" t-att-selected="state.chartTecnico === (ev.usuario_id[0] + '')" t-esc="getTecnicoName(ev)"/>
                                     </t>
                                 </select>
                             </div>
