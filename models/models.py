@@ -677,10 +677,7 @@ class SatSat(models.Model):
                     record.fecha_separacion = fields.Date.today()
                     _logger.info(f"[TOKEN AUTO] Máquina ID {record.id} separada. Fecha separacion: {record.fecha_separacion}")
 
-                    # 🚨 Generar token si está en ubicación que lo requiere
-                    if record.ubicacion_id in ['segundo_local', 'covida'] and not record.location_change_token:
-                        _logger.info(f"[TOKEN AUTO] Generando token automáticamente para ID {record.id} en ubicación {record.ubicacion_id}")
-                        record.generate_location_change_token()
+                    # El token se genera después de guardar, al preparar el traslado.
 
             elif record.estado_ventas_id in ['sin_revisar', 'en_revision', 'finalizado', 'para_revision'] and not record.cliente_id:
                 _logger.debug('Cliente no asignado, disponibilidad = disponible para ID: %s', record.id)
@@ -1264,42 +1261,60 @@ class SatSat(models.Model):
             'clean_description_ids': clean_description_ids,
         }
 
-    def _sat_post_write_transportistas(self, vals):
-        """
-        Lógica existente de transporte después del write().
-        """
-        self.ensure_one()
-
+    def _sat_transport_toast(self, title, message, notification_type):
+        """Notificación visual al usuario; un fallo del bus no impide guardar."""
         try:
-            campos_relevantes = {'ubicacion_id', 'cliente_id', 'estado_ventas_id'}
-
-            if campos_relevantes.intersection(vals.keys()):
-                if self.disponibilidad_id == 'separada' and self.ubicacion_id in ['segundo_local', 'covida']:
-                    with self.env.cr.savepoint():
-                        enviado = self.enviar_mensaje_transportistas()
-                    if enviado:
-                        _logger.info("[TRANSPORTE] Notificación enviada a todos para ID %s", self.id)
-                    else:
-                        _logger.warning(
-                            "[TRANSPORTE] Uno o más transportistas no recibieron notificación para ID %s",
-                            self.id,
-                        )
-                else:
-                    _logger.info(
-                        "[TRANSPORTE] Sin notificación para ID %s "
-                        "(disp=%s, ubic=%s)",
-                        self.id,
-                        self.disponibilidad_id,
-                        self.ubicacion_id,
-                    )
-            else:
-                _logger.info(
-                    "[TRANSPORTE] Sin campos relevantes en vals, omitiendo notificación para ID %s",
-                    self.id,
+            with self.env.cr.savepoint():
+                self.env['bus.bus']._sendone(
+                    self.env.user.partner_id,
+                    'simple_notification',
+                    {
+                        'title': title,
+                        'message': message,
+                        'type': notification_type,
+                        'sticky': notification_type != 'success',
+                    },
                 )
+        except Exception:
+            _logger.exception("[TRANSPORTE] No se pudo mostrar alerta visual")
 
-        except Exception as e:
-            _logger.error("[TRANSPORTE] Error enviando mensaje: %s", e)
+    def _sat_post_write_transportistas(self, vals):
+        """Conserva las condiciones originales de notificación de transporte."""
+        self.ensure_one()
+        campos_relevantes = {'ubicacion_id', 'cliente_id', 'estado_ventas_id'}
+        if not campos_relevantes.intersection(vals.keys()):
+            return False
+        if self.disponibilidad_id != 'separada' or self.ubicacion_id not in ['segundo_local', 'covida']:
+            return False
+
+        equipo = "%s | Serie: %s" % (self.name.name or '', self.serie_id or '')
+        try:
+            with self.env.cr.savepoint():
+                enviado = self.enviar_mensaje_transportistas()
+        except Exception:
+            _logger.exception("[TRANSPORTE] Error enviando mensaje para ID %s", self.id)
+            self._sat_transport_toast(
+                "❌ Error de notificación",
+                "%s. La separación se guardó, pero no se pudo notificar a transporte." % equipo,
+                'danger',
+            )
+            return False
+
+        if enviado:
+            _logger.info("[TRANSPORTE] Notificación enviada a todos para ID %s", self.id)
+            self._sat_transport_toast(
+                "✅ Transporte notificado",
+                "%s. Se solicitó el traslado al primer piso." % equipo,
+                'success',
+            )
+        else:
+            _logger.warning("[TRANSPORTE] Envío incompleto o fallido para ID %s", self.id)
+            self._sat_transport_toast(
+                "⚠️ Notificación pendiente",
+                "%s. No se confirmó el envío a todos los transportistas." % equipo,
+                'warning',
+            )
+        return enviado
 
     def _sat_post_write_estado_notifications(
         self,
@@ -2373,6 +2388,9 @@ class SatSat(models.Model):
         """Genera un token nuevo si no existe, o si se forza regeneración."""
         import secrets
         for record in self:
+            if not isinstance(record.id, int) or record.id <= 0:
+                _logger.debug("[TOKEN AUTO] Registro virtual, omitiendo ID %s", record.id)
+                continue
             if record.location_change_token and not force:
                 _logger.info("[TOKEN AUTO] Token ya existe para ID %s, no se regenera", record.id)
                 continue
@@ -2405,13 +2423,11 @@ class SatSat(models.Model):
         base_url = self.env['ir.config_parameter'].sudo().get_param('web.base.url')
         _logger.info(f"[TOKEN] Iniciando generación de token para ID {record.id}")
 
-        # Asegurarse de que no sea un NewId
-        if isinstance(record.id, models.NewId):
-            # Buscar por serie_id como referencia
-            record = self.env['sat.sat'].sudo().search([('serie_id', '=', record.serie_id)], limit=1)
-            if not record:
-                _logger.error(f"[TOKEN] No se encontró el registro real para NewId: {record.id}")
-                return None
+        # Solo registros persistentes; no buscar ni escribir desde onchange.
+        record.ensure_one()
+        if not isinstance(record.id, int) or record.id <= 0:
+            _logger.warning("[TOKEN] Registro no guardado: %s", record.id)
+            return None
 
         # Continuar con el ID real
         if record.location_change_token:
@@ -2463,11 +2479,12 @@ class SatSat(models.Model):
     def _notify_vendedora(self):
         return {
             'warning': {
-                'title': "Notificación",
-                'message': "Estimada vendedora, ya se está notificando a transporte que traigan el equipo.",
+                'title': "🚚 Solicitud de traslado",
+                'message': "Al guardar la máquina separada, se solicitará a transporte su traslado al primer piso.",
                 'type': 'notification'
             }
         }
+
     @api.model
     def cron_evaluador_diario(self):
         _logger.debug("Iniciando cron_evaluador_diario")
@@ -2514,6 +2531,10 @@ class SatSat(models.Model):
                             registro.ubicacion_id
                         )
                         
+                        url_traslado = self.crear_url_cambio_ubicacion(registro)
+                        if not url_traslado:
+                            raise ValueError("No se pudo preparar el enlace de traslado")
+
                         mensaje = f"""*Solicitud de traslado de máquina*
 
     📦 *Detalles del equipo:*
@@ -2525,7 +2546,7 @@ class SatSat(models.Model):
 
     Para registrar el cambio de ubicación cuando llegue la máquina, 
     haga clic en el siguiente enlace:
-    {self.crear_url_cambio_ubicacion(registro)}"""
+    {url_traslado}"""
 
                         _logger.info(f"Enviando mensaje para la máquina {registro.name.name} con serie {registro.serie_id}")
 
