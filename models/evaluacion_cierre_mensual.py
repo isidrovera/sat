@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 
 from collections import defaultdict
+from math import floor
+from html import escape
 from datetime import datetime, time, timedelta
 
 import pytz
@@ -126,7 +128,7 @@ class EvaluacionCierreMensual(models.Model):
         tracking=True,
         digits=(16, 2),
         help=(
-            'Meta mensual individual definida por gerencia para cada técnico de taller con disponibilidad completa. No se divide entre técnicos ni se limita por el pool mensual.'
+            'Meta mensual referencial. Se utiliza la meta del perfil técnico cuando está configurada y se ajusta según disponibilidad y máquinas exigibles.'
         ),
     )
 
@@ -137,7 +139,7 @@ class EvaluacionCierreMensual(models.Model):
         tracking=True,
         digits=(16, 2),
         help=(
-            'Suma de las metas individuales asignadas a los técnicos de taller y mixtos. Cada técnico parte de una meta individual de 60 máquinas.'
+            'Suma de las metas individuales asignadas a los técnicos de taller y mixtos. Las metas se ajustan a la disponibilidad de máquinas y horas de cada técnico.'
         ),
     )
 
@@ -224,7 +226,7 @@ class EvaluacionCierreMensual(models.Model):
         compute='_compute_resumen',
         store=True,
         help=(
-            'Cantidad de máquinas válidas para repartir entre los técnicos. '
+            'Cantidad de máquinas válidas que limita la suma de metas de taller. '
             'Incluye backlog válido, descargas del mes y reactivaciones. '
             'No incluye máquinas con problemas, de partes ni entregadas sin revisión.'
         ),
@@ -906,6 +908,54 @@ class EvaluacionCierreMensual(models.Model):
         )
         factor_general = max(0.0, min(1.0, factor_general))
 
+        # Primera etapa: distribuir la capacidad referencial según el pool.
+        # Se conserva la meta configurada en cada perfil; la del cierre es
+        # el respaldo cuando el perfil no tiene una meta positiva.
+        pool = max(0, self.pool_total_exigible)
+        capacidad_referencial = 0.0
+        for item in datos:
+            perfil = item['perfil']
+            programadas = item['horas_programadas'] or 0.0
+            base = max(0.0, perfil.meta_base_taller or self.meta_base_taller or 60.0)
+            habilitado = perfil.tipo_operativo in ('taller', 'mixto') and programadas > 0
+            item['base_referencial'] = base if habilitado else 0.0
+            capacidad_referencial += item['base_referencial']
+
+        factor_pool = min(1.0, pool / capacidad_referencial) if capacidad_referencial else 0.0
+
+        # Trabajar en centésimas de máquina conserva la precisión de los
+        # campos existentes y evita superar el pool por redondeo.
+        liberadas = 0.0
+        fijos = []
+        for item in datos:
+            perfil = item['perfil']
+            programadas = item['horas_programadas'] or 0.0
+            taller = item['horas_taller'] or 0.0
+            factor = min(1.0, max(0.0, taller / programadas)) if programadas else 0.0
+            base_pool = item['base_referencial'] * factor_pool
+            item['base_pool'] = base_pool
+            item['factor_individual'] = factor
+            item['meta_cent'] = floor(base_pool * factor * 100 + 1e-9)
+            item['extra_cent'] = 0
+
+            if perfil.tipo_operativo == 'mixto' and programadas > 0:
+                # Solo se redistribuye capacidad perdida por servicios,
+                # no por vacaciones, capacitación o descarga de contenedores.
+                horas_base = max(0.0, programadas - (item['horas_ausencia'] or 0.0))
+                horas_servicio = min(max(0.0, item['horas_tickets'] or 0.0), horas_base)
+                liberadas += base_pool * horas_servicio / programadas
+            elif perfil.tipo_operativo == 'taller' and taller > 0 and programadas > 0:
+                fijos.append(item)
+
+        # Segunda etapa: hasta diez máquinas por técnico fijo, sin exigir
+        # más máquinas que las liberadas por servicios ni que el pool real.
+        saldo_cent = max(0, pool * 100 - sum(item['meta_cent'] for item in datos))
+        extra_total = min(saldo_cent, floor(liberadas * 100 + 1e-9), len(fijos) * 1000)
+        if fijos:
+            cuota, residuo = divmod(extra_total, len(fijos))
+            for indice, item in enumerate(fijos):
+                item['extra_cent'] = cuota + (1 if indice < residuo else 0)
+
         comandos = [(5, 0, 0)]
         suma_metas_individuales = 0.0
 
@@ -913,87 +963,46 @@ class EvaluacionCierreMensual(models.Model):
             perfil = item['perfil']
             horas_programadas = item['horas_programadas'] or 0.0
             horas_taller = item['horas_taller'] or 0.0
-
             participa = bool(
                 perfil.tipo_operativo in ('taller', 'mixto')
-                and horas_programadas > 0.0
-                and horas_taller > 0.0
+                and horas_programadas > 0.0 and horas_taller > 0.0
             )
-
-            porcentaje = (
-                horas_taller / capacidad_total * 100.0
-                if participa and capacidad_total > 0.0
-                else 0.0
-            )
-
-            factor_individual = (
-                horas_taller / horas_programadas
-                if participa and horas_programadas > 0.0
-                else 0.0
-            )
-            factor_individual = max(0.0, min(1.0, factor_individual))
-
-            meta_base_tecnico = perfil.meta_base_taller or 60.0
-
-            meta = (
-                meta_base_tecnico * factor_individual
-                if participa
-                else 0.0
-            )
+            porcentaje = horas_taller / capacidad_total * 100.0 if participa and capacidad_total else 0.0
+            meta_previa = item['meta_cent'] / 100.0
+            adicional = item['extra_cent'] / 100.0
+            meta = (item['meta_cent'] + item['extra_cent']) / 100.0
             suma_metas_individuales += meta
-
             produccion = self._get_produccion_tecnico(perfil.tecnico_id)
-            cumplimiento = produccion / meta * 100.0 if meta > 0.0 else 0.0
+            cumplimiento = produccion / meta * 100.0 if meta else 0.0
 
             motivo = []
             if perfil.tipo_operativo == 'servicios':
-                motivo.append(
-                    'No recibe meta de taller porque es técnico exclusivo de servicios. '
-                    'Su meta individual de servicios se calcula en la evaluación mensual.'
-                )
+                motivo.append('No aplica meta de taller. Se evalúa por servicios.')
             elif not participa:
-                motivo.append(
-                    'No tiene horas disponibles de taller en el periodo, por lo que '
-                    'su meta individual de taller es cero.'
-                )
+                motivo.append('Sin tiempo disponible para taller durante el mes.')
+            elif not pool:
+                motivo.append('No hubo máquinas disponibles para revisión durante el mes.')
             else:
                 motivo.append(
-                    'La meta base es individual: %.2f máquinas por técnico de taller '
-                    'con disponibilidad completa.' % (self.meta_base_taller or 60.0)
+                    'Máquinas disponibles en el mes: %s. Meta referencial: %g. '
+                    'Meta según disponibilidad de máquinas: %g.'
+                    % (pool, item['base_referencial'], round(item['base_pool'], 2))
                 )
+                motivo.append('Meta ajustada por tiempo de trabajo: %g.' % meta_previa)
+                if perfil.tipo_operativo == 'taller':
+                    motivo.append(
+                        'Máquinas adicionales por servicios de técnicos mixtos: %g.' % adicional
+                    )
                 motivo.append(
-                    'Disponibilidad individual aplicada: %.2f%% (%.2f de %.2f horas programadas).'
-                    % (factor_individual * 100.0, horas_taller, horas_programadas)
+                    'Meta final: %g máquinas. Realizadas: %s. Cumplimiento: %.2f%%.'
+                    % (meta, produccion, cumplimiento)
                 )
-                motivo.append(
-                    'Meta individual ajustada: %.2f máquinas. Producción finalizada: %s. '
-                    'Cumplimiento real: %.2f%%.' % (meta, produccion, cumplimiento)
-                )
-                motivo.append(
-                    'El pool exigible de %s máquinas es informativo y no divide ni '
-                    'reduce la meta individual.' % self.pool_total_exigible
-                )
-
-            if item['horas_ausencia']:
-                motivo.append(
-                    'Se descontaron %.2f horas por vacaciones, enfermedad, descanso médico o capacitación.'
-                    % item['horas_ausencia']
-                )
-            if item['horas_tickets']:
-                motivo.append(
-                    'Se descontaron %.2f horas por %s ticket(s) finalizado(s).'
-                    % (item['horas_tickets'], item['tickets_count'])
-                )
-            if item['horas_descarga']:
-                motivo.append(
-                    'Se descontaron %.2f horas por participación en la descarga de contenedores.'
-                    % item['horas_descarga']
-                )
-            if item['tickets_sin_retorno']:
-                motivo.append(
-                    '%s ticket(s) fueron registrados sin retorno al taller.'
-                    % item['tickets_sin_retorno']
-                )
+                if item['horas_ausencia']:
+                    motivo.append('Se consideraron las ausencias autorizadas que reducen la meta.')
+                if item['horas_tickets']:
+                    motivo.append('Se consideró el tiempo dedicado a servicios.')
+                if item['horas_descarga']:
+                    motivo.append('Se consideró el tiempo de descarga de contenedores.')
 
             comandos.append((0, 0, {
                 'perfil_id': perfil.id,
@@ -1016,7 +1025,7 @@ class EvaluacionCierreMensual(models.Model):
 
         self.write({
             'factor_disponibilidad_taller': factor_general,
-            'meta_total_taller_ajustada': suma_metas_individuales,
+            'meta_total_taller_ajustada': round(suma_metas_individuales, 2),
             'tecnico_line_ids': comandos,
         })
 
@@ -1119,102 +1128,39 @@ class EvaluacionCierreMensual(models.Model):
                 continue
 
             filas = []
-
-            for linea in rec.tecnico_line_ids.sorted(
-                key=lambda line: line.tecnico_id.name or ''
-            ):
+            for linea in rec.tecnico_line_ids.sorted(key=lambda line: line.tecnico_id.name or ''):
+                perfil = dict(linea._fields['tipo_operativo'].selection).get(linea.tipo_operativo, '')
+                aplica = linea.tipo_operativo in ('taller', 'mixto')
                 filas.append(
-                    '<tr>'
-                    '<td>%s</td>'
-                    '<td>%s</td>'
-                    '<td style="text-align:right;">%.2f</td>'
-                    '<td style="text-align:right;">%.2f</td>'
-                    '<td style="text-align:right;">%.2f</td>'
-                    '<td style="text-align:right;">%s</td>'
-                    '<td style="text-align:right;">%.2f%%</td>'
-                    '<td>%s</td>'
-                    '</tr>'
-                    % (
-                        linea.tecnico_id.name or '',
-                        dict(
-                            linea._fields['tipo_operativo'].selection
-                        ).get(linea.tipo_operativo, ''),
-                        linea.horas_taller_disponibles,
-                        linea.horas_descarga_contenedores,
-                        linea.meta_asignada,
-                        linea.produccion_finalizada,
-                        linea.porcentaje_cumplimiento,
-                        linea.motivo_calculo or '',
+                    '<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>'
+                    '<td>%s</td><td>%s</td></tr>' % (
+                        escape(linea.tecnico_id.name or ''),
+                        escape(perfil),
+                        '%g' % linea.meta_asignada if aplica else 'No aplica',
+                        linea.produccion_finalizada if aplica else '—',
+                        '%.2f%%' % (linea.produccion_finalizada / linea.meta_asignada * 100.0)
+                        if aplica and linea.meta_asignada > 0 else '—',
+                        escape(linea.motivo_calculo or ''),
                     )
                 )
 
             rec.resumen_gerencia = (
-                '<div>'
-                '<h3>Resumen del cierre mensual</h3>'
+                '<div><h3>Cierre mensual de taller</h3>'
                 '<p><strong>Periodo:</strong> %s al %s</p>'
-                '<p>'
-                '<strong>Pool exigible:</strong> %s máquinas. '
-                'Está compuesto por %s descargas del mes, %s máquinas de backlog '
-                'y %s reactivaciones. Se excluyeron %s máquinas, de las cuales '
-                '%s fueron entregadas sin una revisión finalizada registrada.'
-                '</p>'
-                '<p>'
-                '<strong>Contenedores recibidos:</strong> %s. '
-                'Las descargas ocuparon %.2f horas de operación y %.2f horas-hombre. '
-                'Este tiempo se descuenta únicamente a los técnicos registrados '
-                'como participantes, porque durante la descarga no pueden dedicarse '
-                'a la revisión y reparación de máquinas.'
-                '</p>'
-                '<p>'
-                '<strong>Meta gerencial:</strong> %.2f máquinas. '
-                'La meta total ajustada fue %.2f máquinas, con un factor de '
-                'disponibilidad de %.2f%%. La meta se limita al pool real para no '
-                'exigir producción sobre máquinas que no estuvieron disponibles.'
-                '</p>'
-                '<p>'
-                '<strong>Resultado:</strong> %s máquinas fueron finalizadas durante '
-                'el mes y %s quedaron pendientes para el siguiente periodo.'
-                '</p>'
-                '<p>'
-                '<strong>Capacidad total de taller:</strong> %.2f horas. '
-                'Cada técnico de taller parte de una meta individual de 60 máquinas. '
-                'La meta se ajusta según sus propias horas disponibles, después de '
-                'descontar ausencias que reducen meta, tickets y descargas.'
-                '</p>'
+                '<p><strong>Máquinas disponibles:</strong> %s | '
+                '<strong>Finalizadas:</strong> %s | '
+                '<strong>Pendientes:</strong> %s</p>'
+                '<p><strong>Meta total asignada:</strong> %g máquinas. '
+                '<strong>Excluidas:</strong> %s.</p>'
                 '<table class="table table-sm table-bordered">'
-                '<thead><tr>'
-                '<th>Técnico</th>'
-                '<th>Perfil</th>'
-                '<th>Horas taller</th>'
-                '<th>Horas descarga</th>'
-                '<th>Meta asignada</th>'
-                '<th>Finalizadas</th>'
-                '<th>Cumplimiento</th>'
-                '<th>Explicación</th>'
-                '</tr></thead>'
-                '<tbody>%s</tbody>'
-                '</table>'
-                '</div>'
-                % (
-                    rec.fecha_inicio.strftime('%d/%m/%Y'),
-                    rec.fecha_fin.strftime('%d/%m/%Y'),
-                    rec.pool_total_exigible,
-                    rec.maquinas_descargadas_mes,
-                    rec.maquinas_backlog_inicial,
-                    rec.maquinas_reactivadas,
-                    rec.maquinas_excluidas,
-                    rec.maquinas_entregadas_sin_revision,
-                    rec.contenedores_recibidos,
-                    rec.horas_descarga_contenedores,
-                    rec.horas_hombre_descarga_contenedores,
-                    rec.meta_base_taller,
-                    rec.meta_total_taller_ajustada,
-                    rec.factor_disponibilidad_taller * 100.0,
-                    rec.maquinas_finalizadas_mes,
-                    rec.maquinas_pendientes_cierre,
-                    rec.capacidad_total_taller_horas,
-                    ''.join(filas),
-                )
+                '<thead><tr><th>Técnico</th><th>Perfil</th><th>Meta</th>'
+                '<th>Realizadas</th><th>Cumplimiento</th><th>Motivo de la meta</th>'
+                '</tr></thead><tbody>%s</tbody></table></div>'
+                % (rec.fecha_inicio.strftime('%d/%m/%Y'),
+                   rec.fecha_fin.strftime('%d/%m/%Y'), rec.pool_total_exigible,
+                   rec.maquinas_finalizadas_mes, rec.maquinas_pendientes_cierre,
+                   rec.meta_total_taller_ajustada, rec.maquinas_excluidas,
+                   ''.join(filas))
             )
 
     # ============================================================

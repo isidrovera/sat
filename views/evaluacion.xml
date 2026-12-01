@@ -1,1218 +1,760 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <odoo>
-    <data>
-
-        <!-- ============================================================ -->
-        <!-- Acción existente para detalle diario                         -->
-        <!-- No se agrega menú.                                           -->
-        <!-- ============================================================ -->
-        <record id="action_evaluacion_personal_detalle_diario" model="ir.actions.act_window">
-            <field name="name">Análisis Diario</field>
-            <field name="res_model">evaluacion.personal.detalle.diario</field>
-            <field name="view_mode">list,form</field>
-            <field name="context">{'create': False, 'delete': False}</field>
-        </record>
-
-        <!-- ============================================================ -->
-        <!-- VISTA TREE DEL DETALLE DIARIO                                -->
-        <!-- ============================================================ -->
-        <record id="view_evaluacion_personal_detalle_diario_tree" model="ir.ui.view">
-            <field name="name">evaluacion.personal.detalle.diario.tree</field>
-            <field name="model">evaluacion.personal.detalle.diario</field>
-            <field name="arch" type="xml">
-                <list string="Análisis Diario" default_order="fecha asc" decoration-success="cumple_objetivo and es_dia_laboral" decoration-warning="porcentaje_cumplimiento &gt;= 70 and porcentaje_cumplimiento &lt; 100 and es_dia_laboral" decoration-danger="porcentaje_cumplimiento &lt; 70 and es_dia_laboral and total_trabajos &gt; 0" decoration-muted="not es_dia_laboral or total_trabajos == 0" create="0" delete="0" edit="0">
-
-                    <field name="fecha"/>
-                    <field name="dia_semana"/>
-                    <field name="numero_dia" column_invisible="1"/>
-                    <field name="es_dia_laboral" column_invisible="1"/>
-                    <field name="es_sabado" column_invisible="1"/>
-
-                    <field name="cantidad_reparaciones" string="Reparaciones" sum="Total Reparaciones"/>
-                    <field name="cantidad_tickets" string="Tickets" sum="Total Tickets"/>
-                    <field name="total_trabajos" string="Total" sum="Total General" widget="badge" decoration-success="total_trabajos &gt;= objetivo_dia" decoration-warning="total_trabajos &gt;= objetivo_dia * 0.7 and total_trabajos &lt; objetivo_dia" decoration-danger="total_trabajos &lt; objetivo_dia * 0.7 and total_trabajos &gt; 0"/>
-                    <field name="objetivo_dia" string="Objetivo"/>
-                    <!-- CORREGIDO: el campo ya está en escala 0-100; el widget
+  <data>
+    <!-- ============================================================ -->
+    <!-- Acción existente para detalle diario                         -->
+    <!-- No se agrega menú.                                           -->
+    <!-- ============================================================ -->
+    <record id="action_evaluacion_personal_detalle_diario" model="ir.actions.act_window">
+      <field name="name">Análisis Diario</field>
+      <field name="res_model">evaluacion.personal.detalle.diario</field>
+      <field name="view_mode">list,form</field>
+      <field name="context">{'create': False, 'delete': False}</field>
+    </record>
+    <!-- ============================================================ -->
+    <!-- VISTA TREE DEL DETALLE DIARIO                                -->
+    <!-- ============================================================ -->
+    <record id="view_evaluacion_personal_detalle_diario_tree" model="ir.ui.view">
+      <field name="name">evaluacion.personal.detalle.diario.tree</field>
+      <field name="model">evaluacion.personal.detalle.diario</field>
+      <field name="arch" type="xml">
+        <list string="Análisis Diario" default_order="fecha asc" decoration-success="cumple_objetivo and es_dia_laboral" decoration-warning="porcentaje_cumplimiento &gt;= 70 and porcentaje_cumplimiento &lt; 100 and es_dia_laboral" decoration-danger="porcentaje_cumplimiento &lt; 70 and es_dia_laboral and total_trabajos &gt; 0" decoration-muted="not es_dia_laboral or total_trabajos == 0" create="0" delete="0" edit="0">
+          <field name="fecha"/>
+          <field name="dia_semana"/>
+          <field name="numero_dia" column_invisible="1"/>
+          <field name="es_dia_laboral" column_invisible="1"/>
+          <field name="es_sabado" column_invisible="1"/>
+          <field name="cantidad_reparaciones" string="Reparaciones" sum="Total Reparaciones"/>
+          <field name="cantidad_tickets" string="Tickets" sum="Total Tickets"/>
+          <field name="total_trabajos" string="Total" sum="Total General" widget="badge" decoration-success="total_trabajos &gt;= objetivo_dia" decoration-warning="total_trabajos &gt;= objetivo_dia * 0.7 and total_trabajos &lt; objetivo_dia" decoration-danger="total_trabajos &lt; objetivo_dia * 0.7 and total_trabajos &gt; 0" optional="hide"/>
+          <field name="objetivo_dia" string="Objetivo" optional="hide"/>
+          <!-- CORREGIDO: el campo ya está en escala 0-100; el widget
                          percentage espera 0-1 y mostraba valores x100 -->
-                    <field name="porcentaje_cumplimiento" string="% Cumplimiento" optional="show"/>
-                    <field name="cumple_objetivo" string="Cumple" widget="boolean_toggle" optional="show"/>
-                    <field name="estado_dia" string="Estado" widget="badge" decoration-success="estado_dia == 'excelente'" decoration-info="estado_dia == 'bueno'" decoration-warning="estado_dia == 'aceptable'" decoration-danger="estado_dia == 'bajo'" decoration-muted="estado_dia == 'sin_actividad'"/>
-
-                    <!-- Campos nuevos para bono -->
-                    <field name="dia_equivalente_bono" string="Día Eq." optional="hide"/>
-                    <field name="horas_servicio_dia" string="Horas Servicio" optional="show"/>
-                    <field name="servicio_equivalente_dia" string="Serv. Eq." optional="show"/>
-                    <field name="taller_disponible_dia" string="Taller Disp." optional="show"/>
-                    <field name="ticket_sin_retorno_dia" string="Sin Retorno" optional="show"/>
-                    <field name="meta_taller_dia" string="Meta Taller" optional="show"/>
-                    <field name="meta_servicio_dia" string="Meta Servicio" optional="show"/>
-                    <field name="cumplimiento_taller_dia" string="% Taller" optional="show"/>
-                    <field name="cumplimiento_servicio_dia" string="% Servicio" optional="show"/>
-
-                    <field name="cantidad_clientes" string="Nº Clientes" optional="hide"/>
-                    <field name="clientes_atendidos" string="Clientes" optional="hide"/>
-                    <field name="modelos_trabajados" string="Modelos/Equipos" optional="hide"/>
-
-                    <button name="action_ver_reparaciones_dia" type="object" string="Ver Reparaciones" icon="fa-wrench" invisible="cantidad_reparaciones == 0" class="btn-link"/>
-                    <button name="action_ver_tickets_dia" type="object" string="Ver Tickets" icon="fa-ticket" invisible="cantidad_tickets == 0" class="btn-link"/>
-                </list>
-            </field>
-        </record>
-
-        <!-- ============================================================ -->
-        <!-- VISTA FORM DEL DETALLE DIARIO                                -->
-        <!-- ============================================================ -->
-        <record id="view_evaluacion_personal_detalle_diario_form" model="ir.ui.view">
-            <field name="name">evaluacion.personal.detalle.diario.form</field>
-            <field name="model">evaluacion.personal.detalle.diario</field>
-            <field name="arch" type="xml">
-                <form string="Detalle del Día" create="0" delete="0">
-                    <header>
-                        <field name="estado_dia" widget="statusbar"/>
-                    </header>
-                    <sheet>
-                        <div class="oe_button_box" name="button_box">
-                            <button name="action_ver_reparaciones_dia" type="object" class="oe_stat_button" icon="fa-wrench" invisible="cantidad_reparaciones == 0">
-                                <field name="cantidad_reparaciones" widget="statinfo" string="Reparaciones"/>
-                            </button>
-                            <button name="action_ver_tickets_dia" type="object" class="oe_stat_button" icon="fa-ticket" invisible="cantidad_tickets == 0">
-                                <field name="cantidad_tickets" widget="statinfo" string="Tickets"/>
-                            </button>
-                        </div>
-
-                        <div class="oe_title">
-                            <h1>
-                                <field name="dia_semana" readonly="1"/>
-                                <field name="fecha" readonly="1"/>
-                            </h1>
-                        </div>
-
-                        <group>
-                            <group string="Información del Día">
-                                <field name="evaluacion_id" readonly="1"/>
-                                <field name="usuario_id" readonly="1"/>
-                                <field name="numero_dia" readonly="1"/>
-                                <field name="es_dia_laboral" readonly="1"/>
-                                <field name="es_sabado" readonly="1"/>
-                            </group>
-                            <group string="Métricas">
-                                <field name="total_trabajos" widget="integer" readonly="1"/>
-                                <field name="objetivo_dia" readonly="1"/>
-                                <field name="porcentaje_cumplimiento" widget="percentpie" readonly="1"/>
-                                <field name="cumple_objetivo" readonly="1"/>
-                            </group>
-                        </group>
-
-                        <group>
-                            <group string="Bono / Disponibilidad">
-                                <field name="dia_equivalente_bono" readonly="1"/>
-                                <field name="horas_servicio_dia" readonly="1"/>
-                                <field name="servicio_equivalente_dia" readonly="1"/>
-                                <field name="taller_disponible_dia" readonly="1"/>
-                                <field name="ticket_sin_retorno_dia" readonly="1"/>
-                            </group>
-                            <group string="Metas del Día">
-                                <field name="meta_taller_dia" readonly="1"/>
-                                <field name="meta_servicio_dia" readonly="1"/>
-                                <field name="cumplimiento_taller_dia" readonly="1"/>
-                                <field name="cumplimiento_servicio_dia" readonly="1"/>
-                            </group>
-                        </group>
-
-                        <notebook>
-                            <page string="Clientes y Equipos" name="clientes_equipos">
-                                <group>
-                                    <field name="cantidad_clientes" readonly="1"/>
-                                    <field name="clientes_atendidos" widget="text" readonly="1"/>
-                                    <field name="modelos_trabajados" widget="text" readonly="1"/>
-                                </group>
-                            </page>
-                            <page string="Trabajos Realizados" name="trabajos">
-                                <group>
-                                    <group string="Reparaciones">
-                                        <field name="reparacion_ids" nolabel="1" mode="list" readonly="1">
-                                            <list create="0" delete="0" edit="0">
-                                                <field name="name"/>
-                                                <field name="cliente_id"/>
-                                                <field name="maquina_id"/>
-                                                <field name="serie_id"/>
-                                                <field name="create_date"/>
-                                            </list>
-                                        </field>
-                                    </group>
-                                    <group string="Tickets">
-                                        <field name="ticket_ids" nolabel="1" mode="list" readonly="1">
-                                            <list create="0" delete="0" edit="0">
-                                                <field name="name"/>
-                                                <field name="partner_id"/>
-                                                <field name="product_alquiler"/>
-                                                <field name="serie_id_r"/>
-                                                <field name="agenda"/>
-                                            </list>
-                                        </field>
-                                    </group>
-                                </group>
-                            </page>
-                        </notebook>
-                    </sheet>
-                </form>
-            </field>
-        </record>
-
-        <!-- ============================================================ -->
-        <!-- VISTA TREE PRINCIPAL                                         -->
-        <!-- ============================================================ -->
-        <record id="view_evaluacion_personal_tree" model="ir.ui.view">
-            <field name="name">evaluacion.personal.tree</field>
-            <field name="model">evaluacion.personal</field>
-            <field name="arch" type="xml">
-                <list default_order="fecha desc" decoration-success="puntaje_total_bono &gt;= 110" decoration-info="puntaje_total_bono &gt;= 100 and puntaje_total_bono &lt; 110" decoration-warning="puntaje_total_bono &gt;= 95 and puntaje_total_bono &lt; 100" decoration-danger="puntaje_total_bono &lt; 95">
-                    <header>
-                        <button name="action_enviar_reportes_masivo" string="Enviar Reportes" type="object" class="btn-primary"/>
-                    </header>
-                    <field name="name"/>
-                    <field name="fecha"/>
-                    <field name="usuario_id"/>
-                    <field name="tipo_operativo" optional="show"/>
-                    <field name="cierre_confirmado_disponible" string="Cierre confirmado" optional="show"/>
-                    <field name="cantidad_reparaciones" optional="show"/>
-                    <field name="cantidad_tickets" optional="show"/>
-                    <field name="porcentaje_produccion_total" string="% Producción" optional="show"/>
-                    <field name="reclamos_procedentes_count" string="Reclamos" optional="show"/>
-                    <field name="promedio_evaluacion_servicio" string="Eval. Servicio" optional="show"/>
-                    <field name="puntaje_total_bono" string="Resultado Bono" optional="show"/>
-                    <field name="bono_base" string="Bono Base" optional="show"/>
-                    <field name="monto_acelerador" string="Acelerador" optional="show"/>
-                    <field name="bono_final" string="Bono Final" optional="show"/>
-                    <field name="puntaje_total" widget="progressbar" optional="hide"/>
-                    <field name="nivel_desempeno" optional="hide"/>
-                    <field name="state" widget="badge" decoration-danger="state == 'borrador'" decoration-warning="state == 'en_revision'" decoration-info="state == 'aprobado'" decoration-success="state == 'enviado' or state == 'finalizado'"/>
-                </list>
-            </field>
-        </record>
-
-        <!-- ============================================================ -->
-        <!-- VISTA FORM PRINCIPAL                                         -->
-        <!-- Odoo 18: sin attrs ni states                                 -->
-        <!-- ============================================================ -->
-        <record id="view_evaluacion_personal_form" model="ir.ui.view">
-            <field name="name">evaluacion.personal.form</field>
-            <field name="model">evaluacion.personal</field>
-            <field name="arch" type="xml">
-                <form string="Evaluación Mensual de Personal">
-                    <header>
-                        <button name="action_regenerar_detalle_diario" string="Regenerar análisis diario" type="object" class="btn-secondary" confirm="¿Desea regenerar el análisis diario? Esto recalculará todos los datos."/>
-
-                        <button name="action_recalcular_bono" string="Recalcular evaluación y bono" type="object" class="btn-primary"/>
-
-                        <button name="action_duplicar_mes_anterior" string="Duplicar mes anterior" type="object" class="btn-secondary"/>
-
-                        <field name="state" widget="statusbar" statusbar_visible="borrador,en_revision,aprobado,enviado,finalizado"/>
-                    </header>
-
-                    <sheet>
-                        <!-- Campos técnicos necesarios para condiciones visuales -->
-                        <field name="cierre_confirmado_disponible" invisible="1"/>
-                        <field name="tiene_detalle_diario" invisible="1"/>
-                        <field name="aplica_acelerador" invisible="1"/>
-
-                        <div class="oe_button_box" name="button_box">
-                            <button name="ver_reparaciones" type="object" class="oe_stat_button" icon="fa-wrench">
-                                <field name="cantidad_reparaciones" widget="statinfo" string="Reparaciones"/>
-                            </button>
-
-                            <button name="ver_tickets" type="object" class="oe_stat_button" icon="fa-ticket">
-                                <field name="cantidad_tickets" widget="statinfo" string="Tickets"/>
-                            </button>
-
-                            <button name="action_ver_reclamos_bono" type="object" class="oe_stat_button" icon="fa-exclamation-triangle">
-                                <field name="reclamos_procedentes_count" widget="statinfo" string="Reclamos"/>
-                            </button>
-
-                            <button name="action_ver_evaluaciones_servicio_bono" type="object" class="oe_stat_button" icon="fa-star">
-                                <field name="evaluaciones_servicio_count" widget="statinfo" string="Encuestas"/>
-                            </button>
-
-                            <button name="action_ver_dia_detalle" type="object" class="oe_stat_button" icon="fa-calendar-check" invisible="not tiene_detalle_diario">
-                                <div class="o_field_widget o_stat_info">
-                                    <span class="o_stat_value">
-                                        <field name="total_dias_trabajados"/>
-                                    </span>
-                                    <span class="o_stat_text">Días trabajados</span>
-                                </div>
-                            </button>
-
-                            <button name="action_ver_dia_detalle" type="object" class="oe_stat_button" icon="fa-chart-line" context="{'search_default_evaluacion_id': id}" invisible="not tiene_detalle_diario">
-                                <div class="o_field_widget o_stat_info">
-                                    <span class="o_stat_value">Ver</span>
-                                    <span class="o_stat_text">Análisis diario</span>
-                                </div>
-                            </button>
-                        </div>
-
-                        <div class="oe_title">
-                            <label for="name"/>
-                            <h1>
-                                <field name="name" readonly="1"/>
-                            </h1>
-                        </div>
-
-                        <!-- ================================================= -->
-                        <!-- ALERTAS PRINCIPALES                                -->
-                        <!-- ================================================= -->
-
-                        <div class="alert alert-danger" role="alert" invisible="tipo_operativo == 'servicios' or cierre_confirmado_disponible">
-                            <strong>Evaluación pendiente de cierre mensual.</strong>
-                            <br/>
-                            Para técnicos de taller o mixtos debe existir un cierre mensual
-                            confirmado con una meta asignada. Mientras falte el cierre,
-                            la evaluación no debe aprobarse ni generar bono.
-                            <br/>
-                            <field name="mensaje_cierre_mensual" readonly="1" nolabel="1"/>
-                        </div>
-
-                        <div class="alert alert-success" role="alert" invisible="tipo_operativo == 'servicios' or not cierre_confirmado_disponible">
-                            <strong>Meta de taller tomada de un cierre mensual confirmado.</strong>
-                            <br/>
-                            <field name="mensaje_cierre_mensual" readonly="1" nolabel="1"/>
-                        </div>
-
-                        <div class="alert alert-success" role="alert" invisible="bono_final == 0">
-                            <strong>Bono calculado:</strong>
-                            S/ <field name="bono_final" readonly="1"/>
-                            <span invisible="not aplica_acelerador">
-                                — incluye acelerador.
-                            </span>
-                        </div>
-
-                        <div class="alert alert-warning" role="alert" invisible="bono_final != 0">
-                            <strong>Sin bono.</strong>
-                            Revise el resultado, el cierre mensual, reclamos, encuestas,
-                            asistencia y demás motivos explicados en el resumen gerencial.
-                        </div>
-
-                        <group>
-                            <group string="Datos generales">
-                                <field name="usuario_id"/>
-                                <field name="evaluador_id"/>
-                                <field name="fecha"/>
-                                <field name="mes" readonly="1"/>
-                                <field name="anio" readonly="1"/>
-                                <field name="tipo_operativo" widget="badge" decoration-info="tipo_operativo == 'taller'" decoration-success="tipo_operativo == 'servicios'" decoration-warning="tipo_operativo == 'mixto'"/>
-                            </group>
-
-                            <group string="Resultado mensual">
-                                <field name="puntaje_total_bono" string="Resultado total" readonly="1"/>
-                                <field name="bono_base" readonly="1"/>
-                                <field name="monto_acelerador" readonly="1"/>
-                                <field name="bono_final" readonly="1"/>
-                                <field name="nivel_desempeno" readonly="1"/>
-                                <field name="dias_evaluados" readonly="1"/>
-                            </group>
-                        </group>
-
-                        <notebook>
-
-                            <!-- ================================================= -->
-                            <!-- RESUMEN GERENCIAL                                  -->
-                            <!-- ================================================= -->
-                            <page string="Resumen Gerencial" name="resumen_gerencial">
-
-                                <div class="alert alert-primary border-0 shadow-sm mb-3" role="alert">
-                                    <div class="d-flex align-items-start gap-3">
-                                        <i class="fa fa-chart-line fa-2x mt-1"/>
-                                        <div>
-                                            <h4 class="mb-1">Resumen ejecutivo de la evaluación</h4>
-                                            <p class="mb-0">
-                                                Esta sección explica de forma simple cómo se calculó la meta,
-                                                qué factores afectaron el resultado y por qué corresponde o no
-                                                el bono mensual del técnico.
-                                            </p>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <div class="row g-3 mb-3">
-                                    <div class="col-12 col-md-6 col-xl-3">
-                                        <div class="card h-100 border-0 shadow-sm">
-                                            <div class="card-body">
-                                                <div class="d-flex justify-content-between align-items-start">
-                                                    <div>
-                                                        <div class="text-muted text-uppercase small fw-bold">Resultado del mes</div>
-                                                        <h2 class="mb-0 mt-2">
-                                                            <field name="puntaje_total_bono" readonly="1"/>%
-                                                        </h2>
-                                                        <div class="small text-muted mt-1">Resultado máximo: 120%</div>
-                                                    </div>
-                                                    <span class="badge rounded-pill text-bg-primary">
-                                                        <i class="fa fa-chart-pie"/>
-                                                    </span>
-                                                </div>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div class="col-12 col-md-6 col-xl-3">
-                                        <div class="card h-100 border-0 shadow-sm">
-                                            <div class="card-body">
-                                                <div class="d-flex justify-content-between align-items-start">
-                                                    <div>
-                                                        <div class="text-muted text-uppercase small fw-bold">Bono calculado</div>
-                                                        <h2 class="mb-0 mt-2 text-success">
-                                                            S/ <field name="bono_final" readonly="1"/>
-                                                        </h2>
-                                                        <div class="small text-muted mt-1">
-                                                            <span invisible="not aplica_acelerador">Incluye acelerador</span>
-                                                            <span invisible="aplica_acelerador">Sin acelerador</span>
-                                                        </div>
-                                                    </div>
-                                                    <span class="badge rounded-pill text-bg-success">
-                                                        <i class="fa fa-money"/>
-                                                    </span>
-                                                </div>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div class="col-12 col-md-6 col-xl-3">
-                                        <div class="card h-100 border-0 shadow-sm">
-                                            <div class="card-body">
-                                                <div class="d-flex justify-content-between align-items-start">
-                                                    <div>
-                                                        <div class="text-muted text-uppercase small fw-bold">Producción</div>
-                                                        <h2 class="mb-0 mt-2">
-                                                            <field name="porcentaje_produccion_total" readonly="1"/>%
-                                                        </h2>
-                                                        <div class="small text-muted mt-1">
-                                                            <field name="reparaciones_validas_bono" readonly="1"/> reparaciones ·
-                                                            <field name="tickets_validos_bono" readonly="1"/> servicios
-                                                        </div>
-                                                    </div>
-                                                    <span class="badge rounded-pill text-bg-info">
-                                                        <i class="fa fa-gears"/>
-                                                    </span>
-                                                </div>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div class="col-12 col-md-6 col-xl-3">
-                                        <div class="card h-100 border-0 shadow-sm">
-                                            <div class="card-body">
-                                                <div class="d-flex justify-content-between align-items-start">
-                                                    <div>
-                                                        <div class="text-muted text-uppercase small fw-bold">Alertas</div>
-                                                        <h2 class="mb-0 mt-2 text-danger">
-                                                            <field name="reclamos_procedentes_count" readonly="1"/>
-                                                        </h2>
-                                                        <div class="small text-muted mt-1">
-                                                            Reclamos · <field name="evaluaciones_criticas_count" readonly="1"/> encuestas críticas ·
-                                                            <field name="faltas_injustificadas_equivalentes" readonly="1"/> faltas
-                                                        </div>
-                                                    </div>
-                                                    <span class="badge rounded-pill text-bg-danger">
-                                                        <i class="fa fa-triangle-exclamation"/>
-                                                    </span>
-                                                </div>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <div class="card border-0 shadow-sm mb-3">
-                                    <div class="card-header bg-light">
-                                        <h5 class="mb-0"><i class="fa fa-bullseye me-2"/>Origen de la meta de producción</h5>
-                                    </div>
-                                    <div class="card-body">
-                                        <div class="alert alert-danger mb-3" role="alert" invisible="tipo_operativo == 'servicios' or cierre_confirmado_disponible">
-                                            <strong>No existe un cierre mensual confirmado.</strong>
-                                            La evaluación de taller o mixto no debe aprobarse hasta que exista una meta válida.
-                                            <br/>
-                                            <field name="mensaje_cierre_mensual" readonly="1" nolabel="1"/>
-                                        </div>
-
-                                        <div class="alert alert-success mb-3" role="alert" invisible="tipo_operativo == 'servicios' or not cierre_confirmado_disponible">
-                                            <strong>Meta validada.</strong>
-                                            La meta fue tomada de un cierre mensual confirmado y congelado para gerencia.
-                                            <br/>
-                                            <field name="mensaje_cierre_mensual" readonly="1" nolabel="1"/>
-                                        </div>
-
-                                        <group>
-                                            <group string="Datos del cierre">
-                                                <field name="cierre_mensual_id" string="Cierre aplicado" readonly="1" invisible="tipo_operativo == 'servicios'"/>
-                                                <field name="cierre_tecnico_line_id" string="Detalle del técnico" readonly="1" invisible="tipo_operativo == 'servicios'"/>
-                                                <field name="pool_total_exigible_cierre" string="Máquinas exigibles del mes" readonly="1" invisible="tipo_operativo == 'servicios'"/>
-                                                <field name="cierre_confirmado_disponible" string="Cierre confirmado" readonly="1" invisible="tipo_operativo == 'servicios'"/>
-                                            </group>
-
-                                            <group string="Meta individual">
-                                                <field name="meta_taller_ajustada" string="Meta asignada al técnico" readonly="1" invisible="tipo_operativo == 'servicios'"/>
-                                                <field name="horas_taller_disponibles_cierre" string="Horas disponibles de taller" readonly="1" invisible="tipo_operativo == 'servicios'"/>
-                                                <field name="porcentaje_participacion_pool" string="Participación en el pool (%)" readonly="1" invisible="tipo_operativo == 'servicios'"/>
-                                                <field name="reparaciones_validas_bono" string="Producción finalizada" readonly="1" invisible="tipo_operativo == 'servicios'"/>
-                                            </group>
-                                        </group>
-
-                                        <div class="alert alert-light border mb-0" invisible="tipo_operativo == 'servicios'">
-                                            <h6 class="mb-2"><i class="fa fa-circle-info me-2"/>¿Por qué recibió esta meta?</h6>
-                                            <field name="explicacion_meta_gerencia" readonly="1" nolabel="1" placeholder="El cierre mensual todavía no tiene explicación para este técnico."/>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <div class="card border-0 shadow-sm mb-3">
-                                    <div class="card-header bg-light">
-                                        <h5 class="mb-0"><i class="fa fa-calculator me-2"/>Cómo se forma el resultado</h5>
-                                    </div>
-                                    <div class="card-body">
-                                        <div class="row g-3">
-                                            <div class="col-12 col-md-6">
-                                                <div class="border rounded p-3 h-100">
-                                                    <div class="d-flex justify-content-between align-items-center mb-2">
-                                                        <strong>1. Producción</strong>
-                                                        <span class="badge text-bg-primary">50%</span>
-                                                    </div>
-                                                    <field name="puntaje_produccion_bono" readonly="1" nolabel="1"/>
-                                                    <div class="small text-muted mt-2">
-                                                        Mide el cumplimiento de la meta operativa mensual.
-                                                    </div>
-                                                </div>
-                                            </div>
-
-                                            <div class="col-12 col-md-6">
-                                                <div class="border rounded p-3 h-100">
-                                                    <div class="d-flex justify-content-between align-items-center mb-2">
-                                                        <strong>2. Calidad</strong>
-                                                        <span class="badge text-bg-success">25%</span>
-                                                    </div>
-                                                    <field name="puntaje_calidad_bono" readonly="1" nolabel="1"/>
-                                                    <div class="small text-muted mt-2">
-                                                        Considera reclamos procedentes y evaluaciones del cliente.
-                                                    </div>
-                                                </div>
-                                            </div>
-
-                                            <div class="col-12 col-md-6">
-                                                <div class="border rounded p-3 h-100">
-                                                    <div class="d-flex justify-content-between align-items-center mb-2">
-                                                        <strong>3. Asistencia</strong>
-                                                        <span class="badge text-bg-warning">15%</span>
-                                                    </div>
-                                                    <field name="puntaje_asistencia_bono" readonly="1" nolabel="1"/>
-                                                    <div class="small text-muted mt-2">
-                                                        Penaliza únicamente las faltas injustificadas.
-                                                    </div>
-                                                </div>
-                                            </div>
-
-                                            <div class="col-12 col-md-6">
-                                                <div class="border rounded p-3 h-100">
-                                                    <div class="d-flex justify-content-between align-items-center mb-2">
-                                                        <strong>4. Apoyo y trabajo en equipo</strong>
-                                                        <span class="badge text-bg-secondary">10%</span>
-                                                    </div>
-                                                    <field name="puntaje_apoyo_bono" readonly="1" nolabel="1"/>
-                                                    <div class="small text-muted mt-2">
-                                                        Valora colaboración, orden y apoyo al equipo.
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        </div>
-
-                                        <div class="row g-3 mt-1">
-                                            <div class="col-12 col-md-6">
-                                                <div class="alert alert-info mb-0">
-                                                    <strong>Extra por sobreproducción:</strong>
-                                                    <field name="bono_extra_sobreproduccion" readonly="1"/>
-                                                </div>
-                                            </div>
-                                            <div class="col-12 col-md-6">
-                                                <div class="alert alert-dark mb-0">
-                                                    <strong>Resultado total:</strong>
-                                                    <field name="puntaje_total_bono" readonly="1"/>%
-                                                </div>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <div class="card border-0 shadow-sm mb-3">
-                                    <div class="card-header bg-light">
-                                        <h5 class="mb-0"><i class="fa fa-file-lines me-2"/>Explicación automática del mes</h5>
-                                    </div>
-                                    <div class="card-body">
-                                        <field name="motivo_bono" readonly="1" nolabel="1" widget="text"/>
-                                    </div>
-                                </div>
-
-                                <div class="row g-3">
-                                    <div class="col-12 col-xl-6">
-                                        <div class="card h-100 border-0 shadow-sm">
-                                            <div class="card-header bg-primary text-white">
-                                                <h5 class="mb-0"><i class="fa fa-gears me-2"/>1. Producción — 50%</h5>
-                                            </div>
-                                            <div class="card-body">
-                                                <p>
-                                                    La producción tiene el mayor peso porque representa el cumplimiento
-                                                    directo del trabajo operativo del mes.
-                                                </p>
-                                                <ul class="mb-3">
-                                                    <li>La meta base mensual del taller definida por gerencia es de <strong>60 máquinas</strong>.</li>
-                                                    <li>La meta final se ajusta según el pool real y las horas disponibles de cada técnico.</li>
-                                                    <li>Se consideran máquinas descargadas, backlog válido y reactivaciones.</li>
-                                                    <li>Se excluyen máquinas de partes, con problemas y entregadas sin una reparación finalizada.</li>
-                                                    <li>Los servicios, ausencias válidas y descargas de contenedores reducen la disponibilidad del técnico que participó.</li>
-                                                    <li>La producción cuenta en el mes de la fecha real de finalización.</li>
-                                                </ul>
-                                                <div class="alert alert-primary mb-0">
-                                                    <strong>¿Por qué 50%?</strong>
-                                                    Porque gerencia elevó la meta base del taller de 50 a 60 máquinas y
-                                                    la producción es el indicador principal del cumplimiento operativo.
-                                                </div>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div class="col-12 col-xl-6">
-                                        <div class="card h-100 border-0 shadow-sm">
-                                            <div class="card-header bg-success text-white">
-                                                <h5 class="mb-0"><i class="fa fa-shield me-2"/>2. Calidad — 25%</h5>
-                                            </div>
-                                            <div class="card-body">
-                                                <p>
-                                                    La calidad evita que el aumento de producción se logre a costa de
-                                                    errores, reclamos o una mala atención al cliente.
-                                                </p>
-                                                <p class="mb-2"><strong>Penalidad por reclamos procedentes:</strong></p>
-                                                <ul class="mb-3">
-                                                    <li>1 reclamo: −5 puntos.</li>
-                                                    <li>2 reclamos: −15 puntos acumulados.</li>
-                                                    <li>3 reclamos: −30 puntos acumulados.</li>
-                                                    <li>4 reclamos: −50 puntos acumulados.</li>
-                                                    <li>5 o más reclamos: el bono queda bloqueado.</li>
-                                                </ul>
-                                                <div class="alert alert-success mb-0">
-                                                    <strong>¿Por qué 25%?</strong>
-                                                    Mantiene un peso importante para proteger la calidad, aunque producción
-                                                    pasa a ser el indicador principal con 50%.
-                                                </div>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div class="col-12 col-xl-6">
-                                        <div class="card h-100 border-0 shadow-sm">
-                                            <div class="card-header bg-info text-white">
-                                                <h5 class="mb-0"><i class="fa fa-star me-2"/>Encuestas de servicio</h5>
-                                            </div>
-                                            <div class="card-body">
-                                                <ul class="mb-3">
-                                                    <li>Solo se exigen cuando existen tickets finalizados en el mes.</li>
-                                                    <li>La cantidad requerida es el mínimo entre los tickets finalizados y 5.</li>
-                                                    <li>Solo cuentan evaluaciones completadas y respondidas.</li>
-                                                    <li>Una evaluación puede cubrir varios tickets.</li>
-                                                    <li>Una encuesta menor a 70% resta 10 puntos de calidad.</li>
-                                                    <li>Cada ticket obligatorio sin evaluación respondida resta 5 puntos.</li>
-                                                </ul>
-                                                <div class="alert alert-info mb-0">
-                                                    Una encuesta crítica cubre el ticket, por lo tanto no se penaliza además
-                                                    como encuesta faltante.
-                                                </div>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div class="col-12 col-xl-6">
-                                        <div class="card h-100 border-0 shadow-sm">
-                                            <div class="card-header bg-secondary text-white">
-                                                <h5 class="mb-0"><i class="fa fa-users me-2"/>3. Asistencia y 4. Apoyo</h5>
-                                            </div>
-                                            <div class="card-body">
-                                                <p class="mb-2"><strong>Asistencia — 15%</strong></p>
-                                                <ul>
-                                                    <li>La falta injustificada afecta asistencia, pero no reduce la meta.</li>
-                                                    <li>Los permisos personales tampoco reducen la meta.</li>
-                                                    <li>Vacaciones, enfermedad, descanso médico y capacitación sí reducen disponibilidad.</li>
-                                                </ul>
-                                                <p class="mb-2"><strong>Apoyo y trabajo en equipo — 10%</strong></p>
-                                                <ul class="mb-0">
-                                                    <li>Se califica por el responsable del área.</li>
-                                                    <li>Considera colaboración, orden, comunicación y apoyo a compañeros.</li>
-                                                </ul>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <div class="card border-0 shadow-sm mt-3">
-                                    <div class="card-header bg-dark text-white">
-                                        <h5 class="mb-0"><i class="fa fa-coins me-2"/>Escala del bono</h5>
-                                    </div>
-                                    <div class="card-body">
-                                        <div class="table-responsive">
-                                            <table class="table table-hover align-middle mb-2">
-                                                <thead>
-                                                    <tr>
-                                                        <th>Resultado final</th>
-                                                        <th>Bono base</th>
-                                                        <th>Interpretación</th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody>
-                                                    <tr>
-                                                        <td><span class="badge text-bg-danger">Menos de 95%</span></td>
-                                                        <td>S/ 0</td>
-                                                        <td>No alcanza el nivel mínimo requerido.</td>
-                                                    </tr>
-                                                    <tr>
-                                                        <td><span class="badge text-bg-warning">95% a 99.99%</span></td>
-                                                        <td>S/ 150</td>
-                                                        <td>Cumplimiento cercano a la meta.</td>
-                                                    </tr>
-                                                    <tr>
-                                                        <td><span class="badge text-bg-info">100% a 109.99%</span></td>
-                                                        <td>S/ 250</td>
-                                                        <td>Cumple la meta mensual.</td>
-                                                    </tr>
-                                                    <tr>
-                                                        <td><span class="badge text-bg-success">110% a 120%</span></td>
-                                                        <td>S/ 350</td>
-                                                        <td>Supera la meta mensual.</td>
-                                                    </tr>
-                                                </tbody>
-                                            </table>
-                                        </div>
-                                        <div class="alert alert-warning mb-0">
-                                            <strong>Acelerador de S/ 100:</strong>
-                                            requiere el resultado mínimo definido, encuestas completas, cero reclamos
-                                            procedentes, cero encuestas críticas y cero faltas injustificadas.
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <div class="alert alert-secondary mt-3" role="alert">
-                                    <strong>Importante:</strong>
-                                    la pestaña “Métricas Objetivas” conserva el sistema anterior únicamente como referencia.
-                                    No reemplaza la meta del cierre mensual ni el cálculo actual del bono.
-                                </div>
-                            </page>
-
-                            <!-- ================================================= -->
-                            <!-- BONO MENSUAL                                       -->
-                            <!-- ================================================= -->
-                            <page string="Bono Mensual" name="bono_mensual">
-                                <group>
-                                    <group string="Perfil aplicado">
-                                        <field name="tipo_operativo" widget="badge" decoration-info="tipo_operativo == 'taller'" decoration-success="tipo_operativo == 'servicios'" decoration-warning="tipo_operativo == 'mixto'"/>
-                                        <field name="meta_base_taller"/>
-                                        <field name="meta_base_servicios"/>
-                                    </group>
-
-                                    <group string="Escala y monto">
-                                        <field name="puntaje_total_bono" readonly="1"/>
-                                        <field name="bono_base" readonly="1"/>
-                                        <field name="aplica_acelerador" readonly="1"/>
-                                        <field name="monto_acelerador" readonly="1"/>
-                                        <field name="bono_final" readonly="1"/>
-                                    </group>
-                                </group>
-
-                                <group string="Ponderación">
-                                    <group>
-                                        <field name="puntaje_produccion_bono" readonly="1"/>
-                                        <field name="puntaje_calidad_bono" readonly="1"/>
-                                    </group>
-                                    <group>
-                                        <field name="puntaje_asistencia_bono" readonly="1"/>
-                                        <field name="puntaje_apoyo_bono" readonly="1"/>
-                                        <field name="bono_extra_sobreproduccion" readonly="1"/>
-                                    </group>
-                                </group>
-
-                                <group string="Motivo completo del resultado">
-                                    <field name="motivo_bono" readonly="1" nolabel="1" widget="text"/>
-                                </group>
-                            </page>
-
-                            <!-- ================================================= -->
-                            <!-- PRODUCCIÓN Y CIERRE                                -->
-                            <!-- ================================================= -->
-                            <page string="Producción y Cierre" name="produccion_ajustada">
-
-                                <div class="alert alert-danger" role="alert" invisible="tipo_operativo == 'servicios' or cierre_confirmado_disponible">
-                                    <strong>No existe cierre mensual confirmado para este técnico y periodo.</strong>
+          <field name="porcentaje_cumplimiento" string="% Cumplimiento" optional="hide"/>
+          <field name="cumple_objetivo" string="Cumple" widget="boolean_toggle" optional="hide"/>
+          <field name="estado_dia" string="Estado" widget="badge" decoration-success="estado_dia == 'excelente'" decoration-info="estado_dia == 'bueno'" decoration-warning="estado_dia == 'aceptable'" decoration-danger="estado_dia == 'bajo'" decoration-muted="estado_dia == 'sin_actividad'"/>
+          <!-- Campos nuevos para bono -->
+          <field name="dia_equivalente_bono" string="Día Eq." optional="hide"/>
+          <field name="horas_servicio_dia" string="Horas Servicio" optional="show"/>
+          <field name="servicio_equivalente_dia" string="Serv. Eq." optional="show"/>
+          <field name="taller_disponible_dia" string="Taller Disp." optional="show"/>
+          <field name="ticket_sin_retorno_dia" string="Sin Retorno" optional="show"/>
+          <field name="meta_taller_dia" string="Meta Taller" optional="show"/>
+          <field name="meta_servicio_dia" string="Meta Servicio" optional="show"/>
+          <field name="cumplimiento_taller_dia" string="% Taller" optional="show"/>
+          <field name="cumplimiento_servicio_dia" string="% Servicio" optional="show"/>
+          <field name="cantidad_clientes" string="Nº Clientes" optional="hide"/>
+          <field name="clientes_atendidos" string="Clientes" optional="hide"/>
+          <field name="modelos_trabajados" string="Modelos/Equipos" optional="hide"/>
+          <button name="action_ver_reparaciones_dia" type="object" string="Ver Reparaciones" icon="fa-wrench" invisible="cantidad_reparaciones == 0" class="btn-link"/>
+          <button name="action_ver_tickets_dia" type="object" string="Ver Tickets" icon="fa-ticket" invisible="cantidad_tickets == 0" class="btn-link"/>
+        </list>
+      </field>
+    </record>
+    <!-- ============================================================ -->
+    <!-- VISTA FORM DEL DETALLE DIARIO                                -->
+    <!-- ============================================================ -->
+    <record id="view_evaluacion_personal_detalle_diario_form" model="ir.ui.view">
+      <field name="name">evaluacion.personal.detalle.diario.form</field>
+      <field name="model">evaluacion.personal.detalle.diario</field>
+      <field name="arch" type="xml">
+        <form string="Detalle del Día" create="0" delete="0">
+          <header>
+            <field name="estado_dia" widget="statusbar"/>
+          </header>
+          <sheet>
+            <div class="oe_button_box" name="button_box">
+              <button name="action_ver_reparaciones_dia" type="object" class="oe_stat_button" icon="fa-wrench" invisible="cantidad_reparaciones == 0">
+                <field name="cantidad_reparaciones" widget="statinfo" string="Reparaciones"/>
+              </button>
+              <button name="action_ver_tickets_dia" type="object" class="oe_stat_button" icon="fa-ticket" invisible="cantidad_tickets == 0">
+                <field name="cantidad_tickets" widget="statinfo" string="Tickets"/>
+              </button>
+            </div>
+            <div class="oe_title">
+              <h1>
+                <field name="dia_semana" readonly="1"/>
+                <field name="fecha" readonly="1"/>
+              </h1>
+            </div>
+            <group>
+              <group string="Información del Día">
+                <field name="evaluacion_id" readonly="1"/>
+                <field name="usuario_id" readonly="1"/>
+                <field name="numero_dia" readonly="1"/>
+                <field name="es_dia_laboral" readonly="1"/>
+                <field name="es_sabado" readonly="1"/>
+              </group>
+              <group string="Métricas">
+                <field name="total_trabajos" widget="integer" readonly="1"/>
+                <field name="objetivo_dia" readonly="1"/>
+                <field name="porcentaje_cumplimiento" widget="percentpie" readonly="1"/>
+                <field name="cumple_objetivo" readonly="1"/>
+              </group>
+            </group>
+            <group>
+              <group string="Bono / Disponibilidad">
+                <field name="dia_equivalente_bono" readonly="1"/>
+                <field name="horas_servicio_dia" readonly="1"/>
+                <field name="servicio_equivalente_dia" readonly="1"/>
+                <field name="taller_disponible_dia" readonly="1"/>
+                <field name="ticket_sin_retorno_dia" readonly="1"/>
+              </group>
+              <group string="Metas del Día">
+                <field name="meta_taller_dia" readonly="1"/>
+                <field name="meta_servicio_dia" readonly="1"/>
+                <field name="cumplimiento_taller_dia" readonly="1"/>
+                <field name="cumplimiento_servicio_dia" readonly="1"/>
+              </group>
+            </group>
+            <notebook>
+              <page string="Clientes y Equipos" name="clientes_equipos">
+                <group>
+                  <field name="cantidad_clientes" readonly="1"/>
+                  <field name="clientes_atendidos" widget="text" readonly="1"/>
+                  <field name="modelos_trabajados" widget="text" readonly="1"/>
+                </group>
+              </page>
+              <page string="Trabajos Realizados" name="trabajos">
+                <group>
+                  <group string="Reparaciones">
+                    <field name="reparacion_ids" nolabel="1" mode="list" readonly="1">
+                      <list create="0" delete="0" edit="0">
+                        <field name="name"/>
+                        <field name="cliente_id"/>
+                        <field name="maquina_id"/>
+                        <field name="serie_id"/>
+                        <field name="create_date"/>
+                      </list>
+                    </field>
+                  </group>
+                  <group string="Tickets">
+                    <field name="ticket_ids" nolabel="1" mode="list" readonly="1">
+                      <list create="0" delete="0" edit="0">
+                        <field name="name"/>
+                        <field name="partner_id"/>
+                        <field name="product_alquiler"/>
+                        <field name="serie_id_r"/>
+                        <field name="agenda"/>
+                      </list>
+                    </field>
+                  </group>
+                </group>
+              </page>
+            </notebook>
+          </sheet>
+        </form>
+      </field>
+    </record>
+    <!-- ============================================================ -->
+    <!-- VISTA TREE PRINCIPAL                                         -->
+    <!-- ============================================================ -->
+    <record id="view_evaluacion_personal_tree" model="ir.ui.view">
+      <field name="name">evaluacion.personal.tree</field>
+      <field name="model">evaluacion.personal</field>
+      <field name="arch" type="xml">
+        <list default_order="fecha desc" decoration-success="bono_final &gt; 0" decoration-warning="bono_final == 0 and state in ('borrador', 'en_revision')" decoration-danger="bono_final == 0 and state in ('aprobado', 'enviado', 'finalizado')">
+          <header>
+            <button name="action_enviar_reportes_masivo" string="Enviar Reportes" type="object" class="btn-primary"/>
+          </header>
+          <field name="name"/>
+          <field name="fecha"/>
+          <field name="usuario_id"/>
+          <field name="tipo_operativo" optional="show"/>
+          <field name="cierre_confirmado_disponible" string="Cierre confirmado" optional="show"/>
+          <field name="reparaciones_validas_bono" optional="show" string="Máquinas válidas"/>
+          <field name="tickets_validos_bono" optional="show" string="Servicios válidos"/>
+          <field name="porcentaje_produccion_total" string="% Producción" optional="show"/>
+          <field name="reclamos_procedentes_count" string="Reclamos" optional="show"/>
+          <field name="promedio_evaluacion_servicio" string="Eval. Servicio" optional="show"/>
+          <field name="puntaje_total_bono" string="Resultado Bono" optional="show"/>
+          <field name="bono_base" string="Bono Base" optional="show"/>
+          <field name="monto_acelerador" string="Acelerador" optional="show"/>
+          <field name="bono_final" string="Bono Final" optional="show"/>
+          <field name="puntaje_total" widget="progressbar" optional="hide"/>
+          <field name="nivel_desempeno" optional="hide"/>
+          <field name="state" widget="badge" decoration-danger="state == 'borrador'" decoration-warning="state == 'en_revision'" decoration-info="state == 'aprobado'" decoration-success="state == 'enviado' or state == 'finalizado'"/>
+        </list>
+      </field>
+    </record>
+    <!-- ============================================================ -->
+    <!-- VISTA FORM PRINCIPAL                                         -->
+    <!-- Odoo 18: sin attrs ni states                                 -->
+    <!-- ============================================================ -->
+    <record id="view_evaluacion_personal_form" model="ir.ui.view">
+      <field name="name">evaluacion.personal.form</field>
+      <field name="model">evaluacion.personal</field>
+      <field name="arch" type="xml">
+        <form string="Evaluación Mensual de Personal">
+          <header>
+            <button name="action_regenerar_detalle_diario" string="Regenerar análisis diario" type="object" class="btn-secondary" confirm="¿Desea regenerar el análisis diario? Esto recalculará todos los datos."/>
+            <button name="action_recalcular_bono" string="Recalcular evaluación y bono" type="object" class="btn-primary"/>
+            <button name="action_duplicar_mes_anterior" string="Duplicar mes anterior" type="object" class="btn-secondary"/>
+            <field name="state" widget="statusbar" statusbar_visible="borrador,en_revision,aprobado,enviado,finalizado"/>
+          </header>
+          <sheet>
+            <!-- Campos técnicos necesarios para condiciones visuales -->
+            <field name="cierre_confirmado_disponible" invisible="1"/>
+            <field name="tiene_detalle_diario" invisible="1"/>
+            <field name="aplica_acelerador" invisible="1"/>
+            <div class="oe_button_box" name="button_box">
+              <button name="ver_reparaciones" type="object" class="oe_stat_button" icon="fa-wrench">
+                <field name="cantidad_reparaciones" widget="statinfo" string="Reparaciones"/>
+              </button>
+              <button name="ver_tickets" type="object" class="oe_stat_button" icon="fa-ticket">
+                <field name="cantidad_tickets" widget="statinfo" string="Tickets"/>
+              </button>
+              <button name="action_ver_reclamos_bono" type="object" class="oe_stat_button" icon="fa-exclamation-triangle">
+                <field name="reclamos_procedentes_count" widget="statinfo" string="Reclamos"/>
+              </button>
+              <button name="action_ver_evaluaciones_servicio_bono" type="object" class="oe_stat_button" icon="fa-star">
+                <field name="evaluaciones_servicio_count" widget="statinfo" string="Clientes con encuesta válida"/>
+              </button>
+              <button name="action_ver_dia_detalle" type="object" class="oe_stat_button" icon="fa-calendar-check" invisible="not tiene_detalle_diario">
+                <div class="o_field_widget o_stat_info">
+                  <span class="o_stat_value">
+                    <field name="total_dias_trabajados"/>
+                  </span>
+                  <span class="o_stat_text">Días trabajados</span>
+                </div>
+              </button>
+              <button name="action_ver_dia_detalle" type="object" class="oe_stat_button" icon="fa-chart-line" context="{'search_default_evaluacion_id': id}" invisible="not tiene_detalle_diario">
+                <div class="o_field_widget o_stat_info">
+                  <span class="o_stat_value">Ver</span>
+                  <span class="o_stat_text">Análisis diario</span>
+                </div>
+              </button>
+            </div>
+            <div class="oe_title">
+              <label for="name"/>
+              <h1>
+                <field name="name" readonly="1"/>
+              </h1>
+            </div>
+            <!-- ================================================= -->
+            <!-- ALERTAS PRINCIPALES                                -->
+            <!-- ================================================= -->
+            <group>
+              <group string="Datos generales">
+                <field name="usuario_id"/>
+                <field name="evaluador_id"/>
+                <field name="fecha"/>
+                <field name="mes" readonly="1"/>
+                <field name="anio" readonly="1"/>
+                <field name="tipo_operativo" widget="badge" decoration-info="tipo_operativo == 'taller'" decoration-success="tipo_operativo == 'servicios'" decoration-warning="tipo_operativo == 'mixto'"/>
+              </group>
+              <group string="Resultado mensual">
+                <field name="puntaje_total_bono" string="Resultado total" readonly="1"/>
+                <field name="bono_base" readonly="1"/>
+                <field name="monto_acelerador" readonly="1"/>
+                <field name="bono_final" readonly="1"/>
+                <field name="nivel_desempeno" readonly="1" string="Nivel de evaluación tradicional"/>
+                <field name="dias_evaluados" readonly="1"/>
+              </group>
+            </group>
+            <notebook>
+              <!-- ================================================= -->
+              <!-- RESUMEN GERENCIAL                                  -->
+              <!-- ================================================= -->
+              <page string="Resumen mensual" name="resumen_gerencial">
+                <div class="mb-3">
+ <div class="alert alert-warning" role="alert" invisible="tipo_operativo == 'servicios' or cierre_confirmado_disponible"><strong>Pendiente de cierre mensual.</strong> Confirme la meta de taller antes de aprobar la evaluación.</div>
+ <div class="alert alert-success" role="alert" invisible="bono_final &lt;= 0"><strong>Accede al bono mensual.</strong> <field name="dashboard_motivo_bono_corto" readonly="1" nolabel="1"/></div>
+ <div class="alert alert-warning" role="alert" invisible="bono_final &gt; 0"><strong>No accede al bono.</strong><div><field name="dashboard_motivo_bono_corto" readonly="1" nolabel="1"/></div><field name="dashboard_motivos_bloqueo_bono" readonly="1" nolabel="1" invisible="not dashboard_motivos_bloqueo_bono"/></div>
+ <div class="row g-3 mb-3">
+  <div class="col-12 col-md-4"><div class="card h-100"><div class="card-body"><div class="text-muted">Cumplimiento de producción</div><h2><field name="porcentaje_produccion_total" readonly="1"/>%</h2></div></div></div>
+  <div class="col-12 col-md-4"><div class="card h-100"><div class="card-body"><div class="text-muted">Puntaje del bono</div><h2><field name="puntaje_total_bono" readonly="1"/></h2><small>Máximo: 120 puntos</small></div></div></div>
+  <div class="col-12 col-md-4"><div class="card h-100"><div class="card-body"><div class="text-muted">Bono individual</div><h2><field name="bono_final" readonly="1"/></h2><small invisible="not aplica_acelerador">Incluye bono adicional</small></div></div></div>
+ </div>
+</div>
+                <group string="¿Cuánto debía realizar y cuánto realizó?">
+ <group string="Taller" invisible="tipo_operativo == 'servicios'">
+  <field name="meta_taller_ajustada" string="Meta de máquinas" readonly="1"/>
+  <field name="reparaciones_validas_bono" string="Máquinas finalizadas válidas" readonly="1"/>
+  <field name="porcentaje_produccion_taller" string="Cumplimiento taller (%)" readonly="1"/>
+ </group>
+ <group string="Servicios" invisible="tipo_operativo == 'taller'">
+  <field name="meta_servicios_ajustada" string="Meta de servicios" readonly="1"/>
+  <field name="tickets_validos_bono" string="Servicios válidos realizados" readonly="1"/>
+  <field name="porcentaje_produccion_servicios" string="Cumplimiento servicios (%)" readonly="1"/>
+ </group>
+</group>
+                <group string="¿Por qué recibió esta meta?" invisible="tipo_operativo == 'servicios'">
+ <field name="pool_total_exigible_cierre" string="Máquinas disponibles del mes" readonly="1"/>
+ <field name="explicacion_meta_gerencia" readonly="1" nolabel="1" colspan="2"/>
+</group>
+                <group string="Calidad, asistencia y colaboración">
+ <group><field name="puntaje_calidad_real" string="Calidad (%)" readonly="1"/><field name="reclamos_procedentes_count" string="Reclamos procedentes" readonly="1"/><field name="puntaje_asistencia_real" string="Asistencia (%)" readonly="1"/></group>
+ <group><field name="faltas_injustificadas_equivalentes" string="Faltas injustificadas (días equivalentes)" readonly="1"/><field name="apoyo_calificacion" string="Calificación de colaboración" readonly="1"/><field name="puntaje_apoyo_real" string="Colaboración (%)" readonly="1"/></group>
+</group>
+                <group string="Encuestas de clientes" invisible="tipo_operativo == 'taller'">
+ <group><field name="evaluaciones_servicio_minimas" string="Clientes con encuesta requerida" readonly="1"/><field name="evaluaciones_servicio_count" string="Clientes con encuesta válida" readonly="1"/><field name="evaluaciones_servicio_faltantes" string="Clientes pendientes de encuesta" readonly="1"/></group>
+ <group><field name="cumple_minimo_evaluaciones" string="Cumple requisito" readonly="1"/><field name="promedio_evaluacion_servicio" string="Calificación promedio (%)" readonly="1"/><field name="evaluaciones_criticas_count" string="Encuestas críticas (menos de 70%)" readonly="1"/></group>
+</group>
+                <div class="text-muted mb-3" invisible="tipo_operativo == 'taller'">Se requieren hasta 10 clientes distintos por mes. Si atendió menos de 10, se requiere una respuesta válida por cada cliente atendido. Varias encuestas del mismo cliente no aumentan el cumplimiento.</div>
+              </page>
+              <!-- ================================================= -->
+              <!-- BONO MENSUAL                                       -->
+              <!-- ================================================= -->
+              <page string="Bono Mensual" name="bono_mensual">
+                <div class="alert alert-info" role="alert">Para acceder al bono debe cumplir las condiciones obligatorias y obtener al menos 95 puntos. Escala: 95 puntos = S/ 150; 100 = S/ 250; 110 = S/ 350. El bono adicional de S/ 100 requiere al menos 110 puntos y las condiciones de calidad, asistencia y encuestas.</div>
+                <group>
+                  <group string="Perfil aplicado">
+                    <field name="tipo_operativo" widget="badge" decoration-info="tipo_operativo == 'taller'" decoration-success="tipo_operativo == 'servicios'" decoration-warning="tipo_operativo == 'mixto'"/>
+                    <field name="meta_base_taller" invisible="tipo_operativo == 'servicios'"/>
+                    <field name="meta_base_servicios" invisible="tipo_operativo == 'taller'"/>
+                  </group>
+                  <group string="Escala y monto">
+                    <field name="puntaje_total_bono" readonly="1"/>
+                    <field name="bono_base" readonly="1"/>
+                    <field name="aplica_acelerador" readonly="1"/>
+                    <field name="monto_acelerador" readonly="1"/>
+                    <field name="bono_final" readonly="1"/>
+                  </group>
+                </group>
+                <group string="Ponderación">
+                  <group>
+                    <field name="puntaje_produccion_bono" readonly="1"/>
+                    <field name="puntaje_calidad_bono" readonly="1"/>
+                  </group>
+                  <group>
+                    <field name="puntaje_asistencia_bono" readonly="1"/>
+                    <field name="puntaje_apoyo_bono" readonly="1"/>
+                    <field name="bono_extra_sobreproduccion" readonly="1"/>
+                  </group>
+                </group>
+                <group string="Motivo completo del resultado">
+                  <field name="motivo_bono" readonly="1" nolabel="1" widget="text"/>
+                </group>
+              </page>
+              <!-- ================================================= -->
+              <!-- PRODUCCIÓN Y CIERRE                                -->
+              <!-- ================================================= -->
+              <page string="Producción y Cierre" name="produccion_ajustada">
+                <div class="alert alert-danger" role="alert" invisible="tipo_operativo == 'servicios' or cierre_confirmado_disponible"><strong>No existe cierre mensual confirmado para este técnico y periodo.</strong>
                                     La meta de taller no debe aprobarse hasta completar el cierre.
                                 </div>
-
-                                <group string="Cierre mensual aplicado" invisible="tipo_operativo == 'servicios'">
-                                    <group>
-                                        <field name="cierre_mensual_id" readonly="1"/>
-                                        <field name="cierre_tecnico_line_id" readonly="1"/>
-                                        <field name="pool_total_exigible_cierre" readonly="1"/>
-                                        <field name="porcentaje_participacion_pool" string="Participación del técnico (%)" readonly="1"/>
-                                    </group>
-
-                                    <group>
-                                        <field name="horas_taller_disponibles_cierre" readonly="1"/>
-                                        <field name="meta_taller_ajustada" string="Meta asignada por cierre" readonly="1"/>
-                                        <field name="reparaciones_validas_bono" string="Máquinas finalizadas" readonly="1"/>
-                                        <field name="porcentaje_produccion_taller" readonly="1"/>
-                                    </group>
-                                </group>
-
-                                <group string="Motivo del reparto" invisible="tipo_operativo == 'servicios'">
-                                    <field name="explicacion_meta_gerencia" readonly="1" nolabel="1"/>
-                                </group>
-
-                                <group>
-                                    <group string="Disponibilidad del mes">
-                                        <field name="dias_laborables_equivalentes" readonly="1"/>
-                                        <field name="dias_ausencia_equivalentes" readonly="1"/>
-                                        <field name="dias_servicio_equivalentes" readonly="1"/>
-                                        <field name="dias_taller_disponibles" readonly="1"/>
-                                        <field name="dias_servicios_disponibles" readonly="1"/>
-                                    </group>
-
-                                    <group string="Servicios externos">
-                                        <field name="horas_servicio_mes" readonly="1"/>
-                                        <field name="tickets_sin_retorno_count" readonly="1"/>
-                                        <field name="tickets_validos_bono" readonly="1"/>
-                                        <field name="meta_servicios_ajustada" readonly="1"/>
-                                        <field name="porcentaje_produccion_servicios" readonly="1"/>
-                                    </group>
-                                </group>
-
-                                <group string="Resultado combinado">
-                                    <field name="porcentaje_produccion_total" readonly="1"/>
-                                    <field name="bono_extra_sobreproduccion" readonly="1"/>
-                                </group>
-                            </page>
-
-                            <!-- ================================================= -->
-                            <!-- CALIDAD, RECLAMOS Y ENCUESTAS                      -->
-                            <!-- ================================================= -->
-                            <page string="Calidad y Reclamos" name="calidad_reclamos">
-                                <group>
-                                    <group string="Reclamos procedentes">
-                                        <field name="reclamos_procedentes_count" readonly="1"/>
-                                        <field name="puntaje_calidad_real" readonly="1"/>
-                                    </group>
-
-                                    <group string="Cobertura de encuestas">
-                                        <field name="tickets_validos_bono" string="Tickets finalizados" readonly="1"/>
-                                        <field name="evaluaciones_servicio_minimas" string="Tickets que deben estar cubiertos" readonly="1"/>
-                                        <field name="evaluaciones_servicio_count" string="Evaluaciones respondidas consideradas" readonly="1"/>
-                                        <field name="evaluaciones_servicio_faltantes" string="Tickets requeridos sin cobertura" readonly="1"/>
-                                        <field name="cumple_minimo_evaluaciones" string="Cobertura completa" readonly="1"/>
-                                        <field name="penalidad_evaluaciones_servicio" readonly="1"/>
-                                    </group>
-                                </group>
-
-                                <group string="Resultado del cliente">
-                                    <field name="promedio_evaluacion_servicio" string="Promedio de evaluaciones" readonly="1"/>
-                                    <field name="evaluaciones_criticas_count" string="Evaluaciones rojas" readonly="1"/>
-                                </group>
-
-                                <group string="Reclamos que afectan al técnico">
-                                    <field name="incidencia_ids" readonly="1" nolabel="1">
-                                        <list create="0" delete="0" edit="0" decoration-danger="afecta_tecnico and procede">
-                                            <field name="name"/>
-                                            <field name="fecha_hora"/>
-                                            <field name="cliente_id"/>
-                                            <field name="serie"/>
-                                            <field name="tipo_reclamo"/>
-                                            <field name="procede"/>
-                                            <field name="responsable_determinado"/>
-                                            <field name="afecta_tecnico"/>
-                                            <field name="estado"/>
-                                        </list>
-                                    </field>
-                                </group>
-
-                                <group string="Evaluaciones de servicio consideradas">
-                                    <field name="evaluacion_servicio_ids" readonly="1" nolabel="1">
-                                        <list create="0" delete="0" edit="0" decoration-danger="puntaje_servicio &lt; 70">
-                                            <field name="name"/>
-                                            <field name="partner_id"/>
-                                            <field name="technician_id"/>
-                                            <field name="visit_date"/>
-                                            <field name="evaluation_date"/>
-                                            <field name="puntaje_servicio"/>
-                                            <field name="nivel_atencion"/>
-                                            <field name="state"/>
-                                        </list>
-                                    </field>
-                                </group>
-                            </page>
-
-                            <!-- ================================================= -->
-                            <!-- ASISTENCIA Y APOYO                                 -->
-                            <!-- ================================================= -->
-                            <page string="Asistencia y Apoyo" name="asistencia_apoyo">
-                                <div class="alert alert-info" role="alert">
-                                    <strong>Regla aplicada:</strong>
+                <group string="Cierre mensual aplicado" invisible="tipo_operativo == 'servicios'">
+                  <group>
+                    <field name="cierre_mensual_id" readonly="1"/>
+                    <field name="cierre_tecnico_line_id" readonly="1"/>
+                    <field name="pool_total_exigible_cierre" readonly="1"/>
+                    <field name="porcentaje_participacion_pool" string="Participación del técnico (%)" readonly="1"/>
+                  </group>
+                  <group>
+                    <field name="horas_taller_disponibles_cierre" readonly="1"/>
+                    <field name="meta_taller_ajustada" string="Meta asignada por cierre" readonly="1"/>
+                    <field name="reparaciones_validas_bono" string="Máquinas finalizadas" readonly="1"/>
+                    <field name="porcentaje_produccion_taller" readonly="1"/>
+                  </group>
+                </group>
+                <group string="Motivo del reparto" invisible="tipo_operativo == 'servicios'">
+                  <field name="explicacion_meta_gerencia" readonly="1" nolabel="1"/>
+                </group>
+                <group>
+                  <group string="Disponibilidad del mes">
+                    <field name="dias_laborables_equivalentes" readonly="1"/>
+                    <field name="dias_ausencia_equivalentes" readonly="1"/>
+                    <field name="dias_servicio_equivalentes" readonly="1"/>
+                    <field name="dias_taller_disponibles" readonly="1"/>
+                    <field name="dias_servicios_disponibles" readonly="1"/>
+                  </group>
+                  <group string="Servicios externos" invisible="tipo_operativo == 'taller'">
+                    <field name="horas_servicio_mes" readonly="1"/>
+                    <field name="tickets_sin_retorno_count" readonly="1"/>
+                    <field name="tickets_validos_bono" readonly="1"/>
+                    <field name="meta_servicios_ajustada" readonly="1"/>
+                    <field name="porcentaje_produccion_servicios" readonly="1"/>
+                  </group>
+                </group>
+                <group string="Resultado combinado">
+                  <field name="porcentaje_produccion_total" readonly="1"/>
+                  <field name="bono_extra_sobreproduccion" readonly="1"/>
+                </group>
+              </page>
+              <!-- ================================================= -->
+              <!-- CALIDAD, RECLAMOS Y ENCUESTAS                      -->
+              <!-- ================================================= -->
+              <page string="Calidad y Reclamos" name="calidad_reclamos">
+                <group>
+                  <group string="Reclamos procedentes">
+                    <field name="reclamos_procedentes_count" readonly="1"/>
+                    <field name="puntaje_calidad_real" readonly="1"/>
+                  </group>
+                  <group string="Cobertura de encuestas" invisible="tipo_operativo == 'taller'">
+                    <field name="tickets_validos_bono" string="Tickets finalizados" readonly="1"/>
+                    <field name="evaluaciones_servicio_minimas" string="Clientes con encuesta requerida" readonly="1"/>
+                    <field name="evaluaciones_servicio_count" string="Clientes con encuesta válida" readonly="1"/>
+                    <field name="evaluaciones_servicio_faltantes" string="Clientes pendientes de encuesta" readonly="1"/>
+                    <field name="cumple_minimo_evaluaciones" string="Cobertura completa" readonly="1"/>
+                    <field name="penalidad_evaluaciones_servicio" readonly="1"/>
+                  </group>
+                </group>
+                <group string="Resultado del cliente" invisible="tipo_operativo == 'taller'">
+                  <field name="promedio_evaluacion_servicio" string="Promedio de evaluaciones" readonly="1"/>
+                  <field name="evaluaciones_criticas_count" string="Encuestas críticas (menos de 70%)" readonly="1"/>
+                </group>
+                <group string="Reclamos que afectan al técnico">
+                  <field name="incidencia_ids" readonly="1" nolabel="1">
+                    <list create="0" delete="0" edit="0" decoration-danger="afecta_tecnico and procede">
+                      <field name="name"/>
+                      <field name="fecha_hora"/>
+                      <field name="cliente_id"/>
+                      <field name="serie"/>
+                      <field name="tipo_reclamo"/>
+                      <field name="procede"/>
+                      <field name="responsable_determinado"/>
+                      <field name="afecta_tecnico"/>
+                      <field name="estado"/>
+                    </list>
+                  </field>
+                </group>
+                <group string="Evaluaciones de servicio consideradas" invisible="tipo_operativo == 'taller'">
+                  <field name="evaluacion_servicio_ids" readonly="1" nolabel="1">
+                    <list create="0" delete="0" edit="0" decoration-danger="puntaje_servicio &lt; 70">
+                      <field name="name"/>
+                      <field name="partner_id"/>
+                      <field name="technician_id"/>
+                      <field name="visit_date"/>
+                      <field name="evaluation_date"/>
+                      <field name="puntaje_servicio"/>
+                      <field name="nivel_atencion"/>
+                      <field name="state"/>
+                    </list>
+                  </field>
+                </group>
+              </page>
+              <!-- ================================================= -->
+              <!-- ASISTENCIA Y APOYO                                 -->
+              <!-- ================================================= -->
+              <page string="Asistencia y Apoyo" name="asistencia_apoyo">
+                <div class="alert alert-info" role="alert"><strong>Regla aplicada:</strong>
                                     permisos personales y faltas injustificadas no reducen la meta.
                                     La falta injustificada afecta asistencia. Vacaciones, enfermedad,
                                     descanso médico y capacitación sí reducen disponibilidad.
                                 </div>
-
-                                <group>
-                                    <group string="Asistencia">
-                                        <field name="faltas_injustificadas_equivalentes" readonly="1"/>
-                                        <field name="puntaje_asistencia_real" readonly="1"/>
-                                    </group>
-
-                                    <group string="Apoyo y trabajo en equipo">
-                                        <field name="apoyo_calificacion"/>
-                                        <field name="puntaje_apoyo_real" readonly="1"/>
-                                    </group>
-                                </group>
-                            </page>
-
-                            <!-- ================================================= -->
-                            <!-- ANÁLISIS DIARIO                                    -->
-                            <!-- ================================================= -->
-                            <page string="Análisis Diario" name="analisis_diario" invisible="not id">
-                                <div class="alert alert-warning" role="alert" invisible="tiene_detalle_diario">
-                                    <strong>Análisis diario no generado.</strong>
-                                    <br/>
+                <group>
+                  <group string="Asistencia">
+                    <field name="faltas_injustificadas_equivalentes" readonly="1"/>
+                    <field name="puntaje_asistencia_real" readonly="1"/>
+                  </group>
+                  <group string="Apoyo y trabajo en equipo">
+                    <field name="apoyo_calificacion"/>
+                    <field name="puntaje_apoyo_real" readonly="1"/>
+                  </group>
+                </group>
+              </page>
+              <!-- ================================================= -->
+              <!-- ANÁLISIS DIARIO                                    -->
+              <!-- ================================================= -->
+              <page string="Análisis Diario" name="analisis_diario" invisible="not id">
+                <div class="alert alert-warning" role="alert" invisible="tiene_detalle_diario"><strong>Análisis diario no generado.</strong><br/>
                                     Use “Regenerar análisis diario” para crear el desglose.
                                 </div>
-
-                                <field name="detalle_diario_ids" mode="list" context="{'default_evaluacion_id': id}">
-                                    <list string="Desglose diario" decoration-success="cumple_objetivo and es_dia_laboral" decoration-warning="porcentaje_cumplimiento &gt;= 70 and porcentaje_cumplimiento &lt; 100 and es_dia_laboral" decoration-danger="porcentaje_cumplimiento &lt; 70 and es_dia_laboral and total_trabajos &gt; 0" decoration-muted="not es_dia_laboral or total_trabajos == 0" create="0" delete="0" edit="0">
-                                        <field name="fecha"/>
-                                        <field name="dia_semana"/>
-                                        <field name="es_dia_laboral" column_invisible="1"/>
-                                        <field name="cantidad_reparaciones" sum="Total"/>
-                                        <field name="cantidad_tickets" sum="Total"/>
-                                        <field name="total_trabajos" sum="Total" widget="badge"/>
-                                        <field name="objetivo_dia"/>
-                                        <field name="porcentaje_cumplimiento"/>
-                                        <field name="estado_dia" widget="badge"/>
-                                        <field name="horas_servicio_dia" optional="show"/>
-                                        <field name="taller_disponible_dia" optional="show"/>
-                                        <field name="ticket_sin_retorno_dia" optional="show"/>
-                                        <field name="meta_taller_dia" optional="show"/>
-                                        <field name="meta_servicio_dia" optional="show"/>
-                                        <field name="cumplimiento_taller_dia" optional="show"/>
-                                        <field name="cumplimiento_servicio_dia" optional="show"/>
-                                        <field name="clientes_atendidos" optional="hide"/>
-                                        <field name="modelos_trabajados" optional="hide"/>
-
-                                        <button name="action_ver_reparaciones_dia" type="object" string="" icon="fa-wrench" invisible="cantidad_reparaciones == 0" title="Ver reparaciones"/>
-
-                                        <button name="action_ver_tickets_dia" type="object" string="" icon="fa-ticket" invisible="cantidad_tickets == 0" title="Ver tickets"/>
-                                    </list>
-                                </field>
-                            </page>
-
-                            <!-- ================================================= -->
-                            <!-- MÉTRICAS ANTERIORES                                -->
-                            <!-- ================================================= -->
-                            <page string="Métricas Objetivas" name="metricas_objetivas">
-                                <div class="alert alert-secondary" role="alert">
-                                    <strong>Referencial:</strong>
+                <field name="detalle_diario_ids" mode="list" context="{'default_evaluacion_id': id}">
+                  <list string="Desglose diario" decoration-success="cumple_objetivo and es_dia_laboral" decoration-warning="porcentaje_cumplimiento &gt;= 70 and porcentaje_cumplimiento &lt; 100 and es_dia_laboral" decoration-danger="porcentaje_cumplimiento &lt; 70 and es_dia_laboral and total_trabajos &gt; 0" decoration-muted="not es_dia_laboral or total_trabajos == 0" create="0" delete="0" edit="0">
+                    <field name="fecha"/>
+                    <field name="dia_semana"/>
+                    <field name="es_dia_laboral" column_invisible="1"/>
+                    <field name="cantidad_reparaciones" sum="Total"/>
+                    <field name="cantidad_tickets" sum="Total"/>
+                    <field name="total_trabajos" sum="Total" widget="badge" optional="hide"/>
+                    <field name="objetivo_dia" optional="hide"/>
+                    <field name="porcentaje_cumplimiento" optional="hide"/>
+                    <field name="estado_dia" widget="badge"/>
+                    <field name="horas_servicio_dia" optional="show"/>
+                    <field name="taller_disponible_dia" optional="show"/>
+                    <field name="ticket_sin_retorno_dia" optional="show"/>
+                    <field name="meta_taller_dia" optional="show"/>
+                    <field name="meta_servicio_dia" optional="show"/>
+                    <field name="cumplimiento_taller_dia" optional="show"/>
+                    <field name="cumplimiento_servicio_dia" optional="show"/>
+                    <field name="clientes_atendidos" optional="hide"/>
+                    <field name="modelos_trabajados" optional="hide"/>
+                    <button name="action_ver_reparaciones_dia" type="object" string="" icon="fa-wrench" invisible="cantidad_reparaciones == 0" title="Ver reparaciones"/>
+                    <button name="action_ver_tickets_dia" type="object" string="" icon="fa-ticket" invisible="cantidad_tickets == 0" title="Ver tickets"/>
+                  </list>
+                </field>
+              </page>
+              <!-- ================================================= -->
+              <!-- MÉTRICAS ANTERIORES                                -->
+              <!-- ================================================= -->
+              <page string="Métricas Objetivas" name="metricas_objetivas">
+                <div class="alert alert-secondary" role="alert"><strong>Referencial:</strong>
                                     estos indicadores pertenecen al sistema anterior y
                                     no sustituyen el cierre mensual ni el cálculo actual.
                                 </div>
-
-                                <group>
-                                    <group string="Reparaciones anteriores">
-                                        <field name="cantidad_reparaciones" readonly="1"/>
-                                        <field name="objetivo_reparaciones" readonly="1"/>
-                                        <field name="porcentaje_reparaciones" widget="percentpie" readonly="1"/>
-                                        <field name="promedio_diario_reparaciones" widget="float" digits="[16,2]" readonly="1"/>
-                                    </group>
-
-                                    <group string="Tickets anteriores">
-                                        <field name="cantidad_tickets" readonly="1"/>
-                                        <field name="objetivo_tickets" readonly="1"/>
-                                        <field name="porcentaje_tickets" widget="percentpie" readonly="1"/>
-                                        <field name="promedio_diario_tickets" widget="float" digits="[16,2]" readonly="1"/>
-                                    </group>
-                                </group>
-
-                                <group string="Puntajes anteriores">
-                                    <field name="puntaje_objetivos" widget="progressbar" readonly="1"/>
-                                    <field name="puntaje_desempeno" widget="progressbar" readonly="1"/>
-                                    <field name="puntaje_total" widget="progressbar" readonly="1"/>
-                                </group>
-                            </page>
-
-                            <!-- ================================================= -->
-                            <!-- EVALUACIÓN TÉCNICA                                 -->
-                            <!-- ================================================= -->
-                            <page string="Evaluación Técnica" name="evaluacion_tecnica">
-                                <group>
-                                    <group string="Calidad del trabajo">
-                                        <field name="calidad_trabajo"/>
-                                        <field name="conocimiento_tecnico"/>
-                                        <field name="resolucion_problemas"/>
-                                        <field name="uso_herramientas"/>
-                                    </group>
-
-                                    <group string="Actitud y comportamiento">
-                                        <field name="puntualidad"/>
-                                        <field name="compromiso"/>
-                                        <field name="trabajo_equipo"/>
-                                    </group>
-                                </group>
-
-                                <group string="Atención al cliente">
-                                    <field name="trato_cliente"/>
-                                    <field name="comunicacion_cliente"/>
-                                    <field name="manejo_conflictos"/>
-                                </group>
-                            </page>
-
-                            <!-- ================================================= -->
-                            <!-- RETROALIMENTACIÓN                                   -->
-                            <!-- ================================================= -->
-                            <page string="Retroalimentación" name="retroalimentacion">
-                                <group>
-                                    <field name="fortalezas" widget="text" readonly="1"/>
-                                    <field name="areas_mejora" widget="text" readonly="1"/>
-                                    <field name="plan_accion" widget="text" readonly="1"/>
-                                    <field name="comentarios" widget="text"/>
-                                </group>
-                            </page>
-
-                            <!-- ================================================= -->
-                            <!-- SEGUIMIENTO                                        -->
-                            <!-- ================================================= -->
-                            <page string="Seguimiento" name="seguimiento">
-                                <group>
-                                    <field name="proxima_evaluacion" readonly="1"/>
-                                    <field name="objetivos_proximos" widget="text" readonly="1"/>
-                                    <field name="necesita_capacitacion" readonly="1"/>
-                                    <field name="temas_capacitacion" widget="text" invisible="not necesita_capacitacion" readonly="1"/>
-                                </group>
-                            </page>
-                        </notebook>
-                    </sheet>
-
-                    <chatter/>
-                </form>
-            </field>
-        </record>
-
-<!-- ============================================================ -->
-        <!-- VISTA KANBAN                                                 -->
-        <!-- ============================================================ -->
-        <record id="view_evaluacion_personal_kanban" model="ir.ui.view">
-            <field name="name">evaluacion.personal.kanban</field>
-            <field name="model">evaluacion.personal</field>
-            <field name="arch" type="xml">
-                <kanban default_order="fecha desc" class="o_kanban_small_column" sample="1">
-                    <field name="name"/>
-                    <field name="usuario_id"/>
-                    <field name="fecha"/>
-                    <field name="puntaje_total_bono"/>
-                    <field name="bono_final"/>
-                    <field name="tipo_operativo"/>
-                    <field name="cantidad_reparaciones"/>
-                    <field name="cantidad_tickets"/>
-                    <field name="reclamos_procedentes_count"/>
-                    <field name="state"/>
-                    <field name="tiene_detalle_diario"/>
-                    <field name="total_dias_trabajados"/>
-                    <templates>
-                        <t t-name="card">
-                            <div class="oe_kanban_card oe_kanban_global_click">
-                                <div t-attf-class="p-2 text-white #{record.puntaje_total_bono.raw_value &gt;= 110 ? 'bg-success' : (record.puntaje_total_bono.raw_value &gt;= 95 ? 'bg-warning' : 'bg-danger')}">
-                                    <div class="d-flex align-items-center">
-                                        <i class="fa fa-user-circle me-2 fa-2x"/>
-                                        <div class="flex-grow-1">
-                                            <strong>
-                                                <field name="usuario_id"/>
-                                            </strong>
-                                            <div class="small">
-                                                <i class="fa fa-calendar-alt me-1"/>
-                                                <field name="fecha"/>
-                                            </div>
-                                        </div>
-                                        <span t-if="record.state.raw_value == 'enviado'" class="badge bg-light text-success">
-                                            <i class="fa fa-check-circle"/> Enviado
+                <group>
+                  <group string="Reparaciones anteriores">
+                    <field name="cantidad_reparaciones" readonly="1"/>
+                    <field name="objetivo_reparaciones" readonly="1"/>
+                    <field name="porcentaje_reparaciones" readonly="1"/>
+                    <field name="promedio_diario_reparaciones" widget="float" digits="[16,2]" readonly="1"/>
+                  </group>
+                  <group string="Tickets anteriores">
+                    <field name="cantidad_tickets" readonly="1"/>
+                    <field name="objetivo_tickets" readonly="1"/>
+                    <field name="porcentaje_tickets" readonly="1"/>
+                    <field name="promedio_diario_tickets" widget="float" digits="[16,2]" readonly="1"/>
+                  </group>
+                </group>
+                <group string="Puntajes anteriores">
+                  <field name="puntaje_objetivos" widget="progressbar" readonly="1"/>
+                  <field name="puntaje_desempeno" widget="progressbar" readonly="1"/>
+                  <field name="puntaje_total" widget="progressbar" readonly="1"/>
+                </group>
+              </page>
+              <!-- ================================================= -->
+              <!-- EVALUACIÓN TÉCNICA                                 -->
+              <!-- ================================================= -->
+              <page string="Evaluación Técnica" name="evaluacion_tecnica">
+                <group>
+                  <group string="Calidad del trabajo">
+                    <field name="calidad_trabajo"/>
+                    <field name="conocimiento_tecnico"/>
+                    <field name="resolucion_problemas"/>
+                    <field name="uso_herramientas"/>
+                  </group>
+                  <group string="Actitud y comportamiento">
+                    <field name="puntualidad"/>
+                    <field name="compromiso"/>
+                    <field name="trabajo_equipo"/>
+                  </group>
+                </group>
+                <group string="Atención al cliente">
+                  <field name="trato_cliente"/>
+                  <field name="comunicacion_cliente"/>
+                  <field name="manejo_conflictos"/>
+                </group>
+              </page>
+              <!-- ================================================= -->
+              <!-- RETROALIMENTACIÓN                                   -->
+              <!-- ================================================= -->
+              <page string="Retroalimentación" name="retroalimentacion">
+                <group>
+                  <field name="fortalezas" widget="text" readonly="1"/>
+                  <field name="areas_mejora" widget="text" readonly="1"/>
+                  <field name="plan_accion" widget="text" readonly="1"/>
+                  <field name="comentarios" widget="text"/>
+                </group>
+              </page>
+              <!-- ================================================= -->
+              <!-- SEGUIMIENTO                                        -->
+              <!-- ================================================= -->
+              <page string="Seguimiento" name="seguimiento">
+                <group>
+                  <field name="proxima_evaluacion" readonly="1"/>
+                  <field name="objetivos_proximos" widget="text" readonly="1"/>
+                  <field name="necesita_capacitacion" readonly="1"/>
+                  <field name="temas_capacitacion" widget="text" invisible="not necesita_capacitacion" readonly="1"/>
+                </group>
+              </page>
+            </notebook>
+          </sheet>
+          <chatter/>
+        </form>
+      </field>
+    </record>
+    <!-- ============================================================ -->
+    <!-- VISTA KANBAN                                                 -->
+    <!-- ============================================================ -->
+    <record id="view_evaluacion_personal_kanban" model="ir.ui.view">
+      <field name="name">evaluacion.personal.kanban</field>
+      <field name="model">evaluacion.personal</field>
+      <field name="arch" type="xml">
+        <kanban default_order="fecha desc" class="o_kanban_small_column" sample="1">
+          <field name="name"/>
+          <field name="usuario_id"/>
+          <field name="fecha"/>
+          <field name="puntaje_total_bono"/>
+          <field name="bono_final"/>
+          <field name="tipo_operativo"/>
+          <field name="reparaciones_validas_bono"/>
+          <field name="tickets_validos_bono"/>
+          <field name="reclamos_procedentes_count"/>
+          <field name="state"/>
+          <field name="tiene_detalle_diario"/>
+          <field name="total_dias_trabajados"/>
+          <templates>
+            <t t-name="card">
+              <div class="oe_kanban_card oe_kanban_global_click">
+                <div t-attf-class="p-2 text-white #{record.bono_final.raw_value &gt; 0 ? 'bg-success' : 'bg-secondary'}">
+                  <div class="d-flex align-items-center">
+                    <i class="fa fa-user-circle me-2 fa-2x"/>
+                    <div class="flex-grow-1">
+                      <strong>
+                        <field name="usuario_id"/>
+                      </strong>
+                      <div class="small">
+                        <i class="fa fa-calendar-alt me-1"/>
+                        <field name="fecha"/>
+                      </div>
+                    </div>
+                    <span t-if="record.state.raw_value == 'enviado'" class="badge bg-light text-success"><i class="fa fa-check-circle"/> Enviado
                                         </span>
-                                    </div>
-                                </div>
-
-                                <div class="p-2">
-                                    <div class="text-center py-2">
-                                        <div class="mb-2">Resultado Bono</div>
-                                        <div class="progress" style="height: 30px;">
-                                            <div t-attf-class="progress-bar progress-bar-striped #{record.puntaje_total_bono.raw_value &gt;= 110 ? 'bg-success' : (record.puntaje_total_bono.raw_value &gt;= 95 ? 'bg-warning' : 'bg-danger')}" t-attf-style="width: #{Math.min(100, record.puntaje_total_bono.raw_value)}%" role="progressbar">
-                                                <span class="fw-bold">
-                                                    <t t-esc="Math.round(record.puntaje_total_bono.raw_value)"/>%
+                  </div>
+                </div>
+                <div class="p-2">
+                  <div class="text-center py-2">
+                    <div class="mb-2">Resultado Bono</div>
+                    <div class="progress" style="height: 30px;">
+                      <div t-attf-class="progress-bar progress-bar-striped #{record.bono_final.raw_value &gt; 0 ? 'bg-success' : 'bg-secondary'}" t-attf-style="width: #{Math.min(100, record.puntaje_total_bono.raw_value)}%" role="progressbar">
+                        <span class="fw-bold"><t t-esc="Math.round(record.puntaje_total_bono.raw_value)"/>%
                                                 </span>
-                                            </div>
-                                        </div>
-                                        <div class="mt-2">
-                                            <span class="badge bg-light text-dark">
+                      </div>
+                    </div>
+                    <div class="mt-2">
+                      <span class="badge bg-light text-dark">
                                                 Bono: S/ <t t-esc="record.bono_final.raw_value"/>
                                             </span>
-                                        </div>
-                                    </div>
-
-                                    <div class="mt-2 p-2 bg-light rounded">
-                                        <div class="small text-muted mb-1">
-                                            <i class="fa fa-id-badge me-1"/>
+                    </div>
+                  </div>
+                  <div class="mt-2 p-2 bg-light rounded">
+                    <div class="small text-muted mb-1"><i class="fa fa-id-badge me-1"/>
                                             Perfil
                                         </div>
-                                        <field name="tipo_operativo"/>
-                                    </div>
-
-                                    <div class="mt-3">
-                                        <div class="d-flex justify-content-between mb-1">
-                                            <span><i class="fa fa-wrench me-1"/>Reparaciones</span>
-                                            <strong><field name="cantidad_reparaciones"/></strong>
-                                        </div>
-                                        <div class="d-flex justify-content-between mb-1">
-                                            <span><i class="fa fa-ticket me-1"/>Tickets</span>
-                                            <strong><field name="cantidad_tickets"/></strong>
-                                        </div>
-                                        <div class="d-flex justify-content-between mb-1">
-                                            <span><i class="fa fa-exclamation-triangle me-1"/>Reclamos</span>
-                                            <strong><field name="reclamos_procedentes_count"/></strong>
-                                        </div>
-                                    </div>
-
-                                    <div class="mt-2 p-2 bg-light rounded" t-if="record.tiene_detalle_diario.raw_value">
-                                        <div class="small text-muted mb-1">
-                                            <i class="fa fa-calendar-check me-1"/>
+                    <field name="tipo_operativo"/>
+                  </div>
+                  <div class="mt-3">
+                    <div class="d-flex justify-content-between mb-1">
+                      <span><i class="fa fa-wrench me-1"/>Reparaciones</span>
+                      <strong>
+                        <field name="reparaciones_validas_bono"/>
+                      </strong>
+                    </div>
+                    <div class="d-flex justify-content-between mb-1">
+                      <span><i class="fa fa-ticket me-1"/>Tickets</span>
+                      <strong>
+                        <field name="tickets_validos_bono"/>
+                      </strong>
+                    </div>
+                    <div class="d-flex justify-content-between mb-1">
+                      <span><i class="fa fa-exclamation-triangle me-1"/>Reclamos</span>
+                      <strong>
+                        <field name="reclamos_procedentes_count"/>
+                      </strong>
+                    </div>
+                  </div>
+                  <div class="mt-2 p-2 bg-light rounded" t-if="record.tiene_detalle_diario.raw_value">
+                    <div class="small text-muted mb-1"><i class="fa fa-calendar-check me-1"/>
                                             Análisis Diario
                                         </div>
-                                        <span>
-                                            <i class="fa fa-check-circle text-success me-1"/>
-                                            <t t-esc="record.total_dias_trabajados.raw_value"/> días trabajados
+                    <span><i class="fa fa-check-circle text-success me-1"/><t t-esc="record.total_dias_trabajados.raw_value"/> días trabajados
                                         </span>
-                                    </div>
-                                </div>
-                            </div>
-                        </t>
-                    </templates>
-                </kanban>
-            </field>
-        </record>
-
-        <!-- ============================================================ -->
-        <!-- VISTA PIVOTE                                                 -->
-        <!-- ============================================================ -->
-        <record id="view_evaluacion_personal_pivot" model="ir.ui.view">
-            <field name="name">evaluacion.personal.pivot</field>
-            <field name="model">evaluacion.personal</field>
-            <field name="arch" type="xml">
-                <pivot string="Análisis de Evaluaciones">
-                    <field name="fecha" type="row" interval="month"/>
-                    <field name="usuario_id" type="row"/>
-                    <field name="tipo_operativo" type="col"/>
-                    <field name="cantidad_reparaciones" type="measure"/>
-                    <field name="cantidad_tickets" type="measure"/>
-                    <field name="porcentaje_produccion_total" type="measure"/>
-                    <field name="puntaje_total_bono" type="measure"/>
-                    <field name="bono_final" type="measure"/>
-                    <field name="reclamos_procedentes_count" type="measure"/>
-                    <field name="promedio_evaluacion_servicio" type="measure"/>
-                </pivot>
-            </field>
-        </record>
-
-        <!-- ============================================================ -->
-        <!-- BÚSQUEDA/FILTROS EVALUACIÓN PERSONAL                         -->
-        <!-- ============================================================ -->
-        <record id="view_evaluacion_personal_search" model="ir.ui.view">
-            <field name="name">evaluacion.personal.search</field>
-            <field name="model">evaluacion.personal</field>
-            <field name="arch" type="xml">
-                <search>
-                    <field name="name"/>
-                    <field name="usuario_id"/>
-                    <field name="evaluador_id"/>
-                    <field name="fecha"/>
-                    <field name="mes"/>
-                    <field name="anio"/>
-
-                    <filter string="Borradores" name="borrador" domain="[('state', '=', 'borrador')]"/>
-                    <filter string="En Revisión" name="revision" domain="[('state', '=', 'en_revision')]"/>
-                    <filter string="Aprobados" name="aprobado" domain="[('state', '=', 'aprobado')]"/>
-                    <filter string="Enviados" name="enviado" domain="[('state', '=', 'enviado')]"/>
-                    <filter string="Finalizados" name="finalizado" domain="[('state', '=', 'finalizado')]"/>
-                    <separator/>
-
-                    <filter string="Con Bono" name="con_bono" domain="[('bono_final', '&gt;', 0)]"/>
-                    <filter string="Sin Bono" name="sin_bono" domain="[('bono_final', '=', 0)]"/>
-                    <filter string="Con Acelerador" name="con_acelerador" domain="[('aplica_acelerador', '=', True)]"/>
-                    <filter string="Reclamos Procedentes" name="con_reclamos" domain="[('reclamos_procedentes_count', '&gt;', 0)]"/>
-                    <filter string="Evaluaciones Críticas" name="evaluaciones_criticas" domain="[('evaluaciones_criticas_count', '&gt;', 0)]"/>
-                    <separator/>
-
-                    <filter string="Taller" name="perfil_taller" domain="[('tipo_operativo', '=', 'taller')]"/>
-                    <filter string="Servicios" name="perfil_servicios" domain="[('tipo_operativo', '=', 'servicios')]"/>
-                    <filter string="Mixto" name="perfil_mixto" domain="[('tipo_operativo', '=', 'mixto')]"/>
-                    <separator/>
-
-                    <filter string="Excelente" name="excelente" domain="[('nivel_desempeno', '=', 'excelente')]"/>
-                    <filter string="Muy Bueno" name="muy_bueno" domain="[('nivel_desempeno', '=', 'muy_bueno')]"/>
-                    <filter string="Bueno" name="bueno" domain="[('nivel_desempeno', '=', 'bueno')]"/>
-                    <filter string="Regular" name="regular" domain="[('nivel_desempeno', '=', 'regular')]"/>
-                    <filter string="Deficiente" name="deficiente" domain="[('nivel_desempeno', '=', 'deficiente')]"/>
-                    <separator/>
-
-                    <filter string="Con Análisis Diario" name="con_detalle" domain="[('tiene_detalle_diario', '=', True)]"/>
-                    <filter string="Sin Análisis Diario" name="sin_detalle" domain="[('tiene_detalle_diario', '=', False)]"/>
-                    <separator/>
-
-                    <filter string="Este Mes" name="este_mes" domain="[('fecha', '&gt;=', (context_today() - relativedelta(day=1)).strftime('%Y-%m-%d')), ('fecha', '&lt;=', (context_today() + relativedelta(day=31)).strftime('%Y-%m-%d'))]"/>
-                    <filter string="Mes Anterior" name="mes_anterior" domain="[('fecha', '&gt;=', (context_today() - relativedelta(months=1, day=1)).strftime('%Y-%m-%d')), ('fecha', '&lt;=', (context_today() - relativedelta(months=1, day=31)).strftime('%Y-%m-%d'))]"/>
-
-                    <group>
-                        <filter string="Técnico" name="group_usuario" context="{'group_by': 'usuario_id'}"/>
-                        <filter string="Evaluador" name="group_evaluador" context="{'group_by': 'evaluador_id'}"/>
-                        <filter string="Perfil operativo" name="group_tipo_operativo" context="{'group_by': 'tipo_operativo'}"/>
-                        <filter string="Mes" name="group_mes" context="{'group_by': 'fecha:month'}"/>
-                        <filter string="Estado" name="group_state" context="{'group_by': 'state'}"/>
-                        <filter string="Nivel" name="group_nivel" context="{'group_by': 'nivel_desempeno'}"/>
-                    </group>
-                </search>
-            </field>
-        </record>
-
-        <!-- ============================================================ -->
-        <!-- BÚSQUEDA PARA DETALLE DIARIO                                 -->
-        <!-- ============================================================ -->
-        <record id="view_evaluacion_personal_detalle_diario_search" model="ir.ui.view">
-            <field name="name">evaluacion.personal.detalle.diario.search</field>
-            <field name="model">evaluacion.personal.detalle.diario</field>
-            <field name="arch" type="xml">
-                <search>
-                    <field name="evaluacion_id"/>
-                    <field name="usuario_id"/>
-                    <field name="fecha"/>
-                    <filter string="Días Laborales" name="laborales" domain="[('es_dia_laboral', '=', True)]"/>
-                    <filter string="Con Actividad" name="con_actividad" domain="[('total_trabajos', '&gt;', 0)]"/>
-                    <filter string="Sin Actividad" name="sin_actividad" domain="[('total_trabajos', '=', 0)]"/>
-                    <separator/>
-                    <filter string="Cumple Objetivo" name="cumple" domain="[('cumple_objetivo', '=', True)]"/>
-                    <filter string="No Cumple" name="no_cumple" domain="[('cumple_objetivo', '=', False)]"/>
-                    <separator/>
-                    <filter string="Sin Retorno" name="sin_retorno" domain="[('ticket_sin_retorno_dia', '=', True)]"/>
-                    <filter string="Con Servicio" name="con_servicio" domain="[('horas_servicio_dia', '&gt;', 0)]"/>
-                    <separator/>
-                    <filter string="Excelente" name="excelente" domain="[('estado_dia', '=', 'excelente')]"/>
-                    <filter string="Bueno" name="bueno" domain="[('estado_dia', '=', 'bueno')]"/>
-                    <filter string="Aceptable" name="aceptable" domain="[('estado_dia', '=', 'aceptable')]"/>
-                    <filter string="Bajo" name="bajo" domain="[('estado_dia', '=', 'bajo')]"/>
-                    <group>
-                        <filter string="Evaluación" name="group_eval" context="{'group_by': 'evaluacion_id'}"/>
-                        <filter string="Técnico" name="group_usuario" context="{'group_by': 'usuario_id'}"/>
-                        <filter string="Día Semana" name="group_dia" context="{'group_by': 'dia_semana'}"/>
-                        <filter string="Estado" name="group_estado" context="{'group_by': 'estado_dia'}"/>
-                    </group>
-                </search>
-            </field>
-        </record>
-
-    </data>
+                  </div>
+                </div>
+              </div>
+            </t>
+          </templates>
+        </kanban>
+      </field>
+    </record>
+    <!-- ============================================================ -->
+    <!-- VISTA PIVOTE                                                 -->
+    <!-- ============================================================ -->
+    <record id="view_evaluacion_personal_pivot" model="ir.ui.view">
+      <field name="name">evaluacion.personal.pivot</field>
+      <field name="model">evaluacion.personal</field>
+      <field name="arch" type="xml">
+        <pivot string="Análisis de Evaluaciones">
+          <field name="fecha" type="row" interval="month"/>
+          <field name="usuario_id" type="row"/>
+          <field name="tipo_operativo" type="col"/>
+          <field name="cantidad_reparaciones" type="measure"/>
+          <field name="cantidad_tickets" type="measure"/>
+          <field name="porcentaje_produccion_total" type="measure"/>
+          <field name="puntaje_total_bono" type="measure"/>
+          <field name="bono_final" type="measure" invisible="1"/>
+          <field name="reclamos_procedentes_count" type="measure"/>
+          <field name="promedio_evaluacion_servicio" type="measure"/>
+        </pivot>
+      </field>
+    </record>
+    <!-- ============================================================ -->
+    <!-- BÚSQUEDA/FILTROS EVALUACIÓN PERSONAL                         -->
+    <!-- ============================================================ -->
+    <record id="view_evaluacion_personal_search" model="ir.ui.view">
+      <field name="name">evaluacion.personal.search</field>
+      <field name="model">evaluacion.personal</field>
+      <field name="arch" type="xml">
+        <search>
+          <field name="name"/>
+          <field name="usuario_id"/>
+          <field name="evaluador_id"/>
+          <field name="fecha"/>
+          <field name="mes"/>
+          <field name="anio"/>
+          <filter string="Borradores" name="borrador" domain="[('state', '=', 'borrador')]"/>
+          <filter string="En Revisión" name="revision" domain="[('state', '=', 'en_revision')]"/>
+          <filter string="Aprobados" name="aprobado" domain="[('state', '=', 'aprobado')]"/>
+          <filter string="Enviados" name="enviado" domain="[('state', '=', 'enviado')]"/>
+          <filter string="Finalizados" name="finalizado" domain="[('state', '=', 'finalizado')]"/>
+          <separator/>
+          <filter string="Con Bono" name="con_bono" domain="[('bono_final', '&gt;', 0)]"/>
+          <filter string="Sin Bono" name="sin_bono" domain="[('bono_final', '=', 0)]"/>
+          <filter string="Con Acelerador" name="con_acelerador" domain="[('aplica_acelerador', '=', True)]"/>
+          <filter string="Reclamos Procedentes" name="con_reclamos" domain="[('reclamos_procedentes_count', '&gt;', 0)]"/>
+          <filter string="Evaluaciones Críticas" name="evaluaciones_criticas" domain="[('evaluaciones_criticas_count', '&gt;', 0)]"/>
+          <separator/>
+          <filter string="Taller" name="perfil_taller" domain="[('tipo_operativo', '=', 'taller')]"/>
+          <filter string="Servicios" name="perfil_servicios" domain="[('tipo_operativo', '=', 'servicios')]"/>
+          <filter string="Mixto" name="perfil_mixto" domain="[('tipo_operativo', '=', 'mixto')]"/>
+          <separator/>
+          <filter string="Excelente" name="excelente" domain="[('nivel_desempeno', '=', 'excelente')]"/>
+          <filter string="Muy Bueno" name="muy_bueno" domain="[('nivel_desempeno', '=', 'muy_bueno')]"/>
+          <filter string="Bueno" name="bueno" domain="[('nivel_desempeno', '=', 'bueno')]"/>
+          <filter string="Regular" name="regular" domain="[('nivel_desempeno', '=', 'regular')]"/>
+          <filter string="Deficiente" name="deficiente" domain="[('nivel_desempeno', '=', 'deficiente')]"/>
+          <separator/>
+          <filter string="Con Análisis Diario" name="con_detalle" domain="[('tiene_detalle_diario', '=', True)]"/>
+          <filter string="Sin Análisis Diario" name="sin_detalle" domain="[('tiene_detalle_diario', '=', False)]"/>
+          <separator/>
+          <filter string="Este Mes" name="este_mes" domain="[('fecha', '&gt;=', (context_today() - relativedelta(day=1)).strftime('%Y-%m-%d')), ('fecha', '&lt;=', (context_today() + relativedelta(day=31)).strftime('%Y-%m-%d'))]"/>
+          <filter string="Mes Anterior" name="mes_anterior" domain="[('fecha', '&gt;=', (context_today() - relativedelta(months=1, day=1)).strftime('%Y-%m-%d')), ('fecha', '&lt;=', (context_today() - relativedelta(months=1, day=31)).strftime('%Y-%m-%d'))]"/>
+          <group>
+            <filter string="Técnico" name="group_usuario" context="{'group_by': 'usuario_id'}"/>
+            <filter string="Evaluador" name="group_evaluador" context="{'group_by': 'evaluador_id'}"/>
+            <filter string="Perfil operativo" name="group_tipo_operativo" context="{'group_by': 'tipo_operativo'}"/>
+            <filter string="Mes" name="group_mes" context="{'group_by': 'fecha:month'}"/>
+            <filter string="Estado" name="group_state" context="{'group_by': 'state'}"/>
+            <filter string="Nivel" name="group_nivel" context="{'group_by': 'nivel_desempeno'}"/>
+          </group>
+        </search>
+      </field>
+    </record>
+    <!-- ============================================================ -->
+    <!-- BÚSQUEDA PARA DETALLE DIARIO                                 -->
+    <!-- ============================================================ -->
+    <record id="view_evaluacion_personal_detalle_diario_search" model="ir.ui.view">
+      <field name="name">evaluacion.personal.detalle.diario.search</field>
+      <field name="model">evaluacion.personal.detalle.diario</field>
+      <field name="arch" type="xml">
+        <search>
+          <field name="evaluacion_id"/>
+          <field name="usuario_id"/>
+          <field name="fecha"/>
+          <filter string="Días Laborales" name="laborales" domain="[('es_dia_laboral', '=', True)]"/>
+          <filter string="Con Actividad" name="con_actividad" domain="[('total_trabajos', '&gt;', 0)]"/>
+          <filter string="Sin Actividad" name="sin_actividad" domain="[('total_trabajos', '=', 0)]"/>
+          <separator/>
+          <filter string="Cumple Objetivo" name="cumple" domain="[('cumple_objetivo', '=', True)]"/>
+          <filter string="No Cumple" name="no_cumple" domain="[('cumple_objetivo', '=', False)]"/>
+          <separator/>
+          <filter string="Sin Retorno" name="sin_retorno" domain="[('ticket_sin_retorno_dia', '=', True)]"/>
+          <filter string="Con Servicio" name="con_servicio" domain="[('horas_servicio_dia', '&gt;', 0)]"/>
+          <separator/>
+          <filter string="Excelente" name="excelente" domain="[('estado_dia', '=', 'excelente')]"/>
+          <filter string="Bueno" name="bueno" domain="[('estado_dia', '=', 'bueno')]"/>
+          <filter string="Aceptable" name="aceptable" domain="[('estado_dia', '=', 'aceptable')]"/>
+          <filter string="Bajo" name="bajo" domain="[('estado_dia', '=', 'bajo')]"/>
+          <group>
+            <filter string="Evaluación" name="group_eval" context="{'group_by': 'evaluacion_id'}"/>
+            <filter string="Técnico" name="group_usuario" context="{'group_by': 'usuario_id'}"/>
+            <filter string="Día Semana" name="group_dia" context="{'group_by': 'dia_semana'}"/>
+            <filter string="Estado" name="group_estado" context="{'group_by': 'estado_dia'}"/>
+          </group>
+        </search>
+      </field>
+    </record>
+  </data>
 </odoo>

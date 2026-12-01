@@ -12,11 +12,10 @@ export class EvaluacionPersonalDashboard extends Component {
         this.orm = useService("orm");
         this.action = useService("action");
         this.notification = useService("notification");
+        this._dashboardRequest = 0;
+        this._detalleRequest = 0;
 
-        const today = new Date();
-
-        const currentMonth = today.getMonth() + 1;
-        const currentYear = today.getFullYear();
+        const { month: currentMonth, year: currentYear } = this._getCurrentPeriod();
 
         const previous = this._getPreviousMonth(
             currentMonth,
@@ -130,6 +129,8 @@ export class EvaluacionPersonalDashboard extends Component {
             // GRÁFICA GENERAL
             // =====================================================
 
+            chartMetric: "produccion",
+            chartTecnico: "todos",
             chartMonths: [],
             chartSeries: [],
         });
@@ -160,6 +161,16 @@ export class EvaluacionPersonalDashboard extends Component {
     // ============================================================
     // FECHAS
     // ============================================================
+
+    _getCurrentPeriod() {
+        const parts = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "America/Lima", year: "numeric", month: "numeric",
+        }).formatToParts(new Date());
+        return {
+            month: Number(parts.find((part) => part.type === "month").value),
+            year: Number(parts.find((part) => part.type === "year").value),
+        };
+    }
 
     _getPreviousMonth(month, year) {
         let newMonth = Number(month) - 1;
@@ -592,12 +603,22 @@ export class EvaluacionPersonalDashboard extends Component {
     // ============================================================
 
     async loadDashboard() {
+        const request = ++this._dashboardRequest;
+        ++this._detalleRequest;
         this.state.loading = true;
+        this.state.loadingDetalle = false;
+        this.state.detalleDiario = [];
+        const filters = {
+            mes: this.state.mes, anio: this.state.anio,
+            tipoOperativo: this.state.tipoOperativo,
+            compare1Mes: this.state.compare1Mes, compare1Anio: this.state.compare1Anio,
+            compare2Mes: this.state.compare2Mes, compare2Anio: this.state.compare2Anio,
+        };
 
         try {
             const range = this._getPeriodRange(
-                this.state.mes,
-                this.state.anio
+                filters.mes,
+                filters.anio
             );
 
             const domain = [
@@ -606,12 +627,12 @@ export class EvaluacionPersonalDashboard extends Component {
             ];
 
             if (
-                this.state.tipoOperativo !== "todos"
+                filters.tipoOperativo !== "todos"
             ) {
                 domain.push([
                     "tipo_operativo",
                     "=",
-                    this.state.tipoOperativo,
+                    filters.tipoOperativo,
                 ]);
             }
 
@@ -641,17 +662,19 @@ export class EvaluacionPersonalDashboard extends Component {
                 compare2Records,
             ] = await Promise.all([
                 this._loadComparisonPeriod(
-                    this.state.compare1Mes,
-                    this.state.compare1Anio,
+                    filters.compare1Mes,
+                    filters.compare1Anio,
                     userIds
                 ),
 
                 this._loadComparisonPeriod(
-                    this.state.compare2Mes,
-                    this.state.compare2Anio,
+                    filters.compare2Mes,
+                    filters.compare2Anio,
                     userIds
                 ),
             ]);
+
+            if (request !== this._dashboardRequest) return;
 
             this._mergeComparisons(
                 evaluaciones,
@@ -696,6 +719,12 @@ export class EvaluacionPersonalDashboard extends Component {
                 this.state.detalleDiario = [];
             }
         } catch (error) {
+            if (request !== this._dashboardRequest) return;
+            this.state.evaluaciones = [];
+            this.state.selectedEvaluacion = null;
+            this.state.detalleDiario = [];
+            this._computeDashboard([]);
+            this._buildComparisonChart([]);
             console.error(
                 "Error cargando dashboard gerencial:",
                 error
@@ -708,7 +737,7 @@ export class EvaluacionPersonalDashboard extends Component {
                 }
             );
         } finally {
-            this.state.loading = false;
+            if (request === this._dashboardRequest) this.state.loading = false;
         }
     }
 
@@ -762,7 +791,7 @@ export class EvaluacionPersonalDashboard extends Component {
             }
 
             if (
-                Number(ev.bono_final || 0) > 0
+                ev.dashboard_aplica_bono && Number(ev.bono_final || 0) > 0
             ) {
                 conBono += 1;
             }
@@ -845,13 +874,13 @@ export class EvaluacionPersonalDashboard extends Component {
                 compare1Count
                     ? compare1Total /
                         compare1Count
-                    : 0,
+                    : null,
 
             variacionCompare2:
                 compare2Count
                     ? compare2Total /
                         compare2Count
-                    : 0,
+                    : null,
         };
 
         this.state.perfiles =
@@ -1174,109 +1203,116 @@ export class EvaluacionPersonalDashboard extends Component {
     // GRÁFICO GRANDE
     // ============================================================
 
+    // Los indicadores históricos provienen exclusivamente del servidor.
+    getChartMetrics() {
+        return [
+            { key: "produccion", label: "Cumplimiento de producción", unit: "%", max: 120, goal: 100 },
+            { key: "calidad", label: "Calidad del trabajo", unit: "%", max: 100 },
+            { key: "reparaciones", label: "Reparaciones: realizadas y meta", unit: "", target: "meta_taller", profiles: ["taller", "mixto"] },
+            { key: "servicios", label: "Servicios: realizados y meta", unit: "", target: "meta_servicios", profiles: ["servicios", "mixto"] },
+            { key: "encuestas", label: "Encuestas: respondidas y requeridas", unit: "", target: "encuestas_requeridas", profiles: ["servicios", "mixto"] },
+            { key: "promedio_encuestas", label: "Calificación de clientes", unit: "%", max: 100 },
+            { key: "reclamos", label: "Reclamos procedentes", unit: "" },
+            { key: "asistencia", label: "Asistencia", unit: "%", max: 100 },
+            { key: "apoyo", label: "Apoyo y colaboración", unit: "%", max: 100 },
+            { key: "puntaje_integral", label: "Evaluación integral", unit: "", max: 100 },
+            { key: "puntaje_bono", label: "Puntaje del bono", unit: "", max: 120, goal: 95 },
+            { key: "bono", label: "Bono individual", unit: "S/", max: 450 },
+        ];
+    }
+
+    getChartMetric() {
+        return this.getChartMetrics().find(item => item.key === this.state.chartMetric)
+            || this.getChartMetrics()[0];
+    }
+
+    onChangeChartMetric(event) {
+        this.state.chartMetric = event.target.value;
+        this._buildComparisonChart(this.state.evaluaciones);
+    }
+
+    onChangeChartTecnico(event) {
+        this.state.chartTecnico = event.target.value;
+        this._buildComparisonChart(this.state.evaluaciones);
+    }
+
     _buildComparisonChart(evaluaciones) {
-        const monthMap = new Map();
-
-        for (const ev of evaluaciones) {
-            const history =
-                Array.isArray(
-                    ev.dashboard_historial_12_meses
-                )
-                    ? ev.dashboard_historial_12_meses
-                    : [];
-
-            for (const item of history) {
-                if (!item.fecha) {
-                    continue;
-                }
-
-                const key =
-                    item.fecha.substring(
-                        0,
-                        7
-                    );
-
-                if (!monthMap.has(key)) {
-                    monthMap.set(
-                        key,
-                        {
-                            key,
-                            fecha:
-                                item.fecha,
-                        }
-                    );
-                }
+        if (!evaluaciones.some(ev => String(ev.usuario_id?.[0]) === this.state.chartTecnico)) {
+            this.state.chartTecnico = "todos";
+        }
+        const metric = this.getChartMetric();
+        const months = [];
+        if (evaluaciones.length) {
+            for (let offset = 11; offset >= 0; offset--) {
+                const date = new Date(Date.UTC(Number(this.state.anio), Number(this.state.mes) - 1 - offset, 1));
+                const key = `${date.getUTCFullYear()}-${this._pad(date.getUTCMonth() + 1)}`;
+                months.push({ key, fecha: `${key}-01` });
             }
         }
-
-        let months =
-            [...monthMap.values()].sort(
-                (a, b) =>
-                    a.key.localeCompare(
-                        b.key
-                    )
-            );
-
-        if (months.length > 8) {
-            months =
-                months.slice(-8);
+        const series = [];
+        for (const ev of evaluaciones) {
+            if (this.state.chartTecnico !== "todos" && String(ev.usuario_id?.[0]) !== this.state.chartTecnico) continue;
+            const history = Array.isArray(ev.dashboard_historial_12_meses) ? ev.dashboard_historial_12_meses : [];
+            const byMonth = new Map();
+            for (const item of history) {
+                if (!item?.fecha) continue;
+                const key = item.fecha.slice(0, 7);
+                const old = byMonth.get(key);
+                if (!old || item.fecha > old.fecha || (item.fecha === old.fecha && Number(item.id) > Number(old.id))) byMonth.set(key, item);
+            }
+            const valuesFor = key => months.map(month => {
+                const item = byMonth.get(month.key);
+                if (!item || (metric.profiles && !metric.profiles.includes(item.tipo_operativo))) return null;
+                if (metric.key === "promedio_encuestas" && !item.encuestas) return null;
+                const value = item[key];
+                return value === null || value === undefined || value === false || !Number.isFinite(Number(value)) ? null : Number(value);
+            });
+            const index = series.length;
+            series.push({ id: ev.id, index, name: this.getTecnicoName(ev), values: valuesFor(metric.key), target: false });
+            if (metric.target) {
+                series.push({ id: `${ev.id}_meta`, index, name: `${this.getTecnicoName(ev)} — meta`, values: valuesFor(metric.target), target: true });
+            }
         }
+        this.state.chartMonths = months;
+        this.state.chartSeries = series;
+    }
 
-        const monthKeys =
-            months.map(
-                (item) => item.key
-            );
+    getChartMax() {
+        const metric = this.getChartMetric();
+        const values = this.state.chartSeries.flatMap(series => series.values).filter(value => value !== null);
+        const maximum = Math.max(metric.max || 0, 1, ...values);
+        if (metric.max && maximum <= metric.max) return metric.max;
+        const step = maximum <= 5 ? 1 : maximum <= 20 ? 5 : maximum <= 100 ? 10 : maximum <= 500 ? 50 : 100;
+        return Math.ceil(maximum / step) * step;
+    }
 
-        const series =
-            evaluaciones.map(
-                (ev, index) => {
-                    const history =
-                        Array.isArray(
-                            ev.dashboard_historial_12_meses
-                        )
-                            ? ev.dashboard_historial_12_meses
-                            : [];
+    getChartTicks() {
+        const max = this.getChartMax();
+        const count = !this.getChartMetric().unit && max <= 5 ? Math.max(1, Math.ceil(max)) : 5;
+        return Array.from({ length: count + 1 }, (_, i) => max * (count - i) / count);
+    }
 
-                    const values =
-                        monthKeys.map(
-                            (key) => {
-                                const found =
-                                    history.find(
-                                        (item) =>
-                                            item.fecha &&
-                                            item.fecha.substring(
-                                                0,
-                                                7
-                                            ) ===
-                                                key
-                                    );
+    getChartValueLabel(value) {
+        if (value === null || value === undefined) return "Sin evaluación";
+        const unit = this.getChartMetric().unit;
+        const number = Number(value).toLocaleString("es-PE", { maximumFractionDigits: 2 });
+        return unit === "S/" ? `S/ ${number}` : `${number}${unit}`;
+    }
 
-                                return found
-                                    ? Number(
-                                        found.produccion ||
-                                            0
-                                    )
-                                    : null;
-                            }
-                        );
-
-                    return {
-                        id: ev.id,
-                        index,
-                        name:
-                            this.getTecnicoName(
-                                ev
-                            ),
-                        values,
-                    };
-                }
-            );
-
-        this.state.chartMonths =
-            months;
-
-        this.state.chartSeries =
-            series;
+    // Separa tramos para no unir meses que carecen de evaluación.
+    getChartSegments(series) {
+        const segments = [];
+        let segment = [];
+        (series.values || []).forEach((value, index) => {
+            if (value === null) {
+                if (segment.length) segments.push(segment.join(" "));
+                segment = [];
+            } else {
+                segment.push(`${this.getChartPointX(index)},${this.getChartPointY(value)}`);
+            }
+        });
+        if (segment.length) segments.push(segment.join(" "));
+        return segments;
     }
 
     getChartMonthLabel(month) {
@@ -1304,73 +1340,11 @@ export class EvaluacionPersonalDashboard extends Component {
     }
 
     getChartPolyline(series) {
-        const values =
-            series.values || [];
-
-        if (!values.length) {
-            return "";
-        }
-
-        const width = 1000;
-
-        const usableHeight = 205;
-        const top = 20;
-
-        const validValues =
-            values.filter(
-                (value) =>
-                    value !== null
-            );
-
-        const maxValue =
-            Math.max(
-                120,
-                ...validValues.map(
-                    (value) =>
-                        Number(value || 0)
-                )
-            );
-
-        const step =
-            values.length > 1
-                ? width /
-                    (values.length - 1)
-                : width;
-
-        const points = [];
-
-        values.forEach(
-            (value, index) => {
-                if (value === null) {
-                    return;
-                }
-
-                const x =
-                    index * step;
-
-                const normalized =
-                    Math.min(
-                        maxValue,
-                        Math.max(
-                            0,
-                            Number(value || 0)
-                        )
-                    ) /
-                    maxValue;
-
-                const y =
-                    top +
-                    usableHeight -
-                    normalized *
-                        usableHeight;
-
-                points.push(
-                    `${x},${y}`
-                );
-            }
-        );
-
-        return points.join(" ");
+        return (series.values || [])
+            .map((value, index) => value === null ? null :
+                `${this.getChartPointX(index)},${this.getChartPointY(value)}`)
+            .filter((point) => point !== null)
+            .join(" ");
     }
 
     getChartPointX(index) {
@@ -1388,29 +1362,7 @@ export class EvaluacionPersonalDashboard extends Component {
     }
 
     getChartPointY(value) {
-        const allValues = [];
-
-        for (
-            const series
-            of this.state.chartSeries
-        ) {
-            for (
-                const item
-                of series.values || []
-            ) {
-                if (item !== null) {
-                    allValues.push(
-                        Number(item || 0)
-                    );
-                }
-            }
-        }
-
-        const maxValue =
-            Math.max(
-                120,
-                ...allValues
-            );
+        const maxValue = this.getChartMax();
 
         const usableHeight = 205;
         const top = 20;
@@ -1449,8 +1401,10 @@ export class EvaluacionPersonalDashboard extends Component {
     async loadDetalleDiario(
         evaluacionId
     ) {
+        const request = ++this._detalleRequest;
+        this.state.detalleDiario = [];
         if (!evaluacionId) {
-            this.state.detalleDiario = [];
+            this.state.loadingDetalle = false;
             return;
         }
 
@@ -1495,9 +1449,11 @@ export class EvaluacionPersonalDashboard extends Component {
                     }
                 );
 
-            this.state.detalleDiario =
-                detalle;
+            if (request === this._detalleRequest) {
+                this.state.detalleDiario = detalle;
+            }
         } catch (error) {
+            if (request !== this._detalleRequest) return;
             console.error(
                 "Error cargando detalle diario:",
                 error
@@ -1510,8 +1466,9 @@ export class EvaluacionPersonalDashboard extends Component {
                 }
             );
         } finally {
-            this.state.loadingDetalle =
-                false;
+            if (request === this._detalleRequest) {
+                this.state.loadingDetalle = false;
+            }
         }
     }
 
@@ -1781,14 +1738,7 @@ export class EvaluacionPersonalDashboard extends Component {
     }
 
     async setCurrentMonth() {
-        const today =
-            new Date();
-
-        const currentMonth =
-            today.getMonth() + 1;
-
-        const currentYear =
-            today.getFullYear();
+        const { month: currentMonth, year: currentYear } = this._getCurrentPeriod();
 
         const previous =
             this._getPreviousMonth(
@@ -1962,7 +1912,10 @@ export class EvaluacionPersonalDashboard extends Component {
                 [false, "graph"],
             ],
 
-            domain,
+            domain: [
+                ["id", "in", this.state.evaluaciones.map((ev) => ev.id)],
+                ...domain,
+            ],
 
             target:
                 "current",
@@ -1986,9 +1939,9 @@ export class EvaluacionPersonalDashboard extends Component {
         await this.openFilteredEvaluaciones(
             [
                 [
-                    "bono_final",
-                    ">",
-                    0,
+                    "dashboard_aplica_bono",
+                    "=",
+                    true,
                 ],
             ],
             "Personal con bono"

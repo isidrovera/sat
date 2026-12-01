@@ -728,7 +728,7 @@ class EvaluacionPersonalDashboard(models.Model):
 
             elif porcentaje >= 100:
                 record.dashboard_resumen_produccion = (
-                    'Meta superada: %.2f%% de cumplimiento'
+                    ('Meta alcanzada: %.2f%% de cumplimiento' if porcentaje == 100 else 'Meta superada: %.2f%% de cumplimiento')
                     % porcentaje
                 )
 
@@ -788,7 +788,12 @@ class EvaluacionPersonalDashboard(models.Model):
             ('ticket_ids', 'in', tickets.ids),
         ]
 
-        return EvaluacionServicio.search(domain)
+        clientes = self._get_clientes_encuesta_bono(tickets)
+        return EvaluacionServicio.search(domain).filtered(
+            lambda ev: ev.partner_id.commercial_partner_id in clientes
+            and ev.partner_id.commercial_partner_id in
+            self._get_clientes_encuesta_bono(ev.ticket_ids & tickets)
+        )
 
     # ============================================================
     # ENCUESTAS
@@ -825,33 +830,20 @@ class EvaluacionPersonalDashboard(models.Model):
                 record.dashboard_porcentaje_cobertura_minima = 0.0
                 record.dashboard_cumple_encuestas = True
                 record.dashboard_resumen_encuestas = (
-                    'No aplica para técnico exclusivo de taller'
+                    'No aplica: técnico fijo de taller' if record.tipo_operativo == 'taller' else 'No aplica: sin servicios válidos en el periodo'
                 )
                 continue
 
             todas = record._dashboard_get_encuestas_periodo()
-
-            respondidas = todas.filtered(
-                lambda ev:
-                    ev.state == 'completed'
-                    and bool(ev.response_date)
-            )
-
-            total_generadas = len(todas)
-            total_respondidas = len(respondidas)
-            no_respondidas = max(
-                0,
-                total_generadas - total_respondidas,
-            )
-
-            requeridas = (
-                record.evaluaciones_servicio_minimas or 0
-            )
-
-            faltantes = max(
-                0,
-                requeridas - total_respondidas,
-            )
+            # La cobertura oficial se calcula exclusivamente en evaluacion.personal.
+            respondidas = record.evaluacion_servicio_ids
+            clientes_respondidos = respondidas.mapped('partner_id.commercial_partner_id')
+            clientes_generados = todas.mapped('partner_id.commercial_partner_id') | clientes_respondidos
+            total_generadas = len(clientes_generados)
+            total_respondidas = record.evaluaciones_servicio_count or 0
+            no_respondidas = max(0, total_generadas - total_respondidas)
+            requeridas = record.evaluaciones_servicio_minimas or 0
+            faltantes = record.evaluaciones_servicio_faltantes or 0
 
             if total_generadas > 0:
                 porcentaje_respuesta = (
@@ -872,11 +864,7 @@ class EvaluacionPersonalDashboard(models.Model):
             else:
                 porcentaje_cobertura = 100.0
 
-            cumple = (
-                faltantes == 0
-                if requeridas > 0
-                else True
-            )
+            cumple = record.cumple_minimo_evaluaciones
 
             record.dashboard_encuestas_generadas = total_generadas
             record.dashboard_encuestas_respondidas = total_respondidas
@@ -896,7 +884,7 @@ class EvaluacionPersonalDashboard(models.Model):
 
             if cumple:
                 record.dashboard_resumen_encuestas = (
-                    '%s respondidas / %s requeridas - cumple cobertura'
+                    '%s clientes respondieron / %s requeridos - cumple'
                     % (
                         total_respondidas,
                         requeridas,
@@ -904,7 +892,7 @@ class EvaluacionPersonalDashboard(models.Model):
                 )
             else:
                 record.dashboard_resumen_encuestas = (
-                    '%s respondidas / %s requeridas - faltan %s'
+                    '%s clientes respondieron / %s requeridos - faltan %s'
                     % (
                         total_respondidas,
                         requeridas,
@@ -1077,6 +1065,7 @@ class EvaluacionPersonalDashboard(models.Model):
         'cumple_minimo_evaluaciones',
         'evaluaciones_servicio_faltantes',
         'evaluaciones_servicio_minimas',
+        'evaluaciones_servicio_count',
         'tickets_validos_bono',
         'cierre_confirmado_disponible',
     )
@@ -1113,11 +1102,10 @@ class EvaluacionPersonalDashboard(models.Model):
                 and not record.cumple_minimo_evaluaciones
             ):
                 motivos.append(
-                    'Faltan %s encuesta(s) respondida(s) para cumplir '
-                    'la cobertura mínima.'
-                    % (
-                        record.evaluaciones_servicio_faltantes or 0
-                    )
+                    'Respondieron %s de %s clientes requeridos; faltan %s.'
+                    % (record.evaluaciones_servicio_count or 0,
+                       record.evaluaciones_servicio_minimas or 0,
+                       record.evaluaciones_servicio_faltantes or 0)
                 )
 
             # --------------------------------------------
@@ -1167,15 +1155,15 @@ class EvaluacionPersonalDashboard(models.Model):
                 record.dashboard_motivos_bloqueo_bono = False
 
                 record.dashboard_motivo_bono_corto = (
-                    'Cumple condiciones del bono mensual'
+                    ('Cumple las condiciones y obtiene S/ %.2f%s.' % (bono,
+                     ' (incluye bono adicional)' if record.aplica_acelerador else ''))
                 )
 
             else:
                 record.dashboard_motivos_bloqueo_bono = False
 
                 record.dashboard_motivo_bono_corto = (
-                    'Cumple condiciones obligatorias, pero el '
-                    'puntaje total no alcanza una escala de bono'
+                    'Obtuvo %.2f puntos; necesita al menos 95 puntos.' % (record.puntaje_total_bono or 0.0)
                 )
 
             if bloqueado:
@@ -1213,6 +1201,14 @@ class EvaluacionPersonalDashboard(models.Model):
         'necesita_capacitacion',
         'bono_final',
         'dashboard_bono_bloqueado',
+        'dashboard_motivo_bono_corto',
+        'dashboard_motivos_bloqueo_bono',
+        'dashboard_periodo',
+        'dashboard_tipo_operativo_texto',
+        'dashboard_detalle_taller',
+        'dashboard_detalle_servicios',
+        'evaluaciones_servicio_count',
+        'evaluaciones_servicio_minimas',
     )
     def _compute_dashboard_estado(self):
         for record in self:
@@ -1305,11 +1301,14 @@ class EvaluacionPersonalDashboard(models.Model):
                 % reclamos,
             ]
 
+            if record.tipo_operativo in ('taller', 'mixto'):
+                lineas.append(record.dashboard_detalle_taller or '')
             if record.tipo_operativo in ('servicios', 'mixto'):
+                lineas.append(record.dashboard_detalle_servicios or '')
                 lineas.extend([
-                    'Evaluaciones respondidas: %s.'
+                    'Clientes con encuesta respondida: %s.'
                     % record.evaluaciones_servicio_count,
-                    'Evaluaciones mínimas requeridas: %s.'
+                    'Clientes requeridos: %s.'
                     % record.evaluaciones_servicio_minimas,
                 ])
 
@@ -1318,6 +1317,7 @@ class EvaluacionPersonalDashboard(models.Model):
                 % (record.bono_final or 0.0),
                 'Estado: %s.'
                 % alerta,
+                'Motivo: %s' % (record.dashboard_motivos_bloqueo_bono or record.dashboard_motivo_bono_corto or ''),
             ])
 
             record.dashboard_resumen_general = '\n'.join(
@@ -1625,6 +1625,21 @@ class EvaluacionPersonalDashboard(models.Model):
         'puntaje_calidad_real',
         'bono_final',
         'reclamos_procedentes_count',
+        'tipo_operativo',
+        'meta_taller_ajustada',
+        'meta_servicios_ajustada',
+        'reparaciones_validas_bono',
+        'tickets_validos_bono',
+        'evaluaciones_servicio_count',
+        'evaluaciones_servicio_minimas',
+        'evaluaciones_servicio_faltantes',
+        'evaluaciones_criticas_count',
+        'promedio_evaluacion_servicio',
+        'puntaje_asistencia_real',
+        'puntaje_apoyo_real',
+        'puntaje_total',
+        'puntaje_total_bono',
+        'faltas_injustificadas_equivalentes',
     )
     def _compute_dashboard_historial(self):
         Evaluacion = self.env['evaluacion.personal']
@@ -1655,6 +1670,14 @@ class EvaluacionPersonalDashboard(models.Model):
                 ],
                 order='fecha asc, id asc',
             )
+
+            # Una evaluación por técnico y mes: última fecha e ID.
+            # Evita duplicar meses en gráficos y promedios.
+            por_mes = {}
+            for evaluacion in evaluaciones:
+                if evaluacion.fecha:
+                    por_mes[evaluacion.fecha.replace(day=1)] = evaluacion
+            evaluaciones = [por_mes[mes] for mes in sorted(por_mes)]
 
             historial = []
 
@@ -1719,6 +1742,16 @@ class EvaluacionPersonalDashboard(models.Model):
                         evaluacion.evaluaciones_servicio_minimas
                         or 0
                     ),
+                    'promedio_encuestas': (
+                        round(evaluacion.promedio_evaluacion_servicio or 0.0, 2)
+                        if evaluacion.tipo_operativo in ('servicios', 'mixto')
+                        and evaluacion.evaluaciones_servicio_count else None
+                    ),
+                    'apoyo': round(evaluacion.puntaje_apoyo_real or 0.0, 2),
+                    'puntaje_integral': round(evaluacion.puntaje_total or 0.0, 2),
+                    'encuestas_faltantes': evaluacion.evaluaciones_servicio_faltantes or 0,
+                    'encuestas_criticas': evaluacion.evaluaciones_criticas_count or 0,
+                    'faltas_injustificadas': evaluacion.faltas_injustificadas_equivalentes or 0.0,
                     'bono': round(
                         evaluacion.bono_final or 0.0,
                         2,
@@ -1905,10 +1938,9 @@ class EvaluacionPersonalDashboard(models.Model):
 
         encuestas = self._dashboard_get_encuestas_periodo()
 
+        clientes_respondidos = self.evaluacion_servicio_ids.mapped('partner_id.commercial_partner_id')
         pendientes = encuestas.filtered(
-            lambda ev:
-                ev.state != 'completed'
-                or not ev.response_date
+            lambda ev: ev.partner_id.commercial_partner_id not in clientes_respondidos
         )
 
         return {

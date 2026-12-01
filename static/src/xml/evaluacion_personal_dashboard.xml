@@ -569,7 +569,7 @@
 
                         <div class="o_eval_kpi_content">
 
-                            <span>Encuestas respondidas</span>
+                            <span>Encuestas por cliente</span>
 
                             <strong>
                                 <t t-esc="state.kpis.encuestasRespondidas"/>
@@ -578,7 +578,7 @@
                             </strong>
 
                             <small>
-                                Respondidas / requeridas
+                                Clientes que respondieron / mínimo requerido
                             </small>
 
                         </div>
@@ -646,6 +646,8 @@
                         La producción se calcula respecto a la
                         <strong>meta ajustada individual</strong>
                         de cada técnico según su perfil y disponibilidad.
+                        En taller se considera la cantidad de máquinas disponibles y la redistribución del trabajo.
+                        Las encuestas se cuentan por clientes distintos: hasta 10 al mes, o todos los atendidos si son menos de 10.
                     </span>
 
                 </div>
@@ -876,7 +878,7 @@
                                         t-attf-class="o_eval_goal_badge #{ev.dashboard_cumple_meta ? 'success' : ev.dashboard_cumple_minimo_bono_produccion ? 'primary' : 'danger'}">
 
                                         <t t-if="ev.dashboard_cumple_meta">
-                                            Meta superada
+                                            Meta cumplida
                                         </t>
 
                                         <t t-elif="ev.dashboard_cumple_minimo_bono_produccion">
@@ -997,10 +999,10 @@
                                             <div>
 
                                                 <strong
-                                                    t-esc="ev.dashboard_encuestas_no_respondidas || 0"/>
+                                                    t-esc="Math.max(0, (ev.dashboard_encuestas_requeridas || 0) - (ev.dashboard_encuestas_respondidas || 0))"/>
 
                                                 <span>
-                                                    Sin responder
+                                                    Faltan para el mínimo
                                                 </span>
 
                                             </div>
@@ -1025,8 +1027,8 @@
 
                                         <div class="o_eval_not_apply">
 
-                                            No aplica para técnico
-                                            de taller
+                                            <t t-if="ev.tipo_operativo == 'taller'">No aplica: taller fijo</t>
+                                            <t t-else="">No aplica: sin servicios en el periodo</t>
 
                                         </div>
 
@@ -1108,7 +1110,8 @@
 
                                         <i class="fa fa-check-circle"/>
 
-                                        Cumple bono
+                                        Accede al bono
+                                        <div class="small mt-1" t-esc="ev.dashboard_motivo_bono_corto"/>
 
                                     </div>
 
@@ -1444,135 +1447,88 @@
                     <div class="o_eval_comparison_chart">
 
                         <div class="o_eval_chart_header">
-
                             <div>
-
-                                <strong>
-                                    Producción mensual
-                                </strong>
-
-                                <span>
-                                    Últimos meses disponibles
-                                </span>
-
+                                <strong t-esc="getChartMetric().label"/>
+                                <span>Últimos 12 meses hasta el periodo seleccionado</span>
                             </div>
-
-
-                            <div class="o_eval_chart_legend">
-
-                                <t
-                                    t-foreach="state.chartSeries"
-                                    t-as="series"
-                                    t-key="'legend_' + series.id">
-
-                                    <span
-                                        t-attf-class="series-#{series.index % 6}">
-
-                                        <i/>
-
-                                        <t t-esc="series.name"/>
-
-                                    </span>
-
-                                </t>
-
-                            </div>
-
                         </div>
 
+                        <div class="d-flex flex-wrap gap-3 mb-3">
+                            <div class="flex-grow-1">
+                                <label class="form-label" for="eval_chart_metric">Indicador histórico</label>
+                                <select id="eval_chart_metric" class="form-select" t-att-value="state.chartMetric" t-on-change="onChangeChartMetric">
+                                    <t t-foreach="getChartMetrics()" t-as="metric" t-key="metric.key">
+                                        <option t-att-value="metric.key" t-att-selected="state.chartMetric === metric.key" t-esc="metric.label"/>
+                                    </t>
+                                </select>
+                            </div>
+                            <div class="flex-grow-1">
+                                <label class="form-label" for="eval_chart_tecnico">Técnico</label>
+                                <select id="eval_chart_tecnico" class="form-select" t-att-value="state.chartTecnico" t-on-change="onChangeChartTecnico">
+                                    <option value="todos" t-att-selected="state.chartTecnico === 'todos'">Todos los técnicos del periodo</option>
+                                    <t t-foreach="state.evaluaciones" t-as="ev" t-key="ev.id">
+                                        <option t-if="ev.usuario_id" t-att-value="String(ev.usuario_id[0])" t-att-selected="state.chartTecnico === String(ev.usuario_id[0])" t-esc="getTecnicoName(ev)"/>
+                                    </t>
+                                </select>
+                            </div>
+                        </div>
 
-                        <t t-if="state.chartMonths.length">
-
-                            <div class="o_eval_chart_wrapper">
-
-                                <div class="o_eval_chart_y_axis">
-
-                                    <span>120%</span>
-                                    <span>100%</span>
-                                    <span>80%</span>
-                                    <span>60%</span>
-                                    <span>40%</span>
-                                    <span>0%</span>
-
-                                </div>
-
-
-                                <div class="o_eval_chart_canvas">
-
-                                    <div class="o_eval_goal_line">
-
-                                        <span>
-                                            Meta 100%
-                                        </span>
-
-                                    </div>
-
-
-                                    <svg
-                                        viewBox="0 0 1000 250"
-                                        preserveAspectRatio="none">
-
-                                        <t
-                                            t-foreach="state.chartSeries"
-                                            t-as="series"
-                                            t-key="'chart_' + series.id">
-
-                                            <polyline
-                                                t-att-points="getChartPolyline(series)"
-                                                t-attf-class="o_eval_chart_line series-#{series.index % 6}"
-                                                fill="none"/>
-
-
-                                            <t
-                                                t-foreach="series.values"
-                                                t-as="value"
-                                                t-key="'point_' + series.id + '_' + value_index">
-
-                                                <circle
-                                                    t-if="value !== null"
-                                                    t-att-cx="getChartPointX(value_index)"
-                                                    t-att-cy="getChartPointY(value)"
-                                                    r="5"
-                                                    t-attf-class="o_eval_chart_point series-#{series.index % 6}"/>
-
+                        <t t-if="state.chartMonths.length &amp;&amp; state.chartSeries.some(series => series.values.some(value => value !== null))">
+                            <div class="o_eval_chart_legend d-flex flex-wrap mb-2">
+                                <t t-foreach="state.chartSeries" t-as="series" t-key="'legend_' + series.id">
+                                    <span t-if="series.values.some(value => value !== null)" t-attf-class="series-#{series.index % 6}">
+                                        <i t-att-style="series.target ? 'background:transparent;border-top:2px dashed currentColor' : ''"/>
+                                        <t t-esc="series.name"/>
+                                    </span>
+                                </t>
+                            </div>
+                            <div class="small text-muted mb-2">
+                                Los meses sin datos o sin indicador aplicable quedan vacíos.
+                                <t t-if="getChartMetric().target"> Las líneas discontinuas representan las metas asignadas.</t>
+                                <t t-if="getChartMetric().goal"> Referencia: <t t-esc="getChartValueLabel(getChartMetric().goal)"/>.</t>
+                            </div>
+                            <div class="overflow-auto">
+                                <svg viewBox="-100 0 1160 270" style="width:100%;min-width:640px;height:auto" role="img" t-att-aria-label="getChartMetric().label">
+                                    <t t-foreach="getChartTicks()" t-as="tick" t-key="tick_index">
+                                        <line x1="0" x2="1000" t-att-y1="getChartPointY(tick)" t-att-y2="getChartPointY(tick)" stroke="#94a3b8" stroke-opacity="0.35"/>
+                                        <text x="-12" t-att-y="getChartPointY(tick) + 4" text-anchor="end" font-size="13" fill="currentColor" t-esc="getChartValueLabel(tick)"/>
+                                    </t>
+                                    <line t-if="getChartMetric().goal" x1="0" x2="1000" t-att-y1="getChartPointY(getChartMetric().goal)" t-att-y2="getChartPointY(getChartMetric().goal)" stroke="#64748b" stroke-dasharray="7 5"/>
+                                    <t t-foreach="state.chartSeries" t-as="series" t-key="'chart_' + series.id">
+                                        <t t-foreach="getChartSegments(series)" t-as="segment" t-key="segment_index">
+                                            <polyline t-att-points="segment" t-attf-class="o_eval_chart_line series-#{series.index % 6}" t-att-style="series.target ? 'stroke-dasharray:8 5;opacity:.75' : ''" fill="none"/>
+                                        </t>
+                                        <t t-foreach="series.values" t-as="value" t-key="value_index">
+                                            <circle t-if="value !== null" t-att-cx="getChartPointX(value_index)" t-att-cy="getChartPointY(value)" t-att-r="series.target ? 3 : 5" t-attf-class="o_eval_chart_point series-#{series.index % 6}">
+                                                <title><t t-esc="series.name"/> · <t t-esc="getChartMonthLabel(state.chartMonths[value_index])"/>: <t t-esc="getChartValueLabel(value)"/></title>
+                                            </circle>
+                                        </t>
+                                    </t>
+                                    <t t-foreach="state.chartMonths" t-as="month" t-key="month.key">
+                                        <text t-att-x="getChartPointX(month_index)" y="250" text-anchor="middle" font-size="13" fill="currentColor" t-esc="getChartMonthLabel(month)"/>
+                                    </t>
+                                </svg>
+                            </div>
+                            <details class="mt-3">
+                                <summary class="fw-bold">Ver valores mensuales del gráfico</summary>
+                                <div class="table-responsive mt-2">
+                                    <table class="table table-sm align-middle">
+                                        <thead><tr><th>Indicador / técnico</th><t t-foreach="state.chartMonths" t-as="month" t-key="month.key"><th class="text-end" t-esc="getChartMonthLabel(month)"/></t></tr></thead>
+                                        <tbody>
+                                            <t t-foreach="state.chartSeries" t-as="series" t-key="series.id">
+                                                <tr t-if="series.values.some(value => value !== null)">
+                                                    <th t-esc="series.name"/>
+                                                    <t t-foreach="series.values" t-as="value" t-key="value_index"><td class="text-end text-nowrap" t-esc="value === null ? '—' : getChartValueLabel(value)"/></t>
+                                                </tr>
                                             </t>
-
-                                        </t>
-
-                                    </svg>
-
-
-                                    <div class="o_eval_chart_x_axis">
-
-                                        <t
-                                            t-foreach="state.chartMonths"
-                                            t-as="month"
-                                            t-key="'axis_' + month.key">
-
-                                            <span
-                                                t-esc="getChartMonthLabel(month)"/>
-
-                                        </t>
-
-                                    </div>
-
+                                        </tbody>
+                                    </table>
                                 </div>
-
-                            </div>
-
+                            </details>
                         </t>
-
-
                         <t t-else="">
-
-                            <div class="o_eval_empty_chart">
-
-                                No existe historial suficiente.
-
-                            </div>
-
+                            <div class="o_eval_empty_chart">No existen datos históricos aplicables para este indicador y selección.</div>
                         </t>
-
                     </div>
 
 
@@ -1672,13 +1628,13 @@
 
                                     <th>Técnico</th>
                                     <th>Perfil</th>
-                                    <th>Meta</th>
-                                    <th>Real</th>
+                                    <th>Meta asignada</th>
+                                    <th>Realizado</th>
                                     <th>Producción</th>
                                     <th>Calidad</th>
                                     <th>Encuestas</th>
                                     <th>Reclamos</th>
-                                    <th>Bono</th>
+                                    <th>Bono individual y motivo</th>
 
                                     <th>
                                         vs
@@ -1730,12 +1686,20 @@
 
 
                                         <td>
-                                            <t t-esc="getFloat(ev.dashboard_meta_principal)"/>
+                                            <t t-if="ev.tipo_operativo == 'mixto'">
+                                                <div>Taller: <t t-esc="getFloat(ev.meta_taller_ajustada)"/></div>
+                                                <div>Servicios: <t t-esc="getFloat(ev.meta_servicios_ajustada)"/></div>
+                                            </t>
+                                            <t t-else=""><t t-esc="getFloat(ev.dashboard_meta_principal)"/></t>
                                         </td>
 
 
                                         <td>
-                                            <t t-esc="getFloat(ev.dashboard_real_principal)"/>
+                                            <t t-if="ev.tipo_operativo == 'mixto'">
+                                                <div>Taller: <t t-esc="ev.reparaciones_validas_bono || 0"/></div>
+                                                <div>Servicios: <t t-esc="ev.tickets_validos_bono || 0"/></div>
+                                            </t>
+                                            <t t-else=""><t t-esc="getFloat(ev.dashboard_real_principal)"/></t>
                                         </td>
 
 
@@ -1789,6 +1753,7 @@
                                                 <t t-esc="getMoney(ev.bono_final)"/>
 
                                             </strong>
+                                            <div class="small text-muted" t-esc="ev.dashboard_motivo_bono_corto"/>
 
                                         </td>
 
@@ -1941,6 +1906,20 @@
 
                     </t>
 
+
+                    <t t-else="">
+                        <div t-attf-class="o_eval_bono_explanation #{state.selectedEvaluacion.dashboard_aplica_bono ? 'success' : 'danger'}">
+                            <i t-attf-class="fa #{state.selectedEvaluacion.dashboard_aplica_bono ? 'fa-check-circle' : 'fa-info-circle'}"/>
+                            <div>
+                                <strong>
+                                    <t t-if="state.selectedEvaluacion.dashboard_aplica_bono">Accede al bono</t>
+                                    <t t-else="">No accede al bono</t>
+                                    — <t t-esc="getMoney(state.selectedEvaluacion.bono_final)"/>
+                                </strong>
+                                <div t-esc="state.selectedEvaluacion.dashboard_motivo_bono_corto"/>
+                            </div>
+                        </div>
+                    </t>
 
                     <div class="o_eval_availability_grid">
 

@@ -7,7 +7,6 @@ from datetime import datetime, date, timedelta, time
 import calendar
 import babel
 import base64
-import math
 import pytz
 import traceback
 
@@ -615,9 +614,8 @@ class EvaluacionPersonal(models.Model):
         compute='_compute_calidad_bono',
         store=True,
         help=(
-            'Para técnicos de servicios y mixtos se requiere el 30% de los '
-            'servicios finalizados, redondeado hacia arriba. No aplica a '
-            'técnicos exclusivos de taller.'
+            'Hasta 10 clientes distintos por mes, o todos los clientes atendidos '
+            'si son menos de 10. No aplica a técnicos exclusivos de taller.'
         )
     )
 
@@ -1021,8 +1019,8 @@ class EvaluacionPersonal(models.Model):
 
         Cobertura de encuestas:
         - Solo aplica a técnicos de servicios/alquiler y técnicos mixtos.
-        - Se exige el 30% de los servicios finalizados, redondeado hacia arriba.
-        - Cada evaluación nueva corresponde a un ticket/servicio de una máquina.
+        - Se requieren hasta 10 clientes distintos atendidos durante el mes.
+        - Una encuesta puede cubrir varios tickets del mismo cliente.
         - Taller no requiere evaluaciones, pero sus reclamos sí afectan calidad.
         - Toda evaluación menor a 100% reduce el promedio del cliente.
         - Una evaluación menor a 70% además aplica una penalidad crítica.
@@ -1058,15 +1056,9 @@ class EvaluacionPersonal(models.Model):
             record.evaluacion_servicio_ids = [(6, 0, evaluaciones.ids)]
             record.evaluaciones_servicio_count = len(evaluaciones)
 
-            # El cron de encuestas crea una evaluación por cada ticket finalizado.
-            # Para servicios y mixtos se exige el 30% del total mensual. Se usa
-            # ceil para que 1, 2 o 3 servicios requieran al menos una respuesta.
             tickets_servicio = len(tickets_periodo) if aplica_evaluaciones else 0
-            minimo_evaluaciones = (
-                math.ceil(tickets_servicio * 0.30)
-                if tickets_servicio > 0
-                else 0
-            )
+            clientes_atendidos = record._get_clientes_encuesta_bono(tickets_periodo)
+            minimo_evaluaciones = min(10, len(clientes_atendidos)) if aplica_evaluaciones else 0
             evaluaciones_respondidas = len(evaluaciones)
             evaluaciones_faltantes = max(
                 0,
@@ -1184,7 +1176,14 @@ class EvaluacionPersonal(models.Model):
         'tickets_validos_bono',
         'tipo_operativo',
         'usuario_id',
-        'fecha'
+        'fecha',
+        'meta_taller_ajustada', 'meta_servicios_ajustada',
+        'reparaciones_validas_bono', 'porcentaje_produccion_taller',
+        'porcentaje_produccion_servicios', 'evaluaciones_servicio_count',
+        'promedio_evaluacion_servicio', 'penalidad_evaluaciones_servicio',
+        'puntaje_calidad_real', 'puntaje_asistencia_real', 'puntaje_apoyo_real',
+        'puntaje_produccion_bono', 'puntaje_calidad_bono',
+        'puntaje_asistencia_bono', 'puntaje_apoyo_bono', 'bono_extra_sobreproduccion'
     )
     def _compute_monto_bono(self):
         """Calcula el monto y genera una explicación legible para gerencia."""
@@ -1256,161 +1255,83 @@ class EvaluacionPersonal(models.Model):
             else:
                 penalidad_reclamos = 50
 
-            if record.tipo_operativo in ('servicios', 'mixto'):
-                detalle_evaluaciones = [
-                    '- Servicios finalizados considerados: %s.' % record.tickets_validos_bono,
-                    '- Evaluaciones respondidas requeridas: %s (30%% de los servicios, redondeado hacia arriba).' % record.evaluaciones_servicio_minimas,
-                    '- Evaluaciones respondidas registradas: %s.' % record.evaluaciones_servicio_count,
-                    '- Evaluaciones aún faltantes: %s.' % record.evaluaciones_servicio_faltantes,
-                    '- Evaluaciones críticas menores a 70%%: %s.' % record.evaluaciones_criticas_count,
-                    '- Promedio de evaluaciones respondidas: %.2f%%. Todo resultado menor a 100%% reduce la calidad.' % record.promedio_evaluacion_servicio,
-                ]
-            else:
-                detalle_evaluaciones = [
-                    '- Evaluaciones de servicio: no aplican para el técnico exclusivo de taller.',
-                    '- Los reclamos procedentes sí afectan su puntaje de calidad.',
-                ]
+            motivos = []
+            if bloqueado_por_cierre:
+                motivos.append('Pendiente de confirmar la meta mensual de taller.')
+            if bloqueado_por_produccion:
+                motivos.append('Producción de %.2f%%; se requiere al menos 95%%.' % record.porcentaje_produccion_total)
+            if bloqueado_por_evaluaciones:
+                motivos.append('Respondieron %s de %s clientes requeridos. Faltan %s encuestas.' % (
+                    record.evaluaciones_servicio_count, record.evaluaciones_servicio_minimas,
+                    record.evaluaciones_servicio_faltantes))
+            if bloqueado_por_reclamos:
+                motivos.append('Registró %s reclamos procedentes; el límite para acceder al bono es 4.' % reclamos)
+            if not bono_bloqueado and not bono:
+                motivos.append('Obtuvo %.2f puntos; se requieren al menos 95 puntos.' % resultado)
 
             resumen = [
-                'RESUMEN PARA GERENCIA',
-                'Técnico: %s' % (record.usuario_id.name or 'Sin técnico'),
-                'Periodo: %s %s' % (record.mes or '', record.anio or ''),
-                'Perfil aplicado: %s.' % tipo_texto,
-                '',
-                'CRITERIO DE PONDERACIÓN APROBADO',
-                '- Producción 50%%: recibe el mayor peso porque mide el cumplimiento '
-                'directo de la meta operativa del taller, cuya referencia mensual es '
-                '60 máquinas por técnico, ajustada por su disponibilidad real. Para servicios, la referencia es 45 tickets por técnico.',
-                '- Calidad 25%%: conserva un peso relevante para evitar que el aumento '
-                'de producción se logre a costa de errores, reclamos procedentes o '
-                'evaluaciones negativas del cliente.',
-                '- Asistencia 15%%: reconoce que la presencia y continuidad del técnico '
-                'son necesarias para cumplir la planificación mensual.',
-                '- Apoyo y trabajo en equipo 10%%: mantiene la valoración de la '
-                'colaboración, sin desplazar los indicadores objetivos de producción, '
-                'calidad y asistencia.',
-                '- La ponderación total es 100%% y no modifica la forma en que se '
-                'calculan producción, reclamos, encuestas, faltas o apoyo; únicamente '
-                'cambia el peso de cada resultado dentro del bono.',
-                '',
-                '1. PRODUCCIÓN',
-                '- Taller: %s reparaciones finalizadas / meta ajustada %.2f = %.2f%%.' % (
-                    record.reparaciones_validas_bono,
-                    record.meta_taller_ajustada,
-                    record.porcentaje_produccion_taller,
-                ),
-                '- Servicios: %s tickets finalizados / meta ajustada %.2f = %.2f%%.' % (
-                    record.tickets_validos_bono,
-                    record.meta_servicios_ajustada,
-                    record.porcentaje_produccion_servicios,
-                ),
-                '- Producción total aplicada: %.2f%%. Aporta %.2f puntos de 50.' % (
-                    record.porcentaje_produccion_total,
-                    record.puntaje_produccion_bono,
-                ),
-                '',
-                '2. DISPONIBILIDAD Y AJUSTES',
-                '- Días laborables equivalentes: %.2f.' % record.dias_laborables_equivalentes,
-                '- Días descontados por vacaciones, salud o capacitación: %.2f.' % record.dias_ausencia_equivalentes,
-                '- Días ocupados en tickets de servicio: %.2f.' % record.dias_servicio_equivalentes,
-                '- Permisos personales y faltas no reducen la meta de producción.',
-                '',
-                '3. CIERRE MENSUAL DE PRODUCCIÓN',
-                '- Cierre aplicado: %s.' % (
-                    cierre.name if cierre else 'No existe cierre confirmado'
-                ),
-                '- Pool mensual exigible: %s máquinas.' % (
-                    cierre.pool_total_exigible if cierre else 0
-                ),
-                '- Participación del técnico: %.2f%%.' % (
-                    linea_cierre.porcentaje_participacion if linea_cierre else 0.0
-                ),
-                '- Horas disponibles de taller: %.2f.' % (
-                    linea_cierre.horas_taller_disponibles if linea_cierre else 0.0
-                ),
-                '- Explicación de la meta: %s' % (
-                    linea_cierre.motivo_calculo
-                    if linea_cierre and linea_cierre.motivo_calculo
-                    else 'Sin explicación disponible.'
-                ),
-                '',
-                '4. CALIDAD',
-                '- Reclamos procedentes que afectan al técnico: %s. Penalidad escalonada: -%s puntos.' % (
-                    reclamos,
-                    penalidad_reclamos,
-                ),
-            ] + detalle_evaluaciones + [
-                '- Puntaje final de calidad: %.2f%%. Aporta %.2f puntos de 25.' % (
-                    record.puntaje_calidad_real,
-                    record.puntaje_calidad_bono,
-                ),
-                '',
-                '5. ASISTENCIA Y APOYO',
-                '- Faltas injustificadas equivalentes: %.2f. Puntaje asistencia: %.2f%%. '
-                'Aporta %.2f puntos de 15.' % (
-                    record.faltas_injustificadas_equivalentes,
-                    record.puntaje_asistencia_real,
-                    record.puntaje_asistencia_bono,
-                ),
-                '- Puntaje apoyo / trabajo en equipo: %.2f%%. '
-                'Aporta %.2f puntos de 10.' % (
-                    record.puntaje_apoyo_real,
-                    record.puntaje_apoyo_bono,
-                ),
-                '',
-                '6. RESULTADO',
-                '- Resultado total: %.2f%%.' % resultado,
-                '- Bono base calculado: S/ %.2f.' % bono,
+                'RESULTADO DE LA EVALUACIÓN',
+                '%s — S/ %.2f' % ('Accede al bono' if bono else 'No accede al bono', bono + acelerador),
+                'Puntaje final: %.2f puntos.' % resultado,
             ]
-
-            if bloqueado_por_evaluaciones:
-                resumen.extend([
-                    '- BONO BLOQUEADO: faltan %s tickets con evaluación respondida.' % (
-                        record.evaluaciones_servicio_faltantes
-                    ),
-                    '  Solo cuentan evaluaciones en estado Completada y con fecha de respuesta.',
-                ])
-
-            if bloqueado_por_reclamos:
-                resumen.append(
-                    '- BONO BLOQUEADO: tiene %s reclamos procedentes; desde 5 reclamos no corresponde bono.'
-                    % reclamos
-                )
-
-            if bloqueado_por_cierre:
-                resumen.append(
-                    '- BONO BLOQUEADO: no existe un cierre mensual confirmado con una meta asignada para este técnico.'
-                )
-
-            if bloqueado_por_produccion:
-                resumen.append(
-                    '- BONO BLOQUEADO: la producción fue %.2f%% y se requiere como mínimo 95%% para acceder al bono.'
-                    % record.porcentaje_produccion_total
-                )
-
-            if aplica_acelerador:
-                resumen.append('- Acelerador aplicado: S/ 100.00.')
+            if motivos:
+                resumen.extend(motivos)
             else:
+                resumen.append('Cumplió las condiciones obligatorias y alcanzó el puntaje del bono de S/ %.2f.' % bono)
+            resumen.extend(['', 'PRODUCCIÓN', 'Perfil: %s.' % tipo_texto])
+            if requiere_cierre:
+                resumen.append('Taller: %s de %.2f máquinas (%.2f%%).' % (
+                    record.reparaciones_validas_bono, record.meta_taller_ajustada,
+                    record.porcentaje_produccion_taller))
+                if linea_cierre:
+                    resumen.append('Máquinas disponibles en el mes: %s.' % cierre.pool_total_exigible)
+                    if linea_cierre.motivo_calculo:
+                        resumen.append(linea_cierre.motivo_calculo)
+            if record.tipo_operativo in ('servicios', 'mixto'):
+                resumen.append('Servicios: %s de %.2f (%.2f%%).' % (
+                    record.tickets_validos_bono, record.meta_servicios_ajustada,
+                    record.porcentaje_produccion_servicios))
+            resumen.append('Cumplimiento total: %.2f%%.' % record.porcentaje_produccion_total)
+            resumen.extend(['', 'CALIDAD',
+                'Reclamos procedentes: %s. Descuento por reclamos: %s puntos de calidad interna.' % (reclamos, penalidad_reclamos),
+            ])
+            if requiere_evaluaciones:
+                resumen.extend([
+                    'Clientes con encuesta respondida: %s de %s requeridos.' % (record.evaluaciones_servicio_count, record.evaluaciones_servicio_minimas),
+                    'Encuestas faltantes: %s. Evaluaciones críticas: %s.' % (record.evaluaciones_servicio_faltantes, record.evaluaciones_criticas_count),
+                    'Promedio de clientes: %.2f%%.' % record.promedio_evaluacion_servicio if record.evaluaciones_servicio_count else 'Sin respuestas válidas de clientes.',
+                    'Descuento por encuestas: %.2f puntos de calidad interna.' % record.penalidad_evaluaciones_servicio,
+                ])
+            else:
+                resumen.append('Encuestas: no aplica en este periodo.')
+            resumen.extend([
+                'Calidad final: %.2f%%.' % record.puntaje_calidad_real,
+                '', 'ASISTENCIA Y COLABORACIÓN',
+                'Faltas injustificadas: %.2f días equivalentes.' % record.faltas_injustificadas_equivalentes,
+                'Asistencia: %.2f%%. Colaboración: %.2f%%.' % (record.puntaje_asistencia_real, record.puntaje_apoyo_real),
+                '', 'DETALLE DEL PUNTAJE',
+                'Producción: %.2f puntos.' % record.puntaje_produccion_bono,
+                'Calidad: %.2f puntos.' % record.puntaje_calidad_bono,
+                'Asistencia: %.2f puntos.' % record.puntaje_asistencia_bono,
+                'Colaboración: %.2f puntos.' % record.puntaje_apoyo_bono,
+                'Extra por producción: %.2f puntos.' % record.bono_extra_sobreproduccion,
+                'Resultado final (máximo 120): %.2f puntos.' % resultado,
+                'Bono base: S/ %.2f. Bono adicional: S/ %.2f.' % (bono, acelerador),
+            ])
+            if aplica_acelerador:
+                resumen.append('Bono adicional: alcanzó 110 puntos o más y cumplió todas las condiciones.')
+            elif bono:
                 razones = []
-                if bono_bloqueado:
-                    razones.append('el bono se encuentra bloqueado')
                 if resultado < 110.0:
-                    razones.append('el resultado es menor a 110%')
-                if bloqueado_por_produccion:
-                    razones.append('la producción es menor al 95% mínimo')
-                if reclamos > 0:
-                    razones.append('tiene reclamos procedentes')
-                if record.evaluaciones_criticas_count > 0:
-                    razones.append('tiene evaluaciones críticas')
-                if record.faltas_injustificadas_equivalentes > 0:
-                    razones.append('tiene faltas injustificadas')
-                if not record.cumple_minimo_evaluaciones:
-                    razones.append('no completó la cobertura de encuestas')
-                resumen.append(
-                    '- Acelerador no aplicado: %s.' % (
-                        ', '.join(razones) if razones else 'no cumple todas las condiciones'
-                    )
-                )
+                    razones.append('puntaje inferior a 110')
+                if reclamos:
+                    razones.append('reclamos procedentes')
+                if record.evaluaciones_criticas_count:
+                    razones.append('evaluaciones críticas')
+                if record.faltas_injustificadas_equivalentes:
+                    razones.append('faltas injustificadas')
+                if razones:
+                    resumen.append('Sin bono adicional: %s.' % ', '.join(razones))
 
             record.bono_base = bono
             record.aplica_acelerador = aplica_acelerador
@@ -2221,29 +2142,43 @@ class EvaluacionPersonal(models.Model):
             ('empleado_id.user_id', '=', self.usuario_id.id),
         ])
 
-    def _get_evaluaciones_servicio(self, inicio_mes, fin_mes):
-        """
-        Devuelve únicamente evaluaciones realmente respondidas.
+    def _get_clientes_encuesta_bono(self, tickets):
+        """Identifica empresas/clientes, agrupando sus contactos relacionados."""
+        return tickets.mapped('partner_id.commercial_partner_id')
 
-        La evaluación debe estar completada, tener fecha de respuesta y cubrir
-        al menos un ticket finalizado del técnico dentro del periodo. Esto evita
-        contar encuestas solo creadas, enviadas o expiradas.
+    def _get_evaluaciones_servicio(self, inicio_mes, fin_mes):
+        """Una respuesta válida por cliente atendido y técnico en el periodo.
+
+        Si existen varias respuestas válidas del mismo cliente, se conserva la
+        de menor puntaje para no ocultar una evaluación desfavorable.
         """
         self.ensure_one()
-        if not self._model_exists('client.service.evaluation'):
-            return self.env['client.service.evaluation']
-
         Evaluacion = self.env['client.service.evaluation']
         tickets_periodo = self._get_tickets_bono(inicio_mes, fin_mes)
-        if not tickets_periodo:
+        clientes = self._get_clientes_encuesta_bono(tickets_periodo)
+        if not clientes:
             return Evaluacion.browse()
 
-        return Evaluacion.search([
+        candidatas = Evaluacion.search([
             ('technician_id', '=', self.usuario_id.id),
             ('state', '=', 'completed'),
             ('response_date', '!=', False),
             ('ticket_ids', 'in', tickets_periodo.ids),
-        ])
+        ], order='id asc')
+        por_cliente = {}
+        for encuesta in candidatas:
+            cliente = encuesta.partner_id.commercial_partner_id
+            if not cliente or cliente not in clientes:
+                continue
+            vinculados = encuesta.ticket_ids & tickets_periodo
+            if cliente not in self._get_clientes_encuesta_bono(vinculados):
+                continue
+            if not (encuesta.solucion_problema and encuesta.explicacion_trabajo):
+                continue
+            anterior = por_cliente.get(cliente.id)
+            if not anterior or encuesta.puntaje_servicio < anterior.puntaje_servicio:
+                por_cliente[cliente.id] = encuesta
+        return Evaluacion.browse([ev.id for ev in por_cliente.values()])
 
     def action_recalcular_bono(self):
         """

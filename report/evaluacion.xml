@@ -1,36 +1,27 @@
-<?xml version="1.0" encoding="utf-8"?>
+<?xml version='1.0' encoding='UTF-8'?>
 <odoo>
 
     <template id="report_evaluacion_personal">
         <t t-call="web.html_container">
             <t t-foreach="docs" t-as="o">
 
-                <t t-set="datos"
-                   t-value="env['evaluacion.personal']._preparar_datos_reporte(o)"/>
+                <t t-set="datos" t-value="env['evaluacion.personal']._preparar_datos_reporte(o)"/>
 
-                <t t-set="tipo_operativo_texto"
-                   t-value="'Técnico fijo de taller' if o.tipo_operativo == 'taller' else ('Técnico exclusivo de servicios / alquiler' if o.tipo_operativo == 'servicios' else 'Técnico mixto / servicios eventuales')"/>
+                <t t-set="tipo_operativo_texto" t-value="'Técnico fijo de taller' if o.tipo_operativo == 'taller' else ('Técnico exclusivo de servicios / alquiler' if o.tipo_operativo == 'servicios' else 'Técnico mixto / servicios eventuales')"/>
 
-                <t t-set="requiere_cierre"
-                   t-value="o.tipo_operativo in ('taller', 'mixto')"/>
+                <t t-set="requiere_cierre" t-value="o.tipo_operativo in ('taller', 'mixto')"/>
 
-                <t t-set="requiere_evaluaciones"
-                   t-value="(o.tickets_validos_bono or 0) &gt; 0 and (o.evaluaciones_servicio_minimas or 0) &gt; 0"/>
+                <t t-set="requiere_evaluaciones" t-value="o.tipo_operativo in ('servicios', 'mixto') and (o.evaluaciones_servicio_minimas or 0) &gt; 0"/>
 
-                <t t-set="bloqueado_evaluaciones"
-                   t-value="requiere_evaluaciones and not o.cumple_minimo_evaluaciones"/>
+                <t t-set="bloqueado_evaluaciones" t-value="requiere_evaluaciones and not o.cumple_minimo_evaluaciones"/>
 
-                <t t-set="bloqueado_reclamos"
-                   t-value="(o.reclamos_procedentes_count or 0) &gt;= 5"/>
+                <t t-set="bloqueado_reclamos" t-value="(o.reclamos_procedentes_count or 0) &gt;= 5"/>
 
-                <t t-set="bloqueado_cierre"
-                   t-value="requiere_cierre and not o.cierre_confirmado_disponible"/>
+                <t t-set="bloqueado_cierre" t-value="requiere_cierre and not o.cierre_confirmado_disponible"/>
 
-                <t t-set="bloqueado_produccion"
-                   t-value="(o.porcentaje_produccion_total or 0.0) &lt; 95.0"/>
+                <t t-set="bloqueado_produccion" t-value="(o.porcentaje_produccion_total or 0.0) &lt; 95.0"/>
 
-                <t t-set="bono_bloqueado"
-                   t-value="bloqueado_evaluaciones or bloqueado_reclamos or bloqueado_cierre or bloqueado_produccion"/>
+                <t t-set="bono_bloqueado" t-value="bloqueado_evaluaciones or bloqueado_reclamos or bloqueado_cierre or bloqueado_produccion"/>
 
                 <t t-call="web.external_layout">
                     <div class="page">
@@ -541,32 +532,38 @@
                             </tr>
                         </table>
 
-                        <t t-if="bono_bloqueado">
+                        <t t-if="not o.bono_final">
                             <div class="status-banner danger">
                                 <strong>BONO NO OTORGADO.</strong>
-                                El resultado calculado no genera pago porque existe al menos una condición de bloqueo.
-                                El detalle de las causas se muestra en la sección “Validaciones para acceder al bono”.
+                                <t t-if="bono_bloqueado">No cumple una o más condiciones obligatorias del bono.</t>
+                                <t t-else="">El puntaje final no alcanza el mínimo de 95 puntos.</t>
                             </div>
                         </t>
 
                         <t t-else="">
                             <div class="status-banner success">
-                                <strong>BONO APROBADO.</strong>
-                                El técnico cumple las condiciones mínimas de producción, calidad, asistencia,
-                                cierre mensual y cobertura de evaluaciones.
+                                <strong>ACCEDE AL BONO.</strong>
+                                Cumplió las condiciones obligatorias y alcanzó el puntaje de la escala correspondiente.
                             </div>
                         </t>
+
+                        <div class="info-card avoid-break" style="margin-bottom: 7px;">
+                            <div class="info-title">¿Por qué obtiene o no obtiene el bono?</div>
+                            <div style="white-space: pre-line; font-size: 8pt;">
+                                <t t-esc="o.dashboard_motivos_bloqueo_bono or o.dashboard_motivo_bono_corto or 'Sin explicación disponible.'"/>
+                            </div>
+                        </div>
 
                         <table class="card-table avoid-break">
                             <tr>
                                 <td style="width: 20%;">
                                     <div class="metric-card purple">
-                                        <div class="metric-label">Resultado total bono</div>
+                                        <div class="metric-label">Puntaje final del bono</div>
                                         <div class="metric-value">
                                             <t t-esc="'%.2f' % (o.puntaje_total_bono or 0.0)"/>%
                                         </div>
                                         <div class="metric-detail">
-                                            Máximo reconocido: 120%
+                                            Máximo reconocido: 120 puntos
                                         </div>
                                     </div>
                                 </td>
@@ -607,17 +604,18 @@
                                             S/ <t t-esc="'%.2f' % (o.bono_final or 0.0)"/>
                                         </div>
                                         <div class="metric-detail">
-                                            Monto final a pagar
+                                            Monto individual calculado
                                         </div>
                                     </div>
                                 </td>
 
                                 <td style="width: 20%;">
-                                    <div t-attf-class="metric-card {{'red' if bono_bloqueado else 'green'}}">
+                                    <div t-attf-class="metric-card {{'green' if o.bono_final else 'red'}}">
                                         <div class="metric-label">Estado del bono</div>
                                         <div class="metric-value" style="font-size: 12pt;">
                                             <t t-if="bono_bloqueado">BLOQUEADO</t>
-                                            <t t-else="">APROBADO</t>
+                                            <t t-elif="o.bono_final">CON BONO</t>
+                                            <t t-else="">SIN BONO</t>
                                         </div>
                                         <div class="metric-detail">
                                             Validación automática
@@ -643,18 +641,12 @@
                                             Taller y servicios ponderados
                                         </div>
                                         <div class="progress">
-                                            <div t-attf-class="progress-fill {{
-                                                    'progress-green' if (o.porcentaje_produccion_total or 0.0) >= 100 else
-                                                    'progress-blue' if (o.porcentaje_produccion_total or 0.0) >= 95 else
-                                                    'progress-orange' if (o.porcentaje_produccion_total or 0.0) >= 80 else
-                                                    'progress-red'
-                                                }}"
-                                                 t-attf-style="width: #{min(o.porcentaje_produccion_total or 0.0, 100.0)}%;"/>
+                                            <div t-attf-class="progress-fill {{                                                     'progress-green' if (o.porcentaje_produccion_total or 0.0) &gt;= 100 else                                                     'progress-blue' if (o.porcentaje_produccion_total or 0.0) &gt;= 95 else                                                     'progress-orange' if (o.porcentaje_produccion_total or 0.0) &gt;= 80 else                                                     'progress-red'                                                 }}" t-attf-style="width: #{min(o.porcentaje_produccion_total or 0.0, 100.0)}%;"/>
                                         </div>
                                     </div>
                                 </td>
 
-                                <td style="width: 25%;">
+                                <td style="width: 25%;" t-if="datos.get('aplica_taller')">
                                     <div class="metric-card">
                                         <div class="metric-label">Producción de taller</div>
                                         <div class="metric-value">
@@ -669,7 +661,7 @@
                                     </div>
                                 </td>
 
-                                <td style="width: 25%;">
+                                <td style="width: 25%;" t-if="datos.get('aplica_servicios')">
                                     <div class="metric-card">
                                         <div class="metric-label">Producción de servicios</div>
                                         <div class="metric-value">
@@ -691,7 +683,7 @@
                                             <t t-esc="'%.2f' % (o.puntaje_produccion_bono or 0.0)"/>
                                         </div>
                                         <div class="metric-detail">
-                                            Puntos aportados de 50
+                                            Puntos de producción ponderados
                                         </div>
                                     </div>
                                 </td>
@@ -725,7 +717,7 @@
 
                         <table class="card-table avoid-break">
                             <tr>
-                                <td style="width: 50%;">
+                                <td style="width: 50%;" t-if="requiere_cierre">
                                     <div class="info-card">
                                         <div class="info-title">Datos del cierre mensual</div>
                                         <table class="data-table">
@@ -739,7 +731,7 @@
                                                 </td>
                                             </tr>
                                             <tr>
-                                                <td>Pool mensual exigible</td>
+                                                <td>Máquinas disponibles para revisión</td>
                                                 <td class="text-right fw-bold">
                                                     <t t-esc="o.pool_total_exigible_cierre or 0"/>
                                                 </td>
@@ -751,7 +743,7 @@
                                                 </td>
                                             </tr>
                                             <tr>
-                                                <td>Participación en el pool</td>
+                                                <td>Participación en la distribución</td>
                                                 <td class="text-right fw-bold">
                                                     <t t-esc="'%.2f' % (o.porcentaje_participacion_pool or 0.0)"/>%
                                                 </td>
@@ -764,13 +756,13 @@
                                     <div class="info-card">
                                         <div class="info-title">Metas individuales aplicadas</div>
                                         <table class="data-table">
-                                            <tr>
+                                            <tr t-if="datos.get('aplica_taller')">
                                                 <td>Meta taller ajustada</td>
                                                 <td class="text-right fw-bold">
                                                     <t t-esc="'%.2f' % (o.meta_taller_ajustada or 0.0)"/>
                                                 </td>
                                             </tr>
-                                            <tr>
+                                            <tr t-if="datos.get('aplica_servicios')">
                                                 <td>Meta servicios ajustada</td>
                                                 <td class="text-right fw-bold">
                                                     <t t-esc="'%.2f' % (o.meta_servicios_ajustada or 0.0)"/>
@@ -796,7 +788,7 @@
 
                         <t t-if="o.explicacion_meta_gerencia">
                             <div class="info-card avoid-break" style="margin-top: 4px;">
-                                <div class="info-title">Explicación de la meta para gerencia</div>
+                                <div class="info-title">¿Por qué se asignó esta meta?</div>
                                 <div style="font-size: 7.2pt; line-height: 1.4; white-space: pre-line;">
                                     <t t-esc="o.explicacion_meta_gerencia"/>
                                 </div>
@@ -833,9 +825,11 @@
                                 <td style="width: 25%;">
                                     <div t-attf-class="alert-card {{'success' if not bloqueado_evaluaciones else ''}}">
                                         <div class="alert-title">
-                                            Encuestas requeridas
+                                            Encuestas por cliente
                                         </div>
                                         <div class="alert-text">
+                                            <t t-if="requiere_evaluaciones">
+                                            Respondidas: <strong><t t-esc="o.evaluaciones_servicio_count or 0"/></strong><br/>
                                             Requeridas:
                                             <strong><t t-esc="o.evaluaciones_servicio_minimas or 0"/></strong>
                                             <br/>
@@ -848,6 +842,8 @@
                                             <t t-else="">
                                                 <span class="text-success fw-bold">Cumple</span>
                                             </t>
+                                            </t>
+                                            <t t-else="">No aplica en este periodo.</t>
                                         </div>
                                     </div>
                                 </td>
@@ -980,7 +976,7 @@
                             CALIDAD, RECLAMOS Y EVALUACIONES DEL CLIENTE
                         </div>
 
-                        <table class="card-table avoid-break">
+                        <div class="text-muted" t-if="requiere_evaluaciones" style="margin-bottom: 5px;">Se exige una encuesta por cliente distinto, hasta 10 al mes. Si atendió menos de 10 clientes, se requiere la totalidad.</div><table class="card-table avoid-break">
                             <tr>
                                 <td style="width: 50%;">
                                     <div class="info-card">
@@ -992,26 +988,26 @@
                                                     <t t-esc="o.reclamos_procedentes_count or 0"/>
                                                 </td>
                                             </tr>
-                                            <tr>
-                                                <td>Evaluaciones respondidas</td>
+                                            <tr t-if="requiere_evaluaciones">
+                                                <td>Clientes con encuesta respondida</td>
                                                 <td class="text-right fw-bold">
                                                     <t t-esc="o.evaluaciones_servicio_count or 0"/>
                                                 </td>
                                             </tr>
-                                            <tr>
-                                                <td>Evaluaciones mínimas requeridas</td>
+                                            <tr t-if="requiere_evaluaciones">
+                                                <td>Clientes requeridos</td>
                                                 <td class="text-right fw-bold">
                                                     <t t-esc="o.evaluaciones_servicio_minimas or 0"/>
                                                 </td>
                                             </tr>
-                                            <tr>
-                                                <td>Evaluaciones faltantes</td>
+                                            <tr t-if="requiere_evaluaciones">
+                                                <td>Clientes pendientes de respuesta</td>
                                                 <td class="text-right fw-bold">
                                                     <t t-esc="o.evaluaciones_servicio_faltantes or 0"/>
                                                 </td>
                                             </tr>
-                                            <tr>
-                                                <td>Evaluaciones críticas</td>
+                                            <tr t-if="requiere_evaluaciones">
+                                                <td>Encuestas críticas</td>
                                                 <td class="text-right fw-bold">
                                                     <t t-esc="o.evaluaciones_criticas_count or 0"/>
                                                 </td>
@@ -1025,12 +1021,9 @@
                                         <div class="info-title">Resultado de calidad</div>
                                         <table class="data-table">
                                             <tr>
-                                                <td>Promedio evaluación de servicio</td>
-                                                <td class="text-right fw-bold">
-                                                    <t t-esc="'%.2f' % (o.promedio_evaluacion_servicio or 0.0)"/>%
-                                                </td>
-                                            </tr>
-                                            <tr>
+                                                <td>Calificación de clientes</td>
+                                                <td class="text-right fw-bold"><t t-if="requiere_evaluaciones and o.evaluaciones_servicio_count"><t t-esc="'%.2f' % (o.promedio_evaluacion_servicio or 0.0)"/>%</t><t t-else="">Sin respuestas válidas</t></td></tr>
+                                            <tr t-if="requiere_evaluaciones">
                                                 <td>Penalidad por evaluaciones</td>
                                                 <td class="text-right fw-bold">
                                                     -<t t-esc="'%.2f' % (o.penalidad_evaluaciones_servicio or 0.0)"/>
@@ -1042,7 +1035,7 @@
                                                     <t t-esc="'%.2f' % (o.puntaje_calidad_real or 0.0)"/>%
                                                 </td>
                                             </tr>
-                                            <tr>
+                                            <tr t-if="requiere_evaluaciones">
                                                 <td>Cobertura mínima cumplida</td>
                                                 <td class="text-right fw-bold">
                                                     <t t-if="o.cumple_minimo_evaluaciones">
@@ -1138,7 +1131,7 @@
                         </table>
 
                         <div class="section-title">
-                            EXPLICACIÓN AUTOMÁTICA DEL CÁLCULO
+                            DETALLE DEL RESULTADO INDIVIDUAL
                         </div>
 
                         <div class="info-card avoid-break">
@@ -1149,16 +1142,12 @@
 
                         <t t-if="datos.get('grafico_distribucion')">
                             <div class="chart-box avoid-break" style="margin-top: 6px;">
-                                <div class="chart-title">
-                                    Cumplimiento de la meta individual
-                                </div>
-                                <img class="chart-image-small"
-                                     style="max-width: 520px; margin: 0 auto;"
-                                     t-att-src="'data:image/png;base64,' + datos['grafico_distribucion']"/>
+                                <div class="chart-title">Cumplimiento de la meta de taller</div>
+                                <img class="chart-image-small" style="max-width: 520px; margin: 0 auto;" t-att-src="'data:image/png;base64,' + datos['grafico_distribucion']"/>
                             </div>
                         </t>
 
-                        <div class="page-break"/>
+                        <t t-if="datos.get('grafico_distribucion_servicios')"><div class="chart-box avoid-break" style="margin-top: 6px;"><div class="chart-title">Cumplimiento de la meta de servicios</div><img class="chart-image-small" style="max-width: 520px; margin: 0 auto;" t-att-src="'data:image/png;base64,' + datos['grafico_distribucion_servicios']"/></div></t><div class="page-break"/>
 
                         <!-- ==================================================
                              PÁGINA 3: DETALLE OPERATIVO Y EVALUACIÓN
@@ -1168,7 +1157,7 @@
                             ANÁLISIS DIARIO DE PRODUCCIÓN
                         </div>
 
-                        <t t-if="o.detalle_diario_ids">
+                        <div class="text-muted">Detalle diario referencial. Los objetivos diarios anteriores no sustituyen las metas mensuales oficiales del bono.</div><t t-if="o.detalle_diario_ids">
                             <table class="daily-table">
                                 <thead>
                                     <tr>
@@ -1187,8 +1176,7 @@
                                     <t t-foreach="o.detalle_diario_ids.sorted('fecha')" t-as="detalle">
                                         <tr>
                                             <td>
-                                                <t t-esc="detalle.fecha"
-                                                   t-options='{"widget": "date", "format": "dd/MM"}'/>
+                                                <t t-esc="detalle.fecha" t-options="{&quot;widget&quot;: &quot;date&quot;, &quot;format&quot;: &quot;dd/MM&quot;}"/>
                                             </td>
                                             <td>
                                                 <t t-esc="detalle.dia_semana"/>
@@ -1229,12 +1217,11 @@
                                 <div class="chart-title">
                                     Tendencia diaria de reparaciones
                                 </div>
-                                <img class="chart-image"
-                                     t-att-src="'data:image/png;base64,' + datos['grafico_tendencia']"/>
+                                <img class="chart-image" t-att-src="'data:image/png;base64,' + datos['grafico_tendencia']"/>
                             </div>
                         </t>
 
-                        <table class="card-table">
+                        <t t-if="datos.get('heatmap_actividad_servicios')"><div class="chart-box avoid-break" style="margin-top: 6px;"><div class="chart-title">Mapa de actividad de servicios</div><img class="chart-image-small" style="max-width: 520px; margin: 0 auto;" t-att-src="'data:image/png;base64,' + datos['heatmap_actividad_servicios']"/></div></t><t t-if="datos.get('grafico_semanal_servicios')"><div class="chart-box avoid-break" style="margin-top: 6px;"><div class="chart-title">Servicios por semana</div><img class="chart-image-small" style="max-width: 520px; margin: 0 auto;" t-att-src="'data:image/png;base64,' + datos['grafico_semanal_servicios']"/></div></t><t t-if="datos.get('grafico_tendencia_servicios')"><div class="chart-box avoid-break" style="margin-top: 6px;"><div class="chart-title">Tendencia diaria de servicios</div><img class="chart-image-small" style="max-width: 520px; margin: 0 auto;" t-att-src="'data:image/png;base64,' + datos['grafico_tendencia_servicios']"/></div></t><table class="card-table">
                             <tr>
                                 <td style="width: 50%;">
                                     <t t-if="datos.get('grafico_semanal')">
@@ -1242,8 +1229,7 @@
                                             <div class="chart-title">
                                                 Reparaciones semanales
                                             </div>
-                                            <img class="chart-image-small"
-                                                 t-att-src="'data:image/png;base64,' + datos['grafico_semanal']"/>
+                                            <img class="chart-image-small" t-att-src="'data:image/png;base64,' + datos['grafico_semanal']"/>
                                         </div>
                                     </t>
                                 </td>
@@ -1254,8 +1240,7 @@
                                             <div class="chart-title">
                                                 Mapa de actividad mensual
                                             </div>
-                                            <img class="chart-image-small"
-                                                 t-att-src="'data:image/png;base64,' + datos['heatmap_actividad']"/>
+                                            <img class="chart-image-small" t-att-src="'data:image/png;base64,' + datos['heatmap_actividad']"/>
                                         </div>
                                     </t>
                                 </td>

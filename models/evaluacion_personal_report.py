@@ -12,6 +12,9 @@ matplotlib.use('Agg')
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
+import pytz
+from collections import Counter
+from odoo import fields
 
 
 _logger = logging.getLogger(__name__)
@@ -25,12 +28,11 @@ class EvaluacionPersonalReport(models.AbstractModel):
     La productividad se calcula únicamente con las reparaciones realizadas
     por el técnico evaluado.
 
-    Meta mensual individual del taller: 60 reparaciones por técnico.
+    La meta mensual y la producción válida provienen de la evaluación oficial.
     """
 
     _inherit = 'evaluacion.personal'
 
-    META_MENSUAL_TALLER = 60
 
     # -------------------------------------------------------------------------
     # MÉTODOS AUXILIARES
@@ -82,12 +84,60 @@ class EvaluacionPersonalReport(models.AbstractModel):
             'fecha'
         )
 
+    @api.model
+    def _produccion_diaria_reporte(self, evaluacion, servicios=False):
+        """Usa los mismos registros que la producción oficial del bono."""
+        conteo = Counter()
+        zona = pytz.timezone('America/Lima')
+        def fecha_local(valor, es_fecha=False):
+            if es_fecha:
+                return fields.Date.to_date(valor)
+            dt = fields.Datetime.to_datetime(valor)
+            return pytz.utc.localize(dt).astimezone(zona).date()
+        if not evaluacion.fecha or not evaluacion.usuario_id:
+            return conteo
+        if servicios:
+            if evaluacion.tipo_operativo not in ('mixto', 'servicios'):
+                return conteo
+            inicio, fin = evaluacion._get_rango_mes_bono()
+            for ticket in evaluacion._get_tickets_bono(inicio, fin):
+                if ticket.agenda:
+                    conteo[fecha_local(ticket.agenda, ticket._fields['agenda'].type == 'date')] += 1
+        elif evaluacion.tipo_operativo in ('taller', 'mixto'):
+            cierre, linea = evaluacion._buscar_linea_cierre_confirmado()
+            if cierre and linea:
+                for maquina in cierre.maquina_line_ids.filtered(
+                    lambda m: m.finalizada_mes and m.tecnico_id == evaluacion.usuario_id
+                ):
+                    if maquina.fecha_finalizacion:
+                        conteo[fecha_local(maquina.fecha_finalizacion)] += 1
+        return conteo
+
+    @api.model
+    def _serie_reporte(self, evaluacion, servicios=False):
+        """Distribución diaria orientativa de la meta oficial, no una nueva regla de bono."""
+        from datetime import timedelta
+        if not evaluacion.fecha:
+            return [], [], []
+        inicio, fin = evaluacion._get_rango_mes_bono()
+        fechas = [inicio + timedelta(days=i) for i in range((fin-inicio).days)]
+        detalles = {d.fecha: d for d in evaluacion.detalle_diario_ids}
+        campo = 'meta_servicio_dia' if servicios else 'meta_taller_dia'
+        pesos = [max(0.0, getattr(detalles[f], campo) or 0.0) if f in detalles else 0.0 for f in fechas]
+        meta = (evaluacion.meta_servicios_ajustada if servicios else evaluacion.meta_taller_ajustada) or 0.0
+        if not sum(pesos):
+            pesos = [max(0.0, evaluacion._get_factor_dia_bono(f)) for f in fechas]
+        suma = sum(pesos)
+        objetivos = [meta * p / suma if suma else 0.0 for p in pesos]
+        conteo = self._produccion_diaria_reporte(evaluacion, servicios)
+        return fechas, [conteo[f] for f in fechas], objetivos
+
     # -------------------------------------------------------------------------
     # GRÁFICO DE TENDENCIA DIARIA
     # -------------------------------------------------------------------------
 
     @api.model
-    def _generar_grafico_tendencia_diaria(self, evaluacion):
+    def _generar_grafico_tendencia_diaria(self, evaluacion, servicios=False):
         """
         Genera el gráfico de productividad diaria individual.
 
@@ -99,27 +149,11 @@ class EvaluacionPersonalReport(models.AbstractModel):
             str | bool: Imagen codificada en base64 o False.
         """
         try:
-            detalle_diario = self._obtener_detalle_laboral(
-                evaluacion
-            )
-
-            if not detalle_diario:
+            fechas, reparaciones, objetivos_diarios = self._serie_reporte(evaluacion, servicios)
+            if not fechas:
                 return False
-
-            fechas = [
-                detalle.fecha
-                for detalle in detalle_diario
-            ]
-
-            reparaciones = [
-                detalle.cantidad_reparaciones or 0
-                for detalle in detalle_diario
-            ]
-
-            objetivos_diarios = [
-                detalle.objetivo_dia or 0
-                for detalle in detalle_diario
-            ]
+            unidad = 'servicios' if servicios else 'reparaciones'
+            meta = (evaluacion.meta_servicios_ajustada if servicios else evaluacion.meta_taller_ajustada) or 0.0
 
             plt.style.use('seaborn-v0_8-darkgrid')
 
@@ -136,7 +170,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
                 color='#2ecc71',
                 linewidth=2.5,
                 markersize=6,
-                label='Reparaciones realizadas',
+                label='Servicios realizados' if servicios else 'Reparaciones realizadas',
                 zorder=3,
             )
 
@@ -146,7 +180,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
                 linestyle=':',
                 color='#7f8c8d',
                 linewidth=2,
-                label='Objetivo diario',
+                label='Meta diaria orientativa',
                 alpha=0.90,
                 zorder=2,
             )
@@ -182,7 +216,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
             )
 
             ax.set_ylabel(
-                'Cantidad de reparaciones',
+                f'Cantidad de {unidad}',
                 fontsize=11,
                 fontweight='bold',
             )
@@ -190,7 +224,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
             ax.set_title(
                 (
                     'Productividad diaria individual '
-                    f'— Meta mensual: {self.META_MENSUAL_TALLER} reparaciones'
+                    f'— Meta mensual: {meta:g} {unidad}'
                 ),
                 fontsize=13,
                 fontweight='bold',
@@ -258,7 +292,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
     # -------------------------------------------------------------------------
 
     @api.model
-    def _generar_grafico_barras_semanal(self, evaluacion):
+    def _generar_grafico_barras_semanal(self, evaluacion, servicios=False):
         """
         Genera el gráfico semanal del técnico evaluado.
 
@@ -269,35 +303,17 @@ class EvaluacionPersonalReport(models.AbstractModel):
             str | bool: Imagen codificada en base64 o False.
         """
         try:
-            detalle_diario = self._obtener_detalle_laboral(
-                evaluacion
-            )
-
-            if not detalle_diario:
+            fechas, reales, metas = self._serie_reporte(evaluacion, servicios)
+            if not fechas:
                 return False
-
+            unidad = 'servicios' if servicios else 'reparaciones'
             semanas = {}
-
-            for detalle in detalle_diario:
-                numero_semana = detalle.fecha.isocalendar()[1]
-
-                if numero_semana not in semanas:
-                    semanas[numero_semana] = {
-                        'reparaciones': 0,
-                        'objetivo': 0,
-                    }
-
-                semanas[numero_semana]['reparaciones'] += (
-                    detalle.cantidad_reparaciones or 0
-                )
-
-                semanas[numero_semana]['objetivo'] += (
-                    detalle.objetivo_dia or 0
-                )
-
-            semanas_ordenadas = sorted(
-                semanas.keys()
-            )
+            for fecha, real, objetivo in zip(fechas, reales, metas):
+                clave = fecha.isocalendar()[:2]
+                datos = semanas.setdefault(clave, {'reparaciones': 0, 'objetivo': 0.0})
+                datos['reparaciones'] += real
+                datos['objetivo'] += objetivo
+            semanas_ordenadas = sorted(semanas)
 
             reparaciones = [
                 semanas[semana]['reparaciones']
@@ -324,7 +340,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
                 posiciones - ancho / 2,
                 reparaciones,
                 ancho,
-                label='Reparaciones realizadas',
+                label='Servicios realizados' if servicios else 'Reparaciones realizadas',
                 color='#2ecc71',
                 alpha=0.88,
             )
@@ -333,7 +349,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
                 posiciones + ancho / 2,
                 objetivos,
                 ancho,
-                label='Objetivo semanal',
+                label='Meta semanal orientativa',
                 color='#95a5a6',
                 alpha=0.75,
             )
@@ -349,7 +365,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
                         ax.text(
                             barra.get_x() + barra.get_width() / 2,
                             cantidad,
-                            str(int(round(cantidad))),
+                            f'{cantidad:.2f}'.rstrip('0').rstrip('.'),
                             ha='center',
                             va='bottom',
                             fontsize=9,
@@ -363,13 +379,13 @@ class EvaluacionPersonalReport(models.AbstractModel):
             )
 
             ax.set_ylabel(
-                'Cantidad de reparaciones',
+                f'Cantidad de {unidad}',
                 fontsize=11,
                 fontweight='bold',
             )
 
             ax.set_title(
-                'Reparaciones semanales del técnico',
+                f'{unidad.capitalize()} semanales del técnico',
                 fontsize=13,
                 fontweight='bold',
                 pad=15,
@@ -380,7 +396,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
             )
 
             ax.set_xticklabels([
-                f'Semana {semana}'
+                f'Semana {semana[1]}'
                 for semana in semanas_ordenadas
             ])
 
@@ -422,7 +438,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
     # -------------------------------------------------------------------------
 
     @api.model
-    def _generar_heatmap_actividad(self, evaluacion):
+    def _generar_heatmap_actividad(self, evaluacion, servicios=False):
         """
         Genera un mapa de calor de reparaciones realizadas por día.
 
@@ -433,45 +449,17 @@ class EvaluacionPersonalReport(models.AbstractModel):
             str | bool: Imagen codificada en base64 o False.
         """
         try:
-            detalle_diario = evaluacion.detalle_diario_ids.sorted(
-                'fecha'
-            )
-
-            if not detalle_diario:
+            fechas, reales, _ = self._serie_reporte(evaluacion, servicios)
+            if not fechas:
                 return False
-
-            primer_dia = detalle_diario[0].fecha
-            ultimo_dia = detalle_diario[-1].fecha
-
-            dias_totales = (
-                ultimo_dia - primer_dia
-            ).days + 1
-
-            cantidad_semanas = max(
-                1,
-                ((dias_totales - 1) // 7) + 1,
-            )
-
-            matriz = np.zeros(
-                (7, cantidad_semanas)
-            )
-
-            for detalle in detalle_diario:
-                dias_desde_inicio = (
-                    detalle.fecha - primer_dia
-                ).days
-
-                numero_semana = (
-                    dias_desde_inicio // 7
-                )
-
-                dia_semana = detalle.fecha.weekday()
-
-                if numero_semana < cantidad_semanas:
-                    matriz[
-                        dia_semana,
-                        numero_semana,
-                    ] = detalle.cantidad_reparaciones or 0
+            unidad = 'servicios' if servicios else 'reparaciones'
+            primer_dia = fechas[0]
+            desplazamiento = primer_dia.weekday()
+            cantidad_semanas = (desplazamiento + len(fechas) - 1) // 7 + 1
+            matriz = np.zeros((7, cantidad_semanas))
+            for fecha, real in zip(fechas, reales):
+                columna = (desplazamiento + (fecha - primer_dia).days) // 7
+                matriz[fecha.weekday(), columna] = real
 
             fig, ax = plt.subplots(
                 figsize=(12, 3.5),
@@ -515,7 +503,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
             ])
 
             ax.set_title(
-                'Mapa de actividad de reparaciones del técnico',
+                f'Mapa de actividad de {unidad} del técnico',
                 fontsize=13,
                 fontweight='bold',
                 pad=15,
@@ -531,7 +519,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
             )
 
             barra_color.set_label(
-                'Reparaciones realizadas',
+                'Servicios realizados' if servicios else 'Reparaciones realizadas',
                 fontsize=9,
             )
 
@@ -582,31 +570,14 @@ class EvaluacionPersonalReport(models.AbstractModel):
     # -------------------------------------------------------------------------
 
     @api.model
-    def _generar_grafico_distribucion(self, evaluacion):
-        """
-        Genera un gráfico circular del cumplimiento de la meta mensual.
-
-        La meta individual del taller es de 60 reparaciones por técnico.
-
-        Ejemplo:
-            38 reparaciones / 60 reparaciones = 63.33 %
-
-        El gráfico diferencia:
-        - Reparaciones realizadas.
-        - Reparaciones pendientes para alcanzar la meta.
-
-        Si el técnico supera la meta, el gráfico muestra la meta completa y
-        el excedente se informa en el título.
-
-        Returns:
-            str | bool: Imagen codificada en base64 o False.
-        """
+    def _generar_grafico_distribucion(self, evaluacion, servicios=False):
+        """Gráfico de cumplimiento de la meta oficial por actividad."""
         try:
-            total_reparaciones = (
-                evaluacion.cantidad_reparaciones or 0
-            )
-
-            meta_mensual = self.META_MENSUAL_TALLER
+            unidad = 'servicios' if servicios else 'reparaciones'
+            total_reparaciones = (evaluacion.tickets_validos_bono if servicios else evaluacion.reparaciones_validas_bono) or 0
+            meta_mensual = (evaluacion.meta_servicios_ajustada if servicios else evaluacion.meta_taller_ajustada) or 0.0
+            if meta_mensual <= 0:
+                return False
 
             reparaciones_para_meta = min(
                 total_reparaciones,
@@ -623,9 +594,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
                 0,
             )
 
-            porcentaje_real = (
-                total_reparaciones / meta_mensual
-            ) * 100 if meta_mensual else 0
+            porcentaje_real = (evaluacion.porcentaje_produccion_servicios if servicios else evaluacion.porcentaje_produccion_taller) or 0.0
 
             etiquetas = [
                 'Realizadas',
@@ -689,14 +658,14 @@ class EvaluacionPersonalReport(models.AbstractModel):
 
             titulo = (
                 f'Cumplimiento de meta: '
-                f'{total_reparaciones} de {meta_mensual} reparaciones '
-                f'({porcentaje_real:.2f} %)'
+                f'{total_reparaciones} de {meta_mensual:g} {unidad} '
+                f'({porcentaje_real:.2f} % para bono)'
             )
 
             if reparaciones_excedentes > 0:
                 titulo += (
                     f'\nExcedente: '
-                    f'{reparaciones_excedentes} reparaciones'
+                    f'{reparaciones_excedentes:g} {unidad}'
                 )
 
             ax.set_title(
@@ -710,8 +679,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
                 0,
                 0,
                 (
-                    f'{total_reparaciones}\n'
-                    'reparaciones'
+                    f'{total_reparaciones}\n{unidad}'
                 ),
                 ha='center',
                 va='center',
@@ -735,7 +703,7 @@ class EvaluacionPersonalReport(models.AbstractModel):
                 0,
                 (
                     f'{porcentaje_real:.2f}%\n'
-                    f'{total_reparaciones}/{meta_mensual}'
+                    f'{total_reparaciones}/{meta_mensual:g}'
                 ),
                 ha='center',
                 va='center',
@@ -771,70 +739,41 @@ class EvaluacionPersonalReport(models.AbstractModel):
         Returns:
             dict: Información procesada para la plantilla del reporte.
         """
-        cantidad_reparaciones = (
-            evaluacion.cantidad_reparaciones or 0
-        )
-
-        meta_mensual = self.META_MENSUAL_TALLER
-
-        porcentaje_cumplimiento_reporte = (
-            cantidad_reparaciones / meta_mensual
-        ) * 100 if meta_mensual else 0
-
-        reparaciones_pendientes = max(
-            meta_mensual - cantidad_reparaciones,
-            0,
-        )
-
-        reparaciones_excedentes = max(
-            cantidad_reparaciones - meta_mensual,
-            0,
-        )
-
+        aplica_taller = evaluacion.tipo_operativo in ('taller', 'mixto')
+        aplica_servicios = evaluacion.tipo_operativo in ('servicios', 'mixto')
+        cantidad_reparaciones = evaluacion.reparaciones_validas_bono or 0
+        meta_mensual = evaluacion.meta_taller_ajustada or 0.0
+        meta_servicios = evaluacion.meta_servicios_ajustada or 0.0
+        servicios = evaluacion.tickets_validos_bono or 0
         datos = {
             'evaluacion': evaluacion,
-
             'meta_mensual_taller': meta_mensual,
-
-            'cantidad_reparaciones_reporte': (
-                cantidad_reparaciones
-            ),
-
-            'porcentaje_cumplimiento_reporte': (
-                porcentaje_cumplimiento_reporte
-            ),
-
-            'reparaciones_pendientes': (
-                reparaciones_pendientes
-            ),
-
-            'reparaciones_excedentes': (
-                reparaciones_excedentes
-            ),
-
-            'grafico_tendencia': (
-                self._generar_grafico_tendencia_diaria(
-                    evaluacion
-                )
-            ),
-
-            'grafico_semanal': (
-                self._generar_grafico_barras_semanal(
-                    evaluacion
-                )
-            ),
-
-            'heatmap_actividad': (
-                self._generar_heatmap_actividad(
-                    evaluacion
-                )
-            ),
-
-            'grafico_distribucion': (
-                self._generar_grafico_distribucion(
-                    evaluacion
-                )
-            ),
+            'cantidad_reparaciones_reporte': cantidad_reparaciones,
+            'porcentaje_cumplimiento_reporte': evaluacion.porcentaje_produccion_taller or 0.0,
+            'reparaciones_pendientes': max(meta_mensual - cantidad_reparaciones, 0),
+            'reparaciones_excedentes': max(cantidad_reparaciones - meta_mensual, 0),
+            'aplica_taller': aplica_taller,
+            'aplica_servicios': aplica_servicios,
+            'meta_mensual_servicios': meta_servicios,
+            'cantidad_servicios_reporte': servicios,
+            'porcentaje_cumplimiento_servicios': evaluacion.porcentaje_produccion_servicios or 0.0,
+            'porcentaje_cumplimiento_total': evaluacion.porcentaje_produccion_total or 0.0,
+            'servicios_pendientes': max(meta_servicios - servicios, 0),
+            'servicios_excedentes': max(servicios - meta_servicios, 0),
+            'encuestas_requeridas': evaluacion.evaluaciones_servicio_minimas or 0,
+            'encuestas_respondidas': evaluacion.evaluaciones_servicio_count or 0,
+            'encuestas_faltantes': evaluacion.evaluaciones_servicio_faltantes or 0,
+            'reclamos_procedentes': evaluacion.reclamos_procedentes_count or 0,
+            'puntaje_total_bono': evaluacion.puntaje_total_bono or 0.0,
+            'bono_final': evaluacion.bono_final or 0.0,
+            'motivo_bono': evaluacion.motivo_bono or '',
+            'grafico_tendencia': self._generar_grafico_tendencia_diaria(evaluacion) if aplica_taller else False,
+            'grafico_semanal': self._generar_grafico_barras_semanal(evaluacion) if aplica_taller else False,
+            'heatmap_actividad': self._generar_heatmap_actividad(evaluacion) if aplica_taller else False,
+            'grafico_distribucion': self._generar_grafico_distribucion(evaluacion) if aplica_taller else False,
+            'grafico_tendencia_servicios': self._generar_grafico_tendencia_diaria(evaluacion, servicios=True) if aplica_servicios else False,
+            'grafico_semanal_servicios': self._generar_grafico_barras_semanal(evaluacion, servicios=True) if aplica_servicios else False,
+            'heatmap_actividad_servicios': self._generar_heatmap_actividad(evaluacion, servicios=True) if aplica_servicios else False,
+            'grafico_distribucion_servicios': self._generar_grafico_distribucion(evaluacion, servicios=True) if aplica_servicios else False,
         }
-
         return datos

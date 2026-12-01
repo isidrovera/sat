@@ -20,7 +20,7 @@
                     <field name="fecha_inicio" string="Periodo"/>
                     <field name="meta_base_taller" string="Meta base"/>
                     <field name="meta_total_taller_ajustada" string="Meta ajustada"/>
-                    <field name="pool_total_exigible" string="Pool exigible"/>
+                    <field name="pool_total_exigible" string="Máquinas disponibles"/>
                     <field name="maquinas_finalizadas_mes" string="Finalizadas"/>
                     <field name="maquinas_pendientes_cierre" string="Pendientes"/>
                     <field name="contenedores_recibidos" string="Contenedores"/>
@@ -171,7 +171,7 @@
                                 <field name="name" readonly="1"/>
                             </h1>
                             <div class="text-muted">
-                                La meta se distribuye según las horas reales disponibles de cada técnico.
+                                La meta considera las máquinas disponibles, el tiempo de trabajo y la redistribución por servicios de técnicos mixtos.
                             </div>
                         </div>
 
@@ -186,7 +186,7 @@
                                 <field
                                     name="meta_base_taller"
                                     readonly="state != 'borrador'"
-                                    help="Meta mensual definida por gerencia. Actualmente: 60 máquinas."/>
+                                    help="Meta referencial de respaldo cuando el perfil del técnico no tiene una meta positiva."/>
                                 <field name="meta_total_taller_ajustada" readonly="1"/>
                                 <field
                                     name="factor_disponibilidad_taller"
@@ -206,10 +206,13 @@
                         <div class="alert alert-info mt-3 mb-3" role="alert">
                             <strong>¿Cómo se obtiene la meta?</strong>
                             <br/>
-                            Se parte de la meta base de gerencia, se ajusta por las horas reales
-                            disponibles del taller y nunca se exige más que el pool real de máquinas.
-                            Los tickets, las ausencias que reducen meta y las descargas de contenedores
-                            disminuyen únicamente las horas del técnico afectado.
+                            Primero se ajusta la meta referencial de cada técnico a las máquinas disponibles del mes.
+                            Después se considera su tiempo disponible de taller, descontando servicios,
+                            ausencias que reducen la meta y descargas de contenedores.
+                            <br/>
+                            Los técnicos fijos de taller pueden recibir hasta 10 máquinas adicionales cada uno,
+                            procedentes del tiempo que los técnicos mixtos dedicaron a servicios.
+                            La suma de las metas nunca supera las máquinas disponibles.
                         </div>
 
                         <!-- INDICADORES PRINCIPALES -->
@@ -217,7 +220,7 @@
                             <div class="col-12 col-md-6 col-xl-3">
                                 <div class="card h-100 shadow-sm border-0">
                                     <div class="card-body">
-                                        <div class="text-muted small">Pool exigible</div>
+                                        <div class="text-muted small">Máquinas disponibles</div>
                                         <div class="fs-2 fw-bold">
                                             <field name="pool_total_exigible" readonly="1" class="oe_inline"/>
                                         </div>
@@ -233,7 +236,7 @@
                                         <div class="fs-2 fw-bold">
                                             <field name="meta_total_taller_ajustada" readonly="1" class="oe_inline"/>
                                         </div>
-                                        <div class="small text-muted">Meta total que se reparte</div>
+                                        <div class="small text-muted">Suma de metas individuales</div>
                                     </div>
                                 </div>
                             </div>
@@ -374,9 +377,10 @@
                             <!-- ================================================= -->
                             <page string="Metas por técnico" name="tecnicos">
                                 <div class="alert alert-info mb-3" role="alert">
-                                    La meta individual depende de la participación del técnico en las
-                                    horas disponibles del taller. Por eso dos técnicos pueden tener metas
-                                    diferentes dentro del mismo mes.
+                                    Cada técnico tiene una meta ajustada a las máquinas disponibles y a su tiempo de taller.
+                                    Los técnicos fijos pueden recibir hasta 10 máquinas adicionales si los mixtos
+                                    liberaron capacidad al atender servicios. Consulte la explicación de cada técnico
+                                    para conocer la meta inicial, los ajustes y el adicional efectivamente asignado.
                                 </div>
 
                                 <field
@@ -388,23 +392,24 @@
                                         create="0"
                                         delete="0"
                                         edit="0"
-                                        decoration-success="porcentaje_cumplimiento &gt;= 100"
-                                        decoration-warning="porcentaje_cumplimiento &gt;= 80 and porcentaje_cumplimiento &lt; 100"
-                                        decoration-danger="porcentaje_cumplimiento &lt; 80 and participa_pool">
+                                        decoration-success="participa_pool and meta_asignada &gt; 0 and porcentaje_cumplimiento &gt;= 100"
+                                        decoration-warning="participa_pool and meta_asignada &gt; 0 and porcentaje_cumplimiento &gt;= 80 and porcentaje_cumplimiento &lt; 100"
+                                        decoration-danger="porcentaje_cumplimiento &lt; 80 and participa_pool and meta_asignada &gt; 0"
+                                        decoration-muted="not participa_pool or meta_asignada == 0">
 
                                         <field name="tecnico_id"/>
                                         <field name="tipo_operativo" widget="badge"/>
-                                        <field name="participa_pool"/>
-                                        <field name="horas_programadas"/>
-                                        <field name="horas_ausencia_reduce_meta" string="Horas ausencia"/>
-                                        <field name="horas_tickets"/>
-                                        <field name="horas_descarga_contenedores" string="Horas descarga"/>
-                                        <field name="horas_taller_disponibles" string="Horas taller"/>
-                                        <field name="porcentaje_participacion" widget="progressbar"/>
-                                        <field name="meta_asignada"/>
-                                        <field name="produccion_finalizada" string="Finalizadas"/>
-                                        <field name="porcentaje_cumplimiento" widget="progressbar"/>
-                                        <field name="motivo_calculo" optional="show"/>
+                                        <field name="participa_pool" string="Participa en taller" optional="hide"/>
+                                        <field name="horas_programadas" optional="hide"/>
+                                        <field name="horas_ausencia_reduce_meta" string="Horas ausencia" optional="hide"/>
+                                        <field name="horas_tickets" string="Horas en servicios" optional="hide"/>
+                                        <field name="horas_descarga_contenedores" string="Horas descarga" optional="hide"/>
+                                        <field name="horas_taller_disponibles" string="Horas taller" optional="hide"/>
+                                        <field name="porcentaje_participacion" string="Participación en horas (%)" optional="hide"/>
+                                        <field name="meta_asignada" string="Meta final" sum="Total de metas"/>
+                                        <field name="produccion_finalizada" string="Máquinas finalizadas"/>
+                                        <field name="porcentaje_cumplimiento" string="Cumplimiento (%)"/>
+                                        <field name="motivo_calculo" string="¿Por qué esta meta?" optional="show"/>
                                         <field name="tickets_finalizados" optional="hide"/>
                                         <field name="tickets_sin_retorno" optional="hide"/>
                                     </list>
@@ -432,12 +437,14 @@
                                                     <field name="produccion_finalizada" readonly="1"/>
                                                     <field
                                                         name="porcentaje_cumplimiento"
+                                                        string="Cumplimiento (%)"
                                                         readonly="1"
-                                                        widget="progressbar"/>
+                                                        />
                                                     <field
                                                         name="porcentaje_participacion"
+                                                        string="Participación en horas (%)"
                                                         readonly="1"
-                                                        widget="progressbar"/>
+                                                        />
                                                 </group>
                                             </group>
 
@@ -454,8 +461,9 @@
                                             <div class="alert alert-light border mt-3" role="alert">
                                                 <strong>Explicación para gerencia</strong>
                                                 <br/>
-                                                Aquí se detalla por qué el técnico recibió esa meta y qué
-                                                actividades redujeron su disponibilidad productiva.
+                                                Aquí se explica la meta referencial, el ajuste por máquinas y tiempo disponible,
+                                                el adicional por servicios de técnicos mixtos cuando corresponda,
+                                                la meta final y la producción realizada.
                                             </div>
 
                                             <field
@@ -549,7 +557,7 @@
                             <!-- ================================================= -->
                             <!-- DESGLOSE DEL POOL                                  -->
                             <!-- ================================================= -->
-                            <page string="Desglose del pool" name="desglose_pool">
+                            <page string="Origen de máquinas" name="desglose_pool">
                                 <div class="row g-3">
                                     <div class="col-12 col-md-6">
                                         <div class="card h-100 shadow-sm border-0">
