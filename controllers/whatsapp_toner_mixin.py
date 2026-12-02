@@ -104,6 +104,9 @@ class WhatsAppTonerMixin:
                 reason,
             )
 
+        if not handoff:
+            return False, False, business_status
+
         if realtime_available:
             try:
                 partner.whatsapp_enable_human_mode_api(
@@ -243,7 +246,7 @@ class WhatsAppTonerMixin:
             now = fields.Datetime.now()
             age = now - counter_date
             max_age = timedelta(hours=self._toner_counter_valid_hours())
-            if age > max_age:
+            if age < timedelta(0) or age > max_age:
                 return False, "counter_date_expired"
         except Exception:
             _logger.exception(
@@ -796,124 +799,72 @@ class WhatsAppTonerMixin:
         return "\n".join(lines)
 
     def _create_toner_request(self, partner, session, context):
-        company = partner.whatsapp_active_company_id if partner and partner.whatsapp_active_company_id else False
+        """API oficial del modelo. OpenWA conserva su override de seguridad.
+
+        No se inventa stock ni se escribe un campo de urgencia inexistente.
+        Los demás canales mantienen las excepciones comerciales de la API.
+        """
         machine = self._get_context_machine(context)
-
-        if not machine:
-            _logger.error("[WA-TONER] No se encontró machine en context=%s", context)
-            return False, "No se encontró equipo seleccionado en el contexto."
-
+        if not partner or not machine:
+            return False, "No se encontró el contacto o equipo seleccionado."
+        if machine.estado_alquiler_id != "alquilada":
+            return False, "El equipo ya no se encuentra alquilado."
+        if machine not in self._get_partner_machines(partner, limit=2000):
+            return False, "El equipo no se encuentra autorizado para este contacto."
         is_color = self._toner_is_color_machine(machine)
-
-        try:
-            quantity = int(context.get("toner_quantity") or 1)
-        except Exception:
-            quantity = 1
-
-        toner_colors = context.get("toner_colors") or []
-        toner_color_label = context.get("toner_color_label") or context.get("toner_color") or ""
-
-        if isinstance(toner_colors, str):
-            toner_colors = [toner_colors]
-
+        colors = context.get("toner_colors") or []
+        if isinstance(colors, str):
+            colors = [colors]
         if not is_color:
-            toner_colors = ["black"]
-            toner_color_label = "Negro"
-
-        # Última barrera contra duplicados justo antes del create().
-        # Evita que otra solicitud creada durante la conversación genere
-        # un duplicado para el mismo equipo + color.
-        duplicates = self._toner_find_open_duplicates(machine, toner_colors)
-        if duplicates:
-            return False, {
-                "code": "duplicate_active",
-                "duplicates": duplicates,
-                "message": self._toner_duplicate_message(duplicates),
-            }
-
-        counter_bn_raw = context.get("counter_bn")
-        counter_color_raw = context.get("counter_color")
-
-        counter_bn = int(self._only_digits(counter_bn_raw) or 0)
-        counter_color = 0
-
-        if is_color:
-            counter_color = int(self._only_digits(counter_color_raw) or 0)
-
-        _logger.info(
-            "[WA-TONER] Creando solicitud partner=%s company=%s machine=%s serie=%s is_color=%s colors=%s qty=%s counter_bn=%s counter_color=%s counter_source=%s",
-            partner.id if partner else False,
-            company.id if company else False,
-            machine.id,
-            machine.serie or "",
-            is_color,
-            toner_colors,
-            quantity,
-            counter_bn,
-            counter_color,
-            context.get("counter_source") or "",
-        )
-
-        vals = {
+            colors = ["black"]
+        if not colors or set(colors) - {"black", "cyan", "magenta", "yellow"}:
+            return False, "Selecciona un color de tóner válido."
+        try:
+            quantity = int(context.get("toner_quantity") or 0)
+            counter_bn = int(context.get("counter_bn") or 0)
+            counter_color = int(context.get("counter_color") or 0) if is_color else 0
+        except (ValueError, TypeError):
+            return False, "La cantidad o los contadores no son válidos."
+        if not 1 <= quantity <= 10 or counter_bn <= 0 or (is_color and counter_color <= 0):
+            return False, "Revisa la cantidad y los contadores antes de confirmar."
+        notes = context.get("observations") or "Solicitud generada desde WhatsApp"
+        if context.get("counter_source") == "alquiler":
+            notes += "\nContadores automáticos desde alquiler. Fecha: %s" % (context.get("counter_date_text") or "sin fecha")
+        web_data = {
             "equipment_id": machine.id,
             "source": "api",
             "client_name": partner.name or "Cliente WhatsApp",
-            "client_email": partner.email or "sin-correo@whatsapp.local",
-            "client_phone": partner.whatsapp_number or partner.mobile or partner.phone or "",
+            "client_email": partner.email or "soporte@andescopiers.com.pe",
+            "client_phone": partner.whatsapp_number or partner.phone or "",
             "counter_bn": counter_bn,
-            "counter_color": counter_color if is_color else 0,
-            "notes": context.get("observations") or "Solicitud generada desde WhatsApp",
-            "urgente": True,
-            "requiere_toner_black": "black" in toner_colors,
-            "requiere_toner_cyan": is_color and "cyan" in toner_colors,
-            "requiere_toner_magenta": is_color and "magenta" in toner_colors,
-            "requiere_toner_yellow": is_color and "yellow" in toner_colors,
-            "cantidad_solicitada_black": quantity if "black" in toner_colors else 0,
-            "cantidad_solicitada_cyan": quantity if is_color and "cyan" in toner_colors else 0,
-            "cantidad_solicitada_magenta": quantity if is_color and "magenta" in toner_colors else 0,
-            "cantidad_solicitada_yellow": quantity if is_color and "yellow" in toner_colors else 0,
+            "counter_color": counter_color,
+            "notes": notes,
         }
-
-        if "black" in toner_colors:
-            vals["stock_reportado_black"] = 0
-        if is_color and "cyan" in toner_colors:
-            vals["stock_reportado_cyan"] = 0
-        if is_color and "magenta" in toner_colors:
-            vals["stock_reportado_magenta"] = 0
-        if is_color and "yellow" in toner_colors:
-            vals["stock_reportado_yellow"] = 0
-
-        if not toner_colors:
-            vals["notes"] = "%s\nColor solicitado: %s\nCantidad: %s" % (
-                vals["notes"],
-                toner_color_label or "Otro / no estoy seguro",
-                quantity,
-            )
-
-        if context.get("counter_source") == "alquiler":
-            vals["notes"] = "%s\nContadores cargados automáticamente desde alquiler. Fecha: %s" % (
-                vals["notes"],
-                context.get("counter_date_text") or "sin fecha",
-            )
-
+        for color in ("black", "cyan", "magenta", "yellow"):
+            web_data["requires_%s" % color] = color in colors
+            web_data["quantity_%s" % color] = quantity if color in colors else 0
+        Toner = request.env["toner.counter.submission"].sudo()
+        failure = False
         try:
-            rec = request.env["toner.counter.submission"].sudo().create(vals)
-
-            _logger.info(
-                "[WA-TONER] Solicitud creada correctamente rec=%s display=%s vals=%s",
-                rec.id,
-                rec.display_name,
-                vals,
-            )
-
+            with request.env.cr.savepoint():
+                request.env.cr.execute("SELECT pg_advisory_xact_lock(%s, %s)", (193577, machine.id))
+                duplicates = self._toner_find_open_duplicates(machine, colors)
+                if duplicates:
+                    return False, {"code": "duplicate_active", "duplicates": duplicates,
+                                   "message": self._toner_duplicate_message(duplicates)}
+                result = Toner.create_from_web_request(web_data)
+                if not isinstance(result, dict) or result.get("success") is not True:
+                    if isinstance(result, dict) and result.get("blocked"):
+                        failure = str(result.get("error") or "La solicitud no supera las validaciones.")
+                    raise RuntimeError("Registro de tóner no completado")
+                rec = Toner.browse(int(result["submission_id"])).exists()
+                if not rec or rec.equipment_id != machine:
+                    raise RuntimeError("Registro de tóner no válido")
+            _logger.info("[WA-TONER] Solicitud registrada id=%s equipo=%s", rec.id, machine.id)
             return rec, False
-
-        except Exception as e:
-            _logger.exception(
-                "[WA-TONER] Error creando toner.counter.submission vals=%s",
-                vals,
-            )
-            return False, str(e)
+        except Exception:
+            _logger.exception("[WA-TONER] Error registrando solicitud equipo=%s", machine.id)
+            return False, failure or "No pudimos completar el registro de tóner."
 
     # ==========================================================
     # Flujo tóner: iniciar
@@ -960,6 +911,9 @@ class WhatsAppTonerMixin:
                 human_active,
                 business_status.get("reason") if business_status else False,
             )
+
+            if not handoff:
+                return "⚠️ No encontré equipos autorizados y no pude registrar la derivación. Solicita atención con un asesor."
 
             if human_active:
                 return (
@@ -1092,6 +1046,7 @@ class WhatsAppTonerMixin:
         # CANCELAR FLUJO
         # ==========================================================
         if self._is_no(text_clean) and state not in [
+            "awaiting_toner_duplicate_confirmation",
             "awaiting_toner_counter_bn",
             "awaiting_toner_counter_color",
             "awaiting_toner_observations",
@@ -1108,7 +1063,7 @@ class WhatsAppTonerMixin:
         # 1) SELECCIÓN DE EQUIPO
         # ==========================================================
         if state == "awaiting_machine_selection_toner":
-            index = self._parse_menu_index(text_clean)
+            index = int(text_clean) if text_clean.isascii() and text_clean.isdigit() and len(text_clean) <= 5 else False
             options = context.get("machine_options") or []
 
             if not index or index < 1 or index > len(options):
@@ -1140,8 +1095,11 @@ class WhatsAppTonerMixin:
                     + self._toner_navigation_footer(include_back=True)
                 )
 
-            machine_label = selected.get("label") or self._get_machine_label(machine)
-            is_color = bool(selected.get("is_color"))
+            # Revalidar antes de mostrar datos de un equipo de una lista antigua.
+            if machine not in self._get_partner_machines(partner, limit=20) or machine.estado_alquiler_id != "alquilada":
+                return self._start_toner_flow(partner, session, identifiers, payload=payload)
+            machine_label = self._get_machine_label(machine)
+            is_color = self._toner_is_color_machine(machine)
 
             form_url = selected.get("form_url") or self._get_toner_url(
                 partner=partner,
@@ -1237,24 +1195,12 @@ class WhatsAppTonerMixin:
                 fallback_label=text_clean,
             )
 
-            # La opción Otro no contiene colores y continúa como antes.
+            # Otro no identifica un cartucho: no registrar un pedido sin color.
             if not colors:
-                session.advance_state(
-                    "awaiting_toner_quantity",
-                    {
-                        "toner_color": result.get("code") or text_clean,
-                        "toner_colors": [],
-                        "toner_color_label": color_label,
-                    },
-                )
                 return (
-                    "✅ Opción seleccionada: *%s*\n\n"
-                    "📦 *Solicitud de tóner · Cantidad*\n"
-                    "¿Cuántos tóner necesitas? Responde únicamente con un número.\n\n"
-                    "%s"
-                ) % (
-                    color_label,
-                    self._toner_navigation_footer(include_back=True),
+                    "⚠️ Necesitamos identificar el color del tóner antes de registrar el pedido.\n\n"
+                    "Selecciona un color de la lista o solicita atención humana.\n\n"
+                    + self._toner_navigation_footer(include_back=True)
                 )
 
             machine = self._toner_get_selected_machine_from_context(context)
@@ -1389,7 +1335,7 @@ class WhatsAppTonerMixin:
         # 3) CANTIDAD
         # ==========================================================
         if state == "awaiting_toner_quantity":
-            qty_raw = self._only_digits(text_clean)
+            qty_raw = text_clean if text_clean.isascii() and text_clean.isdigit() and len(text_clean) <= 2 else ""
 
             if not qty_raw:
                 return (
@@ -1444,6 +1390,9 @@ class WhatsAppTonerMixin:
                     business_status.get("reason") if business_status else False,
                 )
 
+                if not handoff:
+                    return "⚠️ No pude recuperar el equipo ni registrar la derivación. Escribe MENU para comenzar nuevamente."
+
                 if human_active:
                     return (
                         "⚠️ No pude recuperar el equipo seleccionado. "
@@ -1477,9 +1426,9 @@ class WhatsAppTonerMixin:
         # 4) CONTADOR B/N
         # ==========================================================
         if state == "awaiting_toner_counter_bn":
-            value = self._only_digits(text_clean)
+            value = text_clean if text_clean.isascii() and text_clean.isdigit() and len(text_clean) <= 10 else ""
 
-            if not value:
+            if not value or not 0 < int(value) <= 2147483647:
                 return (
                     "⚠️ *Contador B/N no válido*\n\n"
                     "Envía la lectura actual utilizando solo números. "
@@ -1539,9 +1488,9 @@ class WhatsAppTonerMixin:
         # 5) CONTADOR COLOR
         # ==========================================================
         if state == "awaiting_toner_counter_color":
-            value = self._only_digits(text_clean)
+            value = text_clean if text_clean.isascii() and text_clean.isdigit() and len(text_clean) <= 10 else ""
 
-            if not value:
+            if not value or not 0 < int(value) <= 2147483647:
                 _logger.info(
                     "[WA-TONER] Contador color inválido input=%r session=%s",
                     text_clean,
@@ -1623,6 +1572,10 @@ class WhatsAppTonerMixin:
             rec, error = self._create_toner_request(partner, session, context)
 
             if not rec and isinstance(error, dict) and error.get("code") == "duplicate_active":
+                machine = self._toner_get_selected_machine_from_context(context)
+                if machine and not self._toner_is_color_machine(machine):
+                    session.reset_conversation(reason="abandoned")
+                    return (error.get("message") or "Ya existe una solicitud activa.") + "\n\nEscribe MENU para otra gestión."
                 # Se creó otra solicitud mientras el cliente completaba el flujo.
                 # Volvemos a selección de color y no generamos un duplicado.
                 session.advance_state(
@@ -1690,6 +1643,9 @@ class WhatsAppTonerMixin:
                 business_status.get("reason") if business_status else False,
                 context,
             )
+
+            if not handoff:
+                return "⚠️ No pudimos completar el registro ni la derivación. No se creó una solicitud. Inténtalo nuevamente o contacta a un asesor."
 
             if human_active:
                 return (
