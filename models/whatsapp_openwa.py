@@ -1,4 +1,8 @@
 # -*- coding: utf-8 -*-
+"""Persistencia de OpenWA integrada en SAT, para Odoo 19.
+Importar exclusivamente desde sat/models/__init__.py.
+El controlador usa estos modelos con sudo después de validar identidad y permisos.
+"""
 from datetime import timedelta
 from odoo import api, fields, models, _
 from odoo.exceptions import AccessError
@@ -54,6 +58,8 @@ class OpenWAChat(models.Model):
 
     @api.model
     def cron_release_anonymous(self):
+        if not self.env.su and not self.env.user.has_group('base.group_system'):
+            raise AccessError(_('No autorizado para ejecutar la liberación automática.'))
         minutes = self._minutes()
         if not minutes:
             return True
@@ -74,7 +80,7 @@ class OpenWAEvent(models.Model):
     direction = fields.Selection([('in', 'Entrante'), ('out', 'Saliente')], required=True, index=True)
     chat_id = fields.Many2one('sat.openwa.chat', required=True, index=True, ondelete='cascade')
     address = fields.Char(required=True)
-    token = fields.Char(required=True, index=True)
+    token = fields.Char(required=True, index=True, copy=False, groups='base.group_system')
     revision = fields.Integer()
     status = fields.Selection([(x, x) for x in ('processing', 'ready', 'reserved', 'sent', 'ignored', 'waiting', 'failed')], required=True, default='processing', index=True)
     message = fields.Text()
@@ -97,9 +103,15 @@ class OpenWAEvent(models.Model):
 
     @api.model
     def cron_cleanup(self):
-        # Mantener la ventana de deduplicación durante 90 días. No borrar envíos pendientes recientes.
+        if not self.env.su and not self.env.user.has_group('base.group_system'):
+            raise AccessError(_('No autorizado para depurar eventos OpenWA.'))
+        # Conservar eventos no resueltos y la ventana de deduplicación.
+        self.env['sat.openwa.chat']._gateway_lock()
         cutoff = fields.Datetime.now() - timedelta(days=90)
-        self.sudo().search([('create_date', '<', cutoff)], limit=2000).unlink()
+        self.sudo().search([
+            ('write_date', '<', cutoff),
+            ('status', 'in', ['sent', 'ignored', 'failed']),
+        ], order='id asc', limit=2000).unlink()
         return True
 
 
@@ -111,10 +123,16 @@ class TonerSubmission(models.Model):
     @api.model_create_multi
     def create(self, vals_list):
         # Snapshot histórico: equipment_id.cliente_id puede cambiar cuando se realquila.
+        vals_list = [dict(vals) for vals in vals_list]
+        verified = self.env.su and self.env.context.get('sat_openwa_verified_partner')
+        customer_id = self.env.context.get('sat_openwa_customer_id')
         for vals in vals_list:
             vals.pop('openwa_customer_id', None)
-            if self.env.su and self.env.context.get('sat_openwa_verified_partner') and self.env.context.get('sat_openwa_customer_id'):
-                vals['openwa_customer_id'] = self.env.context['sat_openwa_customer_id']
+            if verified and customer_id:
+                equipment = self.env['alquiler'].browse(vals.get('equipment_id') or []).exists()
+                if not equipment or equipment.cliente_id.id != customer_id or equipment.estado_alquiler_id != 'alquilada':
+                    raise AccessError(_('El equipo no pertenece al cliente autorizado de OpenWA.'))
+                vals['openwa_customer_id'] = customer_id
         return super().create(vals_list)
 
     def write(self, vals):
@@ -125,7 +143,11 @@ class TonerSubmission(models.Model):
     def send_whatsapp_received(self):
         # Evitar el doble acuse: el gateway registra y responde por OpenWA.
         if self.env.su and self.env.context.get('sat_openwa_verified_partner') and self.env.context.get('sat_openwa_customer_id'):
-            return False
+            customer_id = self.env.context['sat_openwa_customer_id']
+            remaining = self.filtered(lambda rec: rec.openwa_customer_id.id != customer_id)
+            if not remaining:
+                return False
+            return super(TonerSubmission, remaining).send_whatsapp_received()
         return super().send_whatsapp_received()
 
 

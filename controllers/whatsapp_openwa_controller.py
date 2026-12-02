@@ -2,8 +2,8 @@
 """Integración OpenWA dentro de SAT (sin módulo adicional).
 
 Importar desde sat/controllers/__init__.py y actualizar sat.
-Incluye los modelos técnicos necesarios; no instalar simultáneamente sat_openwa_ai.
-Los modelos se registran durante la importación de SAT.
+Los modelos técnicos se importan exclusivamente desde sat/models/whatsapp_openwa.py.
+No instalar simultáneamente sat_openwa_ai.
 Configurar ACL administrativas y crons desde Odoo según las instrucciones.
 """
 import logging
@@ -13,8 +13,7 @@ import re
 import secrets
 import time
 from datetime import timedelta
-from odoo import api, fields, http, models, _
-from odoo.exceptions import AccessError
+from odoo import fields, http
 from odoo.http import request
 from .whatsapp_api_controller import WhatsAppPartnerApiController
 
@@ -22,132 +21,6 @@ _logger = logging.getLogger(__name__)
 ROUTE = '/sat/ai/openwa/dispatch'
 SESSION_DEFAULT = '6091d625-0a8b-4250-890b-3622df730976'
 INTENTS = {'chat', 'human', 'toner', 'onsite_service', 'remote_service', 'equipment', 'counters', 'status', 'business_hours', 'billing', 'sales', 'cancel'}
-
-
-# Modelos técnicos de persistencia de OpenWA
-class OpenWAChat(models.Model):
-    _name = 'sat.openwa.chat'
-    _description = 'Conversación OpenWA'
-    _inherit = ['mail.thread', 'mail.activity.mixin']
-    _order = 'last_activity desc, id desc'
-    _rec_name = 'address'
-
-    session_key = fields.Char(required=True, index=True, readonly=True)
-    address = fields.Char(required=True, index=True, readonly=True)
-    phone = fields.Char(index=True, readonly=True)
-    lid = fields.Char(index=True, readonly=True)
-    partner_id = fields.Many2one('res.partner', readonly=True, index=True, ondelete='set null')
-    anonymous_human = fields.Boolean(readonly=True, default=False)
-    human_active = fields.Boolean(compute='_compute_human_active')
-    last_activity = fields.Datetime(readonly=True, index=True)
-    reason = fields.Char(readonly=True, tracking=True)
-    revision = fields.Integer(default=0, readonly=True)
-
-    @api.depends('anonymous_human', 'partner_id.whatsapp_human_mode')
-    def _compute_human_active(self):
-        for rec in self:
-            rec.human_active = bool(rec.anonymous_human or rec.partner_id.whatsapp_human_mode)
-
-    @api.model
-    def _gateway_lock(self):
-        # Misma llave que la identificación estricta existente. Mantener orden.
-        self.env.cr.execute('SELECT pg_advisory_xact_lock(%s, %s)', (193576, 19001))
-
-    @api.model
-    def _minutes(self):
-        value = self.env['ir.config_parameter'].sudo().get_param('sat.whatsapp_human_auto_release_minutes', '60')
-        try:
-            return max(0, int(value))
-        except (TypeError, ValueError):
-            return 60
-
-    def action_release(self):
-        if not self.env.user.has_group('base.group_system'):
-            raise AccessError(_('No autorizado para liberar atención humana.'))
-        self.check_access('read') if hasattr(self, 'check_access') else self.check_access_rights('read')
-        self._gateway_lock()
-        for rec in self.sudo():
-            rec.invalidate_recordset()
-            if rec.partner_id:
-                rec.partner_id.action_whatsapp_release_human_mode()
-            rec.write({'anonymous_human': False, 'reason': 'Liberación manual', 'revision': rec.revision + 1})
-        return True
-
-    @api.model
-    def cron_release_anonymous(self):
-        minutes = self._minutes()
-        if not minutes:
-            return True
-        self._gateway_lock()
-        cutoff = fields.Datetime.now() - timedelta(minutes=minutes)
-        for chat in self.sudo().search([('anonymous_human', '=', True), ('last_activity', '<=', cutoff)]):
-            chat.write({'anonymous_human': False, 'reason': 'Liberación automática por inactividad', 'revision': chat.revision + 1})
-        return True
-
-
-class OpenWAEvent(models.Model):
-    _name = 'sat.openwa.event'
-    _description = 'Control de eventos y envíos OpenWA'
-    _order = 'id desc'
-
-    session_key = fields.Char(required=True, index=True)
-    message_key = fields.Char(required=True, index=True)
-    direction = fields.Selection([('in', 'Entrante'), ('out', 'Saliente')], required=True, index=True)
-    chat_id = fields.Many2one('sat.openwa.chat', required=True, index=True, ondelete='cascade')
-    address = fields.Char(required=True)
-    token = fields.Char(required=True, index=True)
-    revision = fields.Integer()
-    status = fields.Selection([(x, x) for x in ('processing', 'ready', 'reserved', 'sent', 'ignored', 'waiting', 'failed')], required=True, default='processing', index=True)
-    message = fields.Text()
-    message_type = fields.Char()
-    response = fields.Text()
-    ack_human = fields.Boolean()
-    reserve_at = fields.Datetime(index=True)
-    outbound_key = fields.Char(index=True)
-    identity_status = fields.Char()
-
-    # Odoo 19 usa Constraint; conservar compatibilidad con Odoo 18.
-    if hasattr(models, 'Constraint'):
-        _event_unique = models.Constraint('UNIQUE(session_key, direction, message_key)', 'Evento duplicado.')
-        _event_token_unique = models.Constraint('UNIQUE(token)', 'Token duplicado.')
-    else:
-        _sql_constraints = [
-            ('event_unique', 'unique(session_key, direction, message_key)', 'Evento duplicado.'),
-            ('event_token_unique', 'unique(token)', 'Token duplicado.'),
-        ]
-
-    @api.model
-    def cron_cleanup(self):
-        # Mantener la ventana de deduplicación durante 90 días. No borrar envíos pendientes recientes.
-        cutoff = fields.Datetime.now() - timedelta(days=90)
-        self.sudo().search([('create_date', '<', cutoff)], limit=2000).unlink()
-        return True
-
-
-class TonerSubmission(models.Model):
-    _inherit = 'toner.counter.submission'
-
-    openwa_customer_id = fields.Many2one('res.partner', string='Cliente al registrar por OpenWA', readonly=True, copy=False, index=True)
-
-    @api.model_create_multi
-    def create(self, vals_list):
-        # Snapshot histórico: equipment_id.cliente_id puede cambiar cuando se realquila.
-        for vals in vals_list:
-            vals.pop('openwa_customer_id', None)
-            if self.env.su and self.env.context.get('sat_openwa_verified_partner') and self.env.context.get('sat_openwa_customer_id'):
-                vals['openwa_customer_id'] = self.env.context['sat_openwa_customer_id']
-        return super().create(vals_list)
-
-    def write(self, vals):
-        if 'openwa_customer_id' in vals:
-            raise AccessError(_('El cliente histórico de OpenWA no se puede modificar.'))
-        return super().write(vals)
-
-    def send_whatsapp_received(self):
-        # Evitar el doble acuse: el gateway registra y responde por OpenWA.
-        if self.env.su and self.env.context.get('sat_openwa_verified_partner') and self.env.context.get('sat_openwa_customer_id'):
-            return False
-        return super().send_whatsapp_received()
 
 
 # Controlador integral
@@ -214,17 +87,57 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         return None
 
     def _create_toner_request(self, partner, session, context):
-        if self._gateway_context():
-            error = self._toner_guard(partner, context)
-            if error:
-                return False, error
-        if self._gateway_context():
-            request.update_context(sat_openwa_customer_id=partner.whatsapp_active_company_id.id)
-            rec, error = super()._create_toner_request(partner, session, context)
-            if rec:
-                request.update_context(sat_openwa_created_toner=rec.id)
-            return rec, error
-        return super()._create_toner_request(partner, session, context)
+        # Solo OpenWA utiliza esta adaptación; los demás canales conservan su API.
+        if not self._gateway_context():
+            return super()._create_toner_request(partner, session, context)
+        machine = self._get_context_machine(context)
+        error = self._toner_guard(partner, context)
+        if error:
+            return False, error
+        colors = context.get('toner_colors') or []
+        if isinstance(colors, str):
+            colors = [colors]
+        if machine.tipo_maquina_id != 'color':
+            colors = ['black']
+        quantity = max(1, int(context.get('toner_quantity') or 1))
+        notes = context.get('observations') or 'Solicitud generada desde WhatsApp'
+        if context.get('counter_source') == 'alquiler':
+            notes += '\nContadores automáticos desde alquiler. Fecha: ' + str(context.get('counter_date_text') or 'sin fecha')
+        web_data = {
+            'equipment_id': machine.id,
+            'source': 'api',
+            'client_name': partner.name or 'Cliente WhatsApp',
+            'client_email': partner.email or 'soporte@andescopiers.com.pe',
+            'client_phone': partner.whatsapp_number or partner.phone or '',
+            'counter_bn': int(context.get('counter_bn') or 0),
+            'counter_color': int(context.get('counter_color') or 0) if machine.tipo_maquina_id == 'color' else 0,
+            'notes': notes,
+        }
+        for color in ('black', 'cyan', 'magenta', 'yellow'):
+            web_data['requires_' + color] = color in colors
+            web_data['quantity_' + color] = quantity if color in colors else 0
+        Toner = request.env['toner.counter.submission'].sudo().with_context(
+            sat_openwa_verified_partner=partner.id,
+            sat_openwa_customer_id=machine.cliente_id.id,
+        )
+        # La API existente puede capturar errores y devolver success=False.
+        # Forzar rollback del savepoint si no terminó correctamente.
+        failure = None
+        try:
+            with request.env.cr.savepoint():
+                result = Toner.create_from_web_request(web_data)
+                if not isinstance(result, dict) or result.get('success') is not True:
+                    if isinstance(result, dict) and result.get('blocked'):
+                        failure = str(result.get('error') or 'La solicitud no supera las validaciones.')[:1200]
+                    raise RuntimeError('create_from_web_request no completado')
+                rec = Toner.browse(int(result['submission_id'])).exists()
+                if not rec or rec.equipment_id != machine:
+                    raise RuntimeError('Solicitud creada sin registro válido')
+        except Exception:
+            _logger.exception('[SAT-OPENWA-AI] No se completó el registro de tóner equipo=%s', machine.id)
+            return False, failure or 'No pudimos registrar la solicitud. Inténtalo nuevamente o solicita atención humana.'
+        request.update_context(sat_openwa_created_toner=rec.id)
+        return rec, False
 
     def _create_media_from_payload(self, session=False, partner=False, message=False, payload=False):
         media = super()._create_media_from_payload(session=session, partner=partner, message=message, payload=payload)
@@ -434,6 +347,9 @@ class OpenWAGateway(WhatsAppPartnerApiController):
 
     def _business(self,event,partner,intent,answer,analysis,photo=None):
         chat=event.chat_id
+        companies = self._ai_authorized_companies(partner)
+        if partner.whatsapp_active_company_id and partner.whatsapp_active_company_id not in companies:
+            return self._ready(event, 'La empresa activa no está autorizada para este contacto. Solicita atención para verificar tu registro.')
         current=self._current_session(partner)
         if current and current.current_flow!='none' and current.is_conversation_expired():
             current.reset_conversation(reason='expired')
@@ -457,7 +373,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                 return self._ready(event,'Tu perfil no tiene habilitada la derivación automática. Comunícate con el responsable de tu empresa.')
             self._take(chat,partner,'Solicitud de atención humana')
             return self._ready(event,'Tu conversación quedó derivada al equipo de atención. El asistente automático queda en pausa; un trabajador podrá continuar según disponibilidad.',True)
-        if intent=='cancel' and current and current.current_flow!='none' and not (photo_step and (event.message or '').strip().lower()=='no'):
+        if current and current.current_flow!='none' and self._is_flow_cancel_command(event.message or ''):
             current.reset_conversation(reason='abandoned')
             return self._ready(event,'De acuerdo. Cancelé el flujo en curso. No se ha generado una nueva solicitud por esta cancelación.')
         if current and current.current_flow in ('toner','onsite') and not partner.whatsapp_can_create_ticket_effective:
@@ -483,7 +399,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             return self._ready(event,'Tu contacto no tiene autorización para registrar solicitudes.')
         elif intent=='remote_service' and not partner.whatsapp_allow_human_transfer:
             return self._ready(event,'Tu contacto no tiene autorización para solicitar soporte remoto.')
-        elif intent in ('chat','cancel'):
+        elif intent in ('chat','cancel') and not self._is_navigation_command_safe(event.message or '') and not (current and self._get_session_context_safe(current).get('pending_human_confirmation')) and not partner.whatsapp_requires_company_selection:
             # No confiar en el modelo para ejecutar acciones. Solo redacta conversación general.
             if not answer or re.search(r'https?://|\b(?:ticket|solicitud|pedido)\s+(?:cread[oa]|registrad[oa]|confirmad[oa])',answer,re.I):
                 answer='¿En qué podemos ayudarte? Puedo orientarte sobre tóner, servicio técnico, equipos alquilados o atención humana.'
@@ -496,7 +412,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         request.update_context(sat_openwa_verified_partner=partner.id, sat_openwa_photo_data=encoded if photo_ok else False, sat_openwa_photo_mime=mime if photo_ok else False, sat_openwa_created_toner=False, sat_openwa_customer_id=False)
         created_toner=False
         try:
-            result=self._process_whatsapp_conversation(ROUTE,payload,identifiers,start_ts=time.time())
+            result=self._process_whatsapp_conversation('/sat/whatsapp/process',payload,identifiers,start_ts=time.time())
             created_toner=request.env.context.get('sat_openwa_created_toner')
         finally:
             request.update_context(sat_openwa_verified_partner=False, sat_openwa_photo_data=False, sat_openwa_photo_mime=False, sat_openwa_customer_id=False, sat_openwa_created_toner=False)
@@ -511,7 +427,14 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         if created_toner and reply:
             rec=request.env['toner.counter.submission'].sudo().browse(created_toner).exists()
             enabled=request.env['ir.config_parameter'].sudo().get_param('sat.toner_tracking_enabled','False').lower() in ('1','true','yes')
-            if rec and enabled: reply += '\n\nSeguimiento: '+rec.get_customer_tracking_url()
+            if rec and enabled:
+                try:
+                    with request.env.cr.savepoint():
+                        url = rec.get_customer_tracking_url()
+                    if url:
+                        reply += '\n\nSeguimiento: ' + url
+                except Exception:
+                    _logger.exception('[SAT-OPENWA-AI] No se pudo generar enlace de seguimiento solicitud=%s', rec.id)
         return self._ready(event,reply,ack)
 
     def _reserve(self,event):
@@ -603,10 +526,21 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                             if event.status=='processing':event.write({'status':'ignored'})
                             result={'ok':True,'route':'stop'}
                         else:
-                            intent=data.get('intent') if data.get('intent') in INTENTS else 'chat'
+                            intent=data.get('intent') if isinstance(data.get('intent'), str) and data['intent'] in INTENTS else 'chat'
                             answer=data.get('answer') if isinstance(data.get('answer'),str) else ''
                             analysis=data.get('analysis') if isinstance(data.get('analysis'),str) else ''
-                            result=self._business(event,partner,intent,answer[:2000],analysis[:2000],data.get('photo'))
+                            try:
+                                with request.env.cr.savepoint():
+                                    result = self._business(event, partner, intent, answer[:2000], analysis[:2000], data.get('photo'))
+                            except Exception:
+                                _logger.exception('[SAT-OPENWA-AI] Operación fallida: dispatch | event=%s intent=%s', event.id, intent)
+                                # Se ha revertido el negocio; comprobar nuevamente identidad y permisos.
+                                event.invalidate_recordset()
+                                if self._validate_event(event):
+                                    result = self._ready(event, '⚠️ En este momento no pudimos procesar tu solicitud. Por favor, inténtalo nuevamente o solicita atención con un asesor.')
+                                else:
+                                    event.write({'status': 'ignored'})
+                                    result = {'ok': True, 'route': 'stop'}
                 else:
                     raise ValueError('invalid_operation')
                 return self._ai_response(result)
