@@ -20,7 +20,7 @@ from .whatsapp_api_controller import WhatsAppPartnerApiController
 _logger = logging.getLogger(__name__)
 ROUTE = '/sat/ai/openwa/dispatch'
 SESSION_DEFAULT = '6091d625-0a8b-4250-890b-3622df730976'
-INTENTS = {'chat', 'human', 'toner', 'onsite_service', 'remote_service', 'equipment', 'counters', 'status', 'business_hours', 'billing', 'sales', 'cancel'}
+INTENTS = {'chat', 'human', 'toner', 'onsite_service', 'remote_service', 'equipment', 'counters', 'status', 'business_hours', 'billing', 'sales', 'cancel', 'menu', 'select_company', 'flow_input', 'resume', 'thanks', 'goodbye', 'back'}
 
 
 # Controlador integral
@@ -296,7 +296,60 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             event.write({'status':'ignored'})
             return {'ok':True,'route':'stop','code':'identity_conflict'}
         active = self._current_session(partner)
-        return {'ok':True,'route':'agent','token':event.token,'profile':{'name':partner.name,'companies':[c.name for c in self._ai_authorized_companies(partner)]},'flow':active.current_flow if active else 'none','step':active.conversation_state if active else 'idle','memoryKey':payload['sessionId']+':partner:'+str(partner.id)}
+        if active and active.current_flow != 'none' and active.is_conversation_expired():
+            active.reset_conversation(reason='expired')
+        context = self._get_session_context_safe(active)
+        route = self._conversation_route(event, active)
+        if event.message_type == 'text' and route['route'] in ('command', 'menu_option', 'social', 'flow_input'):
+            try:
+                with request.env.cr.savepoint():
+                    return self._business(event, partner, route.get('intent') if route['route'] != 'flow_input' else 'flow_input', '', '')
+            except Exception:
+                _logger.exception('[SAT-OPENWA-AI] Error en ruta directa event=%s', event.id)
+                event.invalidate_recordset()
+                if self._validate_event(event):
+                    return self._ready(event, 'No pude procesar este paso. Inténtalo nuevamente.')
+                event.write({'status':'ignored'})
+                return {'ok':True,'route':'stop'}
+        return {'ok':True,'route':'agent','token':event.token,
+                'profile':{'name':partner.name,'companies':[c.name for c in self._ai_authorized_companies(partner)]},
+                'flow':active.current_flow if active else 'none',
+                'step':active.conversation_state if active else 'idle',
+                'pendingConfirmation':bool(context.get('pending_human_confirmation')),
+                'referenceNow':self._now_lima().isoformat(), 'timezone':'America/Lima',
+                'businessStatus':self._compute_business_status(),
+                'memoryKey':payload['sessionId']+':partner:'+str(partner.id)}
+
+    def _conversation_route(self, event, session):
+        previous = request.env['sat.openwa.event'].sudo().search([
+            ('chat_id','=',event.chat_id.id), ('direction','=','in'),
+            ('id','<',event.id), ('status','=','sent')], order='id desc', limit=1)
+        menu_active = bool(previous and previous.response and
+                           previous.response.startswith('*Menú de atención*') and
+                           previous.write_date and previous.write_date >= fields.Datetime.now()-timedelta(minutes=15))
+        context = self._get_session_context_safe(session)
+        return request.env['whatsapp.intent.rule'].sudo()._conversation_route(
+            event.message or '', current_flow=session.current_flow if session else 'none',
+            step=session.conversation_state if session else 'idle', menu_active=menu_active,
+            pending_confirmation=bool(context.get('pending_human_confirmation')))
+
+    def _calendar_answer(self, calendar):
+        if not isinstance(calendar, dict):
+            return '¿Qué fecha u horario deseas consultar?'
+        try:
+            with request.env.cr.savepoint():
+                data = self._get_conversation_calendar_context(
+                    dates=calendar.get('dates'), check_dt=calendar.get('check_dt'),
+                    include_next=calendar.get('include_next') is True)
+                return self._format_conversation_calendar(data)
+        except (ValueError, TypeError, OverflowError):
+            return '¿Me confirmas la fecha o la hora que deseas consultar?'
+
+    def _pending_prompt(self, session, event):
+        if not session or session.current_flow == 'none':
+            return 'No tienes una solicitud en curso. ¿En qué puedo ayudarte?'
+        # No repetir confirmaciones antiguas ni mensajes de otras operaciones.
+        return 'Tu solicitud sigue pendiente. Puedes continuar con el paso anterior, escribir ATRÁS o CANCELAR.'
 
     def _current_session(self, partner):
         return request.env['whatsapp.session'].sudo().search([('partner_id','=',partner.id),('state','in',['open','human'])],order='last_message_at desc,id desc',limit=1)
@@ -345,7 +398,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             return '\n'.join(lines) if len(lines)>1 else 'No encontramos solicitudes recientes autorizadas.'
         return None
 
-    def _business(self,event,partner,intent,answer,analysis,photo=None):
+    def _business(self,event,partner,intent,answer,analysis,photo=None,calendar=None):
         chat=event.chat_id
         companies = self._ai_authorized_companies(partner)
         if partner.whatsapp_active_company_id and partner.whatsapp_active_company_id not in companies:
@@ -353,6 +406,66 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         current=self._current_session(partner)
         if current and current.current_flow!='none' and current.is_conversation_expired():
             current.reset_conversation(reason='expired')
+        route = self._conversation_route(event, current)
+        active = bool(current and current.current_flow != 'none' and current.conversation_state != 'idle')
+        context = self._get_session_context_safe(current)
+        pending_human = bool(context.get('pending_human_confirmation'))
+        if event.message_type == 'text':
+            if route['route'] in ('command','menu_option','social'):
+                intent = route['intent']
+            elif route['route'] == 'flow_input':
+                intent = 'flow_input'
+            elif (active or pending_human) and (self._is_yes(event.message) or self._is_no(event.message)):
+                intent = 'flow_input'
+            if intent == 'menu':
+                if active or pending_human:
+                    return self._ready(event, 'Tienes una solicitud pendiente. Puedes continuarla, escribir CANCELAR o preguntar directamente por otro tema.')
+                return self._ready(event, '*Menú de atención*\n\n1. Solicitar tóner\n2. Servicio técnico\n3. Asistencia remota\n4. Hablar con un técnico\n5. Consultar o cambiar empresa\n\nTambién puedes escribir directamente tu consulta.')
+            if intent == 'business_hours':
+                return self._ready(event, self._calendar_answer(calendar))
+            if intent in ('sales','billing'):
+                name = 'sales_contact' if intent == 'sales' else 'billing_contact'
+                label = 'ventas' if intent == 'sales' else 'facturación'
+                text = self._render_template(name, partner=partner, session=current,
+                    fallback='Por el momento no tengo confirmado el contacto de '+label+'. Puedo orientarte para comunicarte con un asesor.')
+                return self._ready(event, text)
+            if intent in ('equipment','counters','status'):
+                return self._ready(event, self._query(partner,intent))
+            if intent in ('thanks','goodbye'):
+                candidate = request.env['whatsapp.auto.response'].sudo()._conversation_auto_candidate(
+                    event.message, partner=partner, session=current, pending_confirmation=pending_human)
+                return self._ready(event, candidate.get('response') or ('¡Con mucho gusto!' if intent=='thanks' else '¡Hasta pronto!'))
+            if intent == 'resume':
+                return self._ready(event, self._pending_prompt(current,event))
+            if intent == 'select_company':
+                if active or pending_human:
+                    return self._ready(event, 'Para cambiar de empresa, termina o cancela primero la solicitud pendiente.')
+                companies = self._ai_authorized_companies(partner)
+                if len(companies) == 1:
+                    return self._ready(event, 'Tu empresa autorizada es: '+companies.name)
+                identifiers = {'phone':chat.phone or partner.whatsapp_number,'jid':partner.whatsapp_jid,'lid':chat.lid or partner.whatsapp_lid,'raw_jid':event.address}
+                session = self._get_or_create_session(partner, identifiers)
+                return self._ready(event, self._company_selection_message(partner,session))
+            if intent in ('human','remote_service') and not self._compute_business_status().get('is_open'):
+                calendar_now = self._get_conversation_calendar_context(include_next=True)
+                return self._ready(event, 'Por el momento no contamos con atención inmediata. Puedes registrar una solicitud de servicio técnico.\n\n'+self._format_conversation_calendar(calendar_now))
+            if intent in ('toner','onsite_service','remote_service') and (active or pending_human):
+                return self._ready(event, 'Tienes una solicitud en curso. Si deseas iniciar otra, escribe CANCELAR primero. Puedes seguir consultándome otros temas sin perder tu solicitud.')
+            if intent == 'chat' and partner.whatsapp_requires_company_selection and re.fullmatch(r'[0-9]+', (event.message or '').strip()):
+                intent = 'flow_input'
+            if intent == 'chat' and not self._is_navigation_command_safe(event.message or ''):
+                # Las preguntas no son entradas del flujo; no afirmar datos operativos sin consulta.
+                if not answer or re.search(r'https?://|\b(?:ticket|solicitud|pedido)\s+(?:cread[oa]|registrad[oa]|confirmad[oa])',answer,re.I):
+                    answer = '¿En qué puedo ayudarte?'
+                return self._ready(event,answer)
+            if intent == 'back' and not self._is_flow_back_command(event.message or ''):
+                return self._ready(event, 'Escribe ATRÁS para regresar al paso anterior.')
+            if intent == 'cancel' and not self._is_flow_cancel_command(event.message or ''):
+                return self._ready(event, 'Para cancelar la solicitud en curso, escribe CANCELAR.')
+            if intent == 'flow_input' and (pending_human or (active and current.conversation_state.endswith('confirmation'))) and not (self._is_yes(event.message) or self._is_no(event.message)):
+                return self._ready(event, 'Para confirmar este paso responde SÍ o NO.')
+            if intent == 'flow_input' and not (active or pending_human or partner.whatsapp_requires_company_selection):
+                return self._ready(event, '¿A qué solicitud u opción te refieres? Puedes escribir MENU para ver las opciones.')
         # No tratar una transcripción/imagen/archivo como consentimiento de registro.
         photo_step=bool(current and current.current_flow=='onsite' and current.conversation_state=='awaiting_service_photo' and not current.is_conversation_expired())
         photo_ok=False
@@ -409,13 +522,13 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         payload={'message':event.message or '', 'message_type':'text', 'external_message_id':'openwa:'+event.session_key+':'+event.message_key,'ai_provider':'gemini','ai_intent':intent if intent in ('toner','onsite_service','remote_service','business_hours','billing','sales') else False,'ai_confidence':1.0}
         if photo_ok:
             payload.update({'message_type':'image','media_type':'image','media_mimetype':mime,'filename':'evidencia-whatsapp','media_id':event.message_key})
-        request.update_context(sat_openwa_verified_partner=partner.id, sat_openwa_photo_data=encoded if photo_ok else False, sat_openwa_photo_mime=mime if photo_ok else False, sat_openwa_created_toner=False, sat_openwa_customer_id=False)
+        request.update_context(sat_openwa_conversation=True, sat_openwa_verified_partner=partner.id, sat_openwa_photo_data=encoded if photo_ok else False, sat_openwa_photo_mime=mime if photo_ok else False, sat_openwa_created_toner=False, sat_openwa_customer_id=False)
         created_toner=False
         try:
             result=self._process_whatsapp_conversation('/sat/whatsapp/process',payload,identifiers,start_ts=time.time())
             created_toner=request.env.context.get('sat_openwa_created_toner')
         finally:
-            request.update_context(sat_openwa_verified_partner=False, sat_openwa_photo_data=False, sat_openwa_photo_mime=False, sat_openwa_customer_id=False, sat_openwa_created_toner=False)
+            request.update_context(sat_openwa_conversation=False, sat_openwa_verified_partner=False, sat_openwa_photo_data=False, sat_openwa_photo_mime=False, sat_openwa_customer_id=False, sat_openwa_created_toner=False)
         if not isinstance(result,dict) or result.get('ok') is not True or result.get('duplicate') or result.get('blocked'):
             event.write({'status':'ignored'})
             return {'ok':True,'route':'stop'}
@@ -531,7 +644,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                             analysis=data.get('analysis') if isinstance(data.get('analysis'),str) else ''
                             try:
                                 with request.env.cr.savepoint():
-                                    result = self._business(event, partner, intent, answer[:2000], analysis[:2000], data.get('photo'))
+                                    result = self._business(event, partner, intent, answer[:2000], analysis[:2000], data.get('photo'), data.get('calendar'))
                             except Exception:
                                 _logger.exception('[SAT-OPENWA-AI] Operación fallida: dispatch | event=%s intent=%s', event.id, intent)
                                 # Se ha revertido el negocio; comprobar nuevamente identidad y permisos.

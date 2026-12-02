@@ -2,6 +2,7 @@
 
 import logging
 import re
+import unicodedata
 
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
@@ -450,8 +451,8 @@ class WhatsappIntentRule(models.Model):
             elif self.match_type == "regex":
                 regex_pattern = self._normalize_regex_pattern(pattern_clean)
 
-                if not self.case_sensitive:
-                    regex_pattern = self._normalize_text(regex_pattern)
+                # IGNORECASE ya resuelve las mayúsculas. No convertir el
+                # patrón a minúsculas: \D, \S y \B cambiarían de significado.
 
                 result = bool(re.search(
                     regex_pattern,
@@ -507,7 +508,10 @@ class WhatsappIntentRule(models.Model):
         current_flow = current_flow or "none"
 
         # Filtro por tipo de contacto/contexto
-        if applies_to and self.applies_to not in ("all", applies_to):
+        if self.applies_to == "after_hours":
+            if not is_after_hours:
+                return False
+        elif applies_to and self.applies_to not in ("all", applies_to):
             _logger.debug(
                 "[WA-INTENT] Regla no aplicable por contexto | "
                 "rule_id=%s name=%s rule_applies_to=%s requested_applies_to=%s",
@@ -540,7 +544,7 @@ class WhatsappIntentRule(models.Model):
             return False
 
         # Filtro por flujos específicos
-        if current_flow and current_flow != "none":
+        if self.applies_to_flows:
             flows_filter = self._get_applies_to_flows_list()
             if flows_filter and current_flow.lower() not in flows_filter:
                 _logger.debug(
@@ -647,15 +651,20 @@ class WhatsappIntentRule(models.Model):
                 ):
                     continue
 
+                if rule.requires_registered and (not partner or partner.whatsapp_registration_state != "registered"):
+                    continue
+                if rule.requires_company and (not partner or not partner.whatsapp_active_company_id):
+                    continue
                 if not rule._match_text(message_clean):
                     continue
 
                 try:
-                    rule.sudo().write({
-                        "last_used_at": fields.Datetime.now(),
-                        "use_count": rule.use_count + 1,
-                        "last_matched_message": message_clean[:500],
-                    })
+                    with self.env.cr.savepoint():
+                        rule.sudo().write({
+                            "last_used_at": fields.Datetime.now(),
+                            "use_count": rule.use_count + 1,
+                            "last_matched_message": message_clean[:500],
+                        })
                 except Exception as e:
                     _logger.warning(
                         "[WA-INTENT] No se pudo actualizar métricas regla id=%s error=%s",
@@ -752,6 +761,10 @@ class WhatsappIntentRule(models.Model):
                 ):
                     continue
 
+                if rule.requires_registered and (not partner or partner.whatsapp_registration_state != "registered"):
+                    continue
+                if rule.requires_company and (not partner or not partner.whatsapp_active_company_id):
+                    continue
                 if not rule._match_text(message_clean):
                     continue
 
@@ -793,6 +806,60 @@ class WhatsappIntentRule(models.Model):
             "found": bool(matches),
             "matches": matches,
         }
+
+    # ==========================================================
+    # Clasificación conversacional OpenWA (sin ejecutar operaciones)
+    # ==========================================================
+    @api.model
+    def _conversation_normalize(self, message):
+        """Normalización exclusiva de comandos; no altera regex configurados."""
+        text = unicodedata.normalize("NFD", str(message or "").casefold())
+        text = "".join(c for c in text if not unicodedata.combining(c))
+        return re.sub(r"\s+", " ", text).strip(" \t\r\n¿?¡!.,;")
+
+    @api.model
+    def _conversation_route(self, message, current_flow="none", step="idle",
+                            menu_active=False, pending_confirmation=False):
+        """Clasifica únicamente órdenes inequívocas y conserva los datos del flujo.
+
+        El gateway debe llamar después de autenticar, identificar y verificar
+        permisos. Los resultados son sugerencias de ruta, no autorizaciones.
+        Los números fuera de un menú explícito nunca crean operaciones.
+        El texto libre se entrega a Gemini, incluso con un flujo activo.
+        """
+        text = self._conversation_normalize(message)
+        active = bool(current_flow and current_flow != "none" and step != "idle")
+        result = {"route": "ai", "intent": False, "active_flow": active,
+                  "preserve_flow": active, "requires_confirmation": False}
+        if not text:
+            return dict(result, route="empty")
+        commands = {
+            "menu": "menu", "inicio": "menu", "opciones": "menu", "ayuda": "menu",
+            "atras": "back", "volver": "back", "regresar": "back", "retroceder": "back",
+            "cancelar": "cancel", "cancela": "cancel", "anular": "cancel",
+        }
+        if text in commands:
+            return dict(result, route="command", intent=commands[text])
+        if pending_confirmation or (active and step.endswith("confirmation")):
+            if text in {"si", "no", "confirmo", "confirmar"}:
+                return dict(result, route="flow_input", intent="confirmation",
+                            value=text, requires_confirmation=True)
+        # Una petición expresa de persona no equivale a una avería.
+        if re.fullmatch(r"(?:por favor |quiero |necesito |puedo |quisiera |deseo |me gustaria )?(?:hablar|comunicarme|contactar)(?: con)? (?:un |una |el |la )?(?:tecnico|asesor|persona|humano|operador)(?: por favor)?", text):
+            return dict(result, route="command", intent="human")
+        if text in {"gracias", "muchas gracias", "mil gracias", "muy amable"}:
+            return dict(result, route="social", intent="thanks")
+        if text in {"hasta luego", "hasta pronto", "adios", "chau", "chao"}:
+            return dict(result, route="social", intent="goodbye")
+        if re.fullmatch(r"[0-9]+(?:[ ,]+[0-9]+)*", text):
+            if active or pending_confirmation:
+                return dict(result, route="flow_input", intent=False)
+            if menu_active and text in {"1", "2", "3", "4", "5"}:
+                return dict(result, route="menu_option", intent={
+                    "1": "toner", "2": "onsite_service", "3": "remote_service",
+                    "4": "human", "5": "select_company",
+                }[text])
+        return result
 
     # ==========================================================
     # Acciones backend

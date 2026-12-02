@@ -235,6 +235,67 @@ class WhatsappTemplate(models.Model):
 
         return str(value)
 
+    @api.model
+    def _build_calendar_template_values(self, extra):
+        """Adaptar resultados verificados del calendario, sin consultar ni inventar fechas.
+
+        El controlador suministra business_schedule (lista de días),
+        business_status (instante consultado) y business_next_opening (opcional).
+        No inferir disponibilidad actual a partir de una fecha futura.
+        """
+        extra = extra if isinstance(extra, dict) else {}
+        days = extra.get("business_schedule")
+        status = extra.get("business_status")
+        status = status if isinstance(status, dict) else {}
+        days = days if isinstance(days, (list, tuple)) else []
+        days = [day for day in days if isinstance(day, dict)][:31]
+        if not days and status.get("date"):
+            days = [status]
+
+        lines = []
+        for day in days:
+            label = " ".join(str(day.get(key) or "") for key in ("weekday", "date")).strip()
+            if not day.get("configured"):
+                detail = "Horario no confirmado"
+            elif not day.get("is_workday"):
+                detail = "Cerrado"
+                if day.get("reason_label"):
+                    detail += " — " + str(day["reason_label"])
+            else:
+                detail = str(day.get("display_hours") or "Horario no confirmado")
+            lines.append("%s: %s" % (label, detail) if label else detail)
+
+        # Las variables singulares solo corresponden a una fecha inequívoca.
+        day = days[0] if len(days) == 1 else {}
+        next_open = extra.get("business_next_opening")
+        next_open = next_open if isinstance(next_open, dict) and next_open.get("found") else {}
+        same_date = bool(status and day and status.get("date") == day.get("date"))
+        state = ""
+        if same_date and "is_open" in status:
+            if not status.get("configured"):
+                state = "Horario no confirmado"
+            elif status.get("in_break"):
+                state = "Refrigerio"
+            else:
+                state = "Abierto" if status.get("is_open") else "Cerrado"
+
+        return {
+            "business_date": day.get("date") or "",
+            "business_weekday": day.get("weekday") or "",
+            "business_timezone": "America/Lima",
+            "display_hours": day.get("display_hours") or "",
+            "business_opening": day.get("opening") or "",
+            "business_closing": day.get("closing") or "",
+            "business_break_start": day.get("break_start") or "",
+            "business_break_end": day.get("break_end") or "",
+            "business_reason": day.get("reason_label") or "",
+            "business_state": state,
+            "business_checked_at": status.get("checked_at") or "" if same_date else "",
+            "business_schedule_text": "\n".join(lines),
+            "business_next_open_date": next_open.get("date") or "",
+            "business_next_open_time": next_open.get("time") or "",
+        }
+
     def _build_template_values(
         self,
         partner=False,
@@ -312,7 +373,6 @@ class WhatsappTemplate(models.Model):
                         "whatsapp_number",
                         False,
                     )
-                    or partner.mobile
                     or partner.phone
                     or ""
                 )
@@ -322,6 +382,8 @@ class WhatsappTemplate(models.Model):
         }
 
         if isinstance(extra, dict):
+            values.update(self._build_calendar_template_values(extra))
+            # Conservar prioridad de variables explícitas de controladores existentes.
             values.update(extra)
 
         return values, active_company
@@ -466,12 +528,11 @@ class WhatsappTemplate(models.Model):
         )
 
         try:
-            self.sudo().write({
-                "usage_count": (
-                    self.usage_count + 1
-                ),
-                "last_used_at": fields.Datetime.now(),
-            })
+            with self.env.cr.savepoint():
+                self.sudo().write({
+                    "usage_count": self.usage_count + 1,
+                    "last_used_at": fields.Datetime.now(),
+                })
         except Exception:
             _logger.exception(
                 "[WA-TEMPLATE] No se pudo actualizar uso | "
@@ -716,7 +777,7 @@ class WhatsappTemplate(models.Model):
     def action_preview(self):
         """Acción para previsualizar el renderizado de la plantilla."""
         self.ensure_one()
-        preview = self.render_template(extra={
+        sample = {
             "partner_name": "Juan Pérez",
             "contact_name": "Juan Pérez",
             "first_name": "Juan",
@@ -727,7 +788,20 @@ class WhatsappTemplate(models.Model):
             "business_reason": "Fuera de horario",
             "business_message": "La atención continuará al retomar el horario.",
             "display_hours": "Lunes a viernes 08:30 - 18:00",
-        })
+            "business_date": "2026-12-03",
+            "business_weekday": "Jueves",
+            "business_timezone": "America/Lima",
+            "business_opening": "08:30",
+            "business_closing": "18:30",
+            "business_break_start": "13:00",
+            "business_break_end": "14:00",
+            "business_state": "Abierto",
+            "business_schedule_text": "Jueves 2026-12-03: 08:30 - 18:30 / Refrigerio 13:00 - 14:00",
+            "business_next_open_date": "2026-12-03",
+            "business_next_open_time": "14:00",
+        }
+        values, _company = self._build_template_values(extra=sample)
+        preview = self._replace_template_variables(self.body or "", values, template_name=self.name)
         _logger.info(
             "[WA-TEMPLATE] Preview generado name=%s", self.name,
         )

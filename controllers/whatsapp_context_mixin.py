@@ -269,154 +269,136 @@ class WhatsAppContextMixin:
         ], limit=1)
 
     def _compute_business_status(self, check_dt=False):
-        check_dt = check_dt or self._now_lima()
-        today = check_dt.date()
-        current_float = check_dt.hour + (check_dt.minute / 60.0)
-        day_of_week = str(check_dt.weekday())
+        """Conservar el contrato histórico usando el calendario efectivo.
 
-        Event = request.env["whatsapp.calendar.event"].sudo()
+        No utilizar una fecha consultada por el cliente para autorizar atención
+        inmediata: los llamadores de negocio deben invocar sin check_dt.
+        """
         Hours = request.env["whatsapp.business.hours"].sudo()
-
-        event = Event.search([
-            ("active", "=", True),
-            ("event_date", "=", today),
-        ], order="event_type asc, id asc", limit=1)
-
-        if event:
-            try:
-                status = event.evaluate_status(current_float)
-            except Exception:
-                _logger.exception(
-                    "[WA-CONTEXT] Error evaluando calendario id=%s date=%s",
-                    event.id if event else False,
-                    today,
-                )
-                status = {}
-
-            status = status or {}
-
-            _logger.info(
-                "[WA-HOURS] Estado por calendario | "
-                "date=%s event_id=%s event_type=%s is_open=%s reason=%s",
-                today,
-                event.id if event else False,
-                event.event_type if event else False,
-                bool(status.get("is_open")),
-                status.get("reason") or event.event_type,
+        check_dt = check_dt or self._now_lima()
+        if ZoneInfo and isinstance(check_dt, datetime):
+            zone = ZoneInfo("America/Lima")
+            check_dt = (check_dt.replace(tzinfo=zone) if check_dt.tzinfo is None
+                        else check_dt.astimezone(zone))
+        status = Hours.get_conversation_status(check_dt)
+        reason = status["reason"]
+        status.update({"message": False, "template_name": False})
+        # Los modelos antiguos conservan mensajes y plantillas administrativas;
+        # nunca pueden sobreescribir la decisión del calendario efectivo.
+        if status["configured"]:
+            hour = check_dt.hour + check_dt.minute / 60 + check_dt.second / 3600
+            source = (request.env["whatsapp.calendar.event"].sudo().browse(
+                status["event_id"]).exists() if status.get("event_id")
+                else self._get_today_business_hours(check_dt))
+            if source:
+                details = source.evaluate_status(hour) or {}
+                if details.get("reason") == reason:
+                    status.update({key: details[key] for key in
+                                   ("message", "template_name", "reason_label", "period")
+                                   if key in details})
+        else:
+            status["message"] = (
+                "No podemos confirmar la disponibilidad de atención en tiempo real. "
+                "Puedes registrar solicitudes de tóner o servicio técnico."
             )
-
-            return {
-                "is_open": bool(status.get("is_open")),
-                "reason": status.get("reason") or event.event_type,
-                "reason_label": status.get("reason_label") or event.name,
-                "message": status.get("message") or event.message or "Hoy no tenemos atención. Puedes dejarnos tu consulta.",
-                "template_name": status.get("template_name") or event.template_name or False,
-                "date": str(today),
-                "event_id": status.get("event_id") or event.id,
-                "display_hours": status.get("display_hours") or event.get_display_hours(),
-            }
-
-        hours = Hours.search([
-            ("active", "=", True),
-            ("day_of_week", "=", day_of_week),
-        ], limit=1)
-
-        if not hours:
-            _logger.warning(
-                "[WA-HOURS] No existe configuración para el día | "
-                "date=%s day_of_week=%s; se conserva is_open=True",
-                today,
-                day_of_week,
+        if status["is_open"]:
+            status.update(message=False, template_name=False)
+        elif not status["message"]:
+            status["message"] = (
+                "En este momento no contamos con atención en tiempo real. "
+                "Puedes registrar solicitudes de tóner o servicio técnico."
             )
+        _logger.info("[WA-HOURS] Calendario efectivo | date=%s is_open=%s reason=%s",
+                     status["date"], status["is_open"], reason)
+        return status
 
-            return {
-                "is_open": True,
-                "reason": "no_hours_config",
-                "reason_label": "Sin horario configurado",
-                "message": False,
-                "template_name": False,
-                "date": str(today),
-                "display_hours": False,
-            }
+    def _get_conversation_calendar_context(self, dates=None, check_dt=None,
+                                           include_next=False):
+        """Datos verificados para una consulta del agente, no para autorizar acciones.
 
-        try:
-            status = hours.evaluate_status(current_float)
-        except Exception:
-            _logger.exception(
-                "[WA-CONTEXT] Error evaluando horario id=%s day=%s",
-                hours.id if hours else False,
-                day_of_week,
-            )
-            status = {}
-
-        status = status or {}
-
-        if status:
-            _logger.info(
-                "[WA-HOURS] Estado horario calculado | "
-                "date=%s day=%s hour=%s is_open=%s reason=%s",
-                today,
-                day_of_week,
-                current_float,
-                bool(status.get("is_open")),
-                status.get("reason") or "open",
-            )
-
-            return {
-                "is_open": bool(status.get("is_open")),
-                "reason": status.get("reason") or "open",
-                "reason_label": status.get("reason_label") or "Abierto",
-                "message": status.get("message") or False,
-                "template_name": status.get("template_name") or False,
-                "date": str(today),
-                "display_hours": status.get("display_hours") or hours.get_display_hours(),
-            }
-
-        if not hours.is_workday:
-            return {
-                "is_open": False,
-                "reason": "closed_day",
-                "reason_label": "Día no laboral",
-                "message": hours.after_hours_message,
-                "template_name": hours.template_after_hours or "after_hours",
-                "date": str(today),
-                "display_hours": hours.get_display_hours(),
-            }
-
-        in_work = hours.open_time <= current_float <= hours.close_time
-        in_break = hours.has_break and hours.break_start <= current_float <= hours.break_end
-
-        if in_break:
-            return {
-                "is_open": False,
-                "reason": "break",
-                "reason_label": "Refrigerio",
-                "message": hours.break_message,
-                "template_name": hours.template_break or "in_break",
-                "date": str(today),
-                "display_hours": hours.get_display_hours(),
-            }
-
-        if not in_work:
-            return {
-                "is_open": False,
-                "reason": "after_hours",
-                "reason_label": "Fuera de horario",
-                "message": hours.after_hours_message,
-                "template_name": hours.template_after_hours or "after_hours",
-                "date": str(today),
-                "display_hours": hours.get_display_hours(),
-            }
-
+        dates: lista de fechas ISO explícitamente interpretadas por el agente.
+        check_dt: instante local solicitado; None significa no consultar una hora.
+        Sin fechas ni instante, consultar disponibilidad actual.
+        """
+        Hours = request.env["whatsapp.business.hours"].sudo()
+        now = self._now_lima()
+        if dates is not None:
+            if not isinstance(dates, (list, tuple)) or not 1 <= len(dates) <= 31:
+                raise ValueError("Se requieren entre 1 y 31 fechas ISO.")
+            normalized = []
+            for value in dates:
+                if not isinstance(value, str):
+                    raise ValueError("La fecha debe usar YYYY-MM-DD.")
+                day = datetime.strptime(value, "%Y-%m-%d").date().isoformat()
+                if day != value:
+                    raise ValueError("La fecha debe usar YYYY-MM-DD.")
+                if day not in normalized:
+                    normalized.append(day)
+            dates = normalized
+        if isinstance(check_dt, str):
+            if "T" not in check_dt:
+                raise ValueError("Indique fecha y hora ISO.")
+            check_dt = datetime.fromisoformat(check_dt)
+        if check_dt is not None and not isinstance(check_dt, datetime):
+            raise ValueError("Instante de consulta inválido.")
+        if check_dt is not None and ZoneInfo:
+            zone = ZoneInfo("America/Lima")
+            check_dt = (check_dt.replace(tzinfo=zone) if check_dt.tzinfo is None
+                        else check_dt.astimezone(zone))
+        if dates is None and check_dt is None:
+            check_dt = now
+        if check_dt is not None:
+            day = check_dt.date().isoformat()
+            if dates is not None and day not in dates:
+                raise ValueError("El instante no corresponde a las fechas solicitadas.")
+            dates = dates or [day]
+        schedule = Hours.get_conversation_schedule(dates)
+        # No adjuntar el estado de hoy a una pregunta sobre otro día.
+        status = Hours.get_conversation_status(check_dt) if check_dt is not None else {}
+        next_opening = {}
+        if include_next:
+            if check_dt is not None:
+                anchor = check_dt
+            elif len(dates) == 1:
+                anchor = datetime.fromisoformat(dates[0] + "T00:00:00")
+            else:
+                raise ValueError("Indique una sola fecha o instante para próxima apertura.")
+            next_opening = Hours.get_next_conversation_opening(anchor)
         return {
-            "is_open": True,
-            "reason": "open",
-            "reason_label": "Abierto",
-            "message": False,
-            "template_name": False,
-            "date": str(today),
-            "display_hours": hours.get_display_hours(),
+            "business_schedule": schedule,
+            "business_status": status,
+            "business_next_opening": next_opening,
+            "business_timezone": "America/Lima",
+            "reference_now": now.isoformat(),
         }
+
+    def _format_conversation_calendar(self, calendar_context):
+        """Respuesta de respaldo basada solo en los datos comprobados de Odoo."""
+        days = calendar_context.get("business_schedule") or []
+        status = calendar_context.get("business_status") or {}
+        next_open = calendar_context.get("business_next_opening") or {}
+        lines = []
+        for day in days:
+            label = "%s %s" % (day["weekday"], day["date"])
+            if not day["configured"]:
+                detail = "Horario no confirmado"
+            elif not day["is_workday"]:
+                detail = "Cerrado — " + day["reason_label"]
+            else:
+                detail = day["display_hours"]
+            lines.append("%s: %s" % (label, detail))
+        if status:
+            state = ("Horario no confirmado" if not status["configured"] else
+                     "Refrigerio" if status["in_break"] else
+                     "Abierto" if status["is_open"] else "Cerrado")
+            lines.append("Disponibilidad al momento consultado (%s): %s." %
+                         (status["checked_at"], state))
+        if next_open.get("found"):
+            lines.append("Próximo inicio de atención: %s a las %s." %
+                         (next_open["date"], next_open["time"]))
+        elif next_open:
+            lines.append("No podemos confirmar la próxima apertura con el calendario disponible.")
+        return "\n".join(lines)
 
     def _get_applies_to(
         self,

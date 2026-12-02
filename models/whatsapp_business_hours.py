@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 
 import logging
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
@@ -474,11 +476,11 @@ class WhatsappBusinessHours(models.Model):
         # ------------------------------------------------------
         # Cálculo normal del día
         # ------------------------------------------------------
-        in_work = self.open_time <= current_hour_float <= self.close_time
+        in_work = self.open_time <= current_hour_float < self.close_time
 
         in_break = (
             self.has_break
-            and self.break_start <= current_hour_float <= self.break_end
+            and self.break_start <= current_hour_float < self.break_end
         )
 
         # ------------------------------------------------------
@@ -650,3 +652,137 @@ class WhatsappBusinessHours(models.Model):
             "created": created,
             "updated": updated,
         }
+
+
+    # ==========================================================
+    # API de calendario conversacional (sin modificar el planificador)
+    # ==========================================================
+    @api.model
+    def _conversation_now(self):
+        return datetime.now(ZoneInfo("America/Lima"))
+
+    @api.model
+    def _conversation_day(self, work_date):
+        """Fuente única de horarios efectivos, sin escribir en el calendario."""
+        if not work_date:
+            raise ValidationError(_("Debe indicar una fecha."))
+        work_date = fields.Date.to_date(work_date)
+        Calendar = self.env["whatsapp.calendar.event"].sudo()
+        effective = Calendar.get_working_intervals(work_date)
+        origin = effective.get("origen")
+        intervals = effective.get("intervalos") or []
+        event = Calendar.browse(effective.get("evento_id") or []).exists()
+        regular = self.sudo().search([
+            ("day_of_week", "=", str(work_date.weekday())),
+            ("active", "=", True),
+        ], limit=1)
+        known = origin in ("horario_regular", "horario_especial", "dia_no_laboral", "cierre_calendario")
+        working = bool(known and intervals)
+        opening = closing = break_start = break_end = None
+        if working:
+            if origin == "horario_especial" and event:
+                opening, closing = event.special_open_time, event.special_close_time
+                if event.has_special_break:
+                    break_start, break_end = event.special_break_start, event.special_break_end
+            elif regular:
+                opening, closing = regular.open_time, regular.close_time
+                if regular.has_break:
+                    break_start, break_end = regular.break_start, regular.break_end
+        fmt = lambda value: self._float_to_hhmm(value) if value is not None else None
+        label = (event.name if event else False) or {
+            "horario_regular": "Horario habitual",
+            "dia_no_laboral": "Día no laboral",
+            "sin_configuracion": "Sin horario configurado",
+            "horario_invalido": "Horario inválido",
+            "horario_especial_invalido": "Horario especial inválido",
+            "conflicto_horarios_especiales": "Horarios especiales en conflicto",
+        }.get(origin, "Horario no confirmado")
+        display = "Horario no confirmado" if not known else "Cerrado"
+        if working:
+            display = "%s - %s" % (fmt(opening), fmt(closing))
+            if break_start is not None:
+                display += " / Refrigerio %s - %s" % (fmt(break_start), fmt(break_end))
+        return {
+            "date": work_date.isoformat(),
+            "weekday": dict(self._fields["day_of_week"].selection)[str(work_date.weekday())],
+            "timezone": "America/Lima",
+            "configured": known,
+            "is_workday": working,
+            "origin": origin,
+            "reason_label": label,
+            "holiday": bool(effective.get("feriado")),
+            "event_id": event.id if event else False,
+            "display_hours": display,
+            "opening": fmt(opening), "closing": fmt(closing),
+            "break_start": fmt(break_start), "break_end": fmt(break_end),
+            "intervals": [{"start": fmt(a), "end": fmt(b)} for a, b in intervals],
+            "_intervals": intervals,
+            "_break": (break_start, break_end),
+        }
+
+    @api.model
+    def get_conversation_schedule(self, dates):
+        """Consulta de 1 a 31 fechas ISO; no confundir día laboral con abierto ahora."""
+        if not isinstance(dates, (list, tuple)) or not 1 <= len(dates) <= 31:
+            raise ValidationError(_("Indique entre 1 y 31 fechas."))
+        result = []
+        for value in dates:
+            day = self._conversation_day(value)
+            day.pop("_intervals")
+            day.pop("_break")
+            result.append(day)
+        return result
+
+    @api.model
+    def get_conversation_status(self, check_dt=None):
+        """Estado para un instante concreto. Naive datetime se interpreta en Lima."""
+        zone = ZoneInfo("America/Lima")
+        check_dt = check_dt or self._conversation_now()
+        if not isinstance(check_dt, datetime):
+            raise ValidationError(_("Debe indicar una fecha y hora válida."))
+        check_dt = check_dt.replace(tzinfo=zone) if check_dt.tzinfo is None else check_dt.astimezone(zone)
+        day = self._conversation_day(check_dt.date())
+        intervals = day.pop("_intervals")
+        break_start, break_end = day.pop("_break")
+        hour = check_dt.hour + check_dt.minute / 60 + check_dt.second / 3600
+        is_open = any(a <= hour < b for a, b in intervals)
+        in_break = break_start is not None and break_start <= hour < break_end
+        special = day["origin"] == "horario_especial"
+        if not day["configured"]:
+            reason = "no_hours_config"
+        elif day["origin"] == "cierre_calendario":
+            event = self.env["whatsapp.calendar.event"].sudo().browse(day["event_id"])
+            reason = event.event_type
+        elif not day["is_workday"]:
+            reason = "closed_day"
+        elif in_break:
+            reason = "special_hours_break" if special else "break"
+        elif is_open:
+            reason = "special_hours_open" if special else "open"
+        else:
+            reason = "special_hours_closed" if special else "after_hours"
+        day.update({"is_open": is_open, "reason": reason,
+                    "checked_at": check_dt.isoformat(), "in_break": in_break})
+        return day
+
+    @api.model
+    def get_next_conversation_opening(self, check_dt=None, max_days=31):
+        """Próximo inicio de intervalo; no supone que días sin configurar estén abiertos."""
+        zone = ZoneInfo("America/Lima")
+        check_dt = check_dt or self._conversation_now()
+        if not isinstance(check_dt, datetime):
+            raise ValidationError(_("Debe indicar una fecha y hora válida."))
+        check_dt = check_dt.replace(tzinfo=zone) if check_dt.tzinfo is None else check_dt.astimezone(zone)
+        max_days = max(1, min(int(max_days), 90))
+        for offset in range(max_days + 1):
+            date = check_dt.date() + timedelta(days=offset)
+            day = self._conversation_day(date)
+            if not day["configured"]:
+                return {"found": False, "reason": "calendar_unconfirmed", "date": date.isoformat()}
+            for start, end in day["_intervals"]:
+                midnight = datetime.combine(date, datetime.min.time(), tzinfo=zone)
+                opening = midnight + timedelta(seconds=round(start * 3600))
+                if opening > check_dt:
+                    return {"found": True, "date": date.isoformat(), "time": self._float_to_hhmm(start),
+                            "datetime": opening.isoformat(), "timezone": "America/Lima"}
+        return {"found": False, "reason": "no_opening_in_range"}

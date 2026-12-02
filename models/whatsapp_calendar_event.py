@@ -276,10 +276,17 @@ class WhatsappCalendarEvent(models.Model):
             minutes = 0
         return "%02d:%02d" % (hours, minutes)
 
+    def _closes_workday(self):
+        """Un evento informativo nunca cierra la atención."""
+        self.ensure_one()
+        return self.event_type != "info" and (
+            self.event_type in ("holiday", "manual_closed") or self.is_closed
+        )
+
     def get_display_hours(self):
         self.ensure_one()
 
-        if self.is_closed:
+        if self._closes_workday():
             return "Cerrado"
 
         if self.event_type == "special_hours":
@@ -315,15 +322,22 @@ class WhatsappCalendarEvent(models.Model):
                 self.id,
                 current_hour_float,
             )
-            current_hour_float = 0.0
+            return {
+                "is_open": False, "reason": "invalid_hour",
+                "reason_label": "Hora inválida", "message": False,
+                "template_name": False, "event_id": self.id,
+                "display_hours": self.get_display_hours(),
+            }
 
-        if (
-            self.event_type in (
-                "holiday",
-                "manual_closed",
-            )
-            or self.is_closed
-        ):
+        if not 0 <= current_hour_float < 24:
+            return {
+                "is_open": False, "reason": "invalid_hour",
+                "reason_label": "Hora inválida", "message": False,
+                "template_name": False, "event_id": self.id,
+                "display_hours": self.get_display_hours(),
+            }
+
+        if self._closes_workday():
             _logger.info(
                 "[WA-CAL] Fecha cerrada por calendario | "
                 "id=%s date=%s type=%s name=%s",
@@ -355,17 +369,28 @@ class WhatsappCalendarEvent(models.Model):
             }
 
         if self.event_type == "special_hours":
+            valid = 0 <= self.special_open_time < self.special_close_time < 24
+            if self.has_special_break:
+                valid = valid and (self.special_open_time <= self.special_break_start
+                                   < self.special_break_end <= self.special_close_time)
+            if not valid:
+                return {
+                    "is_open": False, "reason": "no_hours_config",
+                    "reason_label": "Horario especial inválido", "message": False,
+                    "template_name": False, "event_id": self.id,
+                    "display_hours": "Horario no confirmado",
+                }
             in_work = (
                 self.special_open_time
                 <= current_hour_float
-                <= self.special_close_time
+                < self.special_close_time
             )
 
             in_break = (
                 self.has_special_break
                 and self.special_break_start
                 <= current_hour_float
-                <= self.special_break_end
+                < self.special_break_end
             )
 
             if in_break:
@@ -451,18 +476,22 @@ class WhatsappCalendarEvent(models.Model):
                 ),
             }
 
-        # Informativo: no cambia disponibilidad.
+        # Un evento informativo no implica que la empresa esté abierta.
+        # Consultar los intervalos efectivos de la fecha, sin alterar el calendario.
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        check_dt = datetime.combine(self.event_date, datetime.min.time(),
+                                    tzinfo=ZoneInfo("America/Lima"))
+        check_dt += timedelta(seconds=int(current_hour_float * 3600))
+        status = self.env["whatsapp.business.hours"].get_conversation_status(check_dt)
         return {
-            "is_open": True,
-            "reason": "info_event",
-            "reason_label": self.name,
-            "message": self.message or False,
-            "template_name": (
-                self.template_name
-                or False
-            ),
-            "event_id": self.id,
-            "display_hours": "",
+            "is_open": status["is_open"],
+            "reason": status["reason"],
+            "reason_label": status["reason_label"],
+            "message": False,
+            "template_name": False,
+            "event_id": status.get("event_id") or False,
+            "display_hours": status["display_hours"],
         }
 
     # ==========================================================
@@ -485,21 +514,11 @@ class WhatsappCalendarEvent(models.Model):
             )
             return False
 
-        event = self.search([
+        events = self.search([
             ("event_date", "=", work_date),
             ("active", "=", True),
-            ("is_closed", "=", True),
-            (
-                "event_type",
-                "in",
-                [
-                    "holiday",
-                    "manual_closed",
-                ],
-            ),
-        ], limit=1)
-
-        return bool(event)
+        ])
+        return any(event._closes_workday() for event in events)
 
     @api.model
     def get_working_intervals(self, work_date):
@@ -527,11 +546,7 @@ class WhatsappCalendarEvent(models.Model):
             'evento_id': False,
         }
 
-        cierres = eventos.filtered(lambda e: (
-            e.event_type != 'info' and (
-                e.event_type in ('holiday', 'manual_closed') or e.is_closed
-            )
-        ))
+        cierres = eventos.filtered(lambda e: e._closes_workday())
         if cierres:
             resultado.update({
                 'origen': 'cierre_calendario',
@@ -586,7 +601,10 @@ class WhatsappCalendarEvent(models.Model):
         - sábado: 0.5
         - domingo: 0.0
         """
-        if not work_date or self.is_closed_date(work_date):
+        if not work_date:
+            return 0.0
+        work_date = fields.Date.to_date(work_date)
+        if self.is_closed_date(work_date):
             return 0.0
         if work_date.weekday() < 5:
             return 1.0
@@ -674,7 +692,7 @@ class WhatsappCalendarEvent(models.Model):
         )
 
         for holiday_date, holiday_name in holidays:
-            existing = self.search([
+            existing = self.with_context(active_test=False).search([
                 ("event_date", "=", holiday_date),
                 ("event_type", "=", "holiday"),
                 ("source", "=", "peru_auto"),

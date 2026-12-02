@@ -405,6 +405,68 @@ class WhatsappAutoResponse(models.Model):
         return result
 
     # ==========================================================
+    # Compatibilidad con el agente conversacional OpenWA
+    # ==========================================================
+    @api.model
+    def _conversation_auto_policy(self, partner=False, session=False):
+        """No autoriza operaciones ni sustituye la validación del gateway.
+
+        En OpenWA las respuestas de negocio se producen en un único lugar.
+        Las reglas antiguas solo pueden aportar texto de cortesía, nunca
+        detener un flujo, activar una derivación o afirmar disponibilidad.
+        """
+        if not partner or not partner.active or not partner.whatsapp_enabled:
+            return False
+        if (partner.whatsapp_blocked or partner.whatsapp_human_mode
+                or partner.whatsapp_access_level == "blocked"
+                or not partner.whatsapp_can_auto_response_effective):
+            return False
+        return True
+
+    @api.model
+    def _conversation_auto_candidate(self, message, partner=False,
+                                     session=False, current_flow=False,
+                                     menu_active=False,
+                                     pending_confirmation=False):
+        """Ofrece una respuesta de cortesía sin ejecutar ni modificar el flujo.
+
+        Uso interno desde el gateway autenticado. El texto libre y las
+        consultas de fechas, ventas, facturación y operaciones pasan al agente.
+        No se consultan reglas antiguas por coincidencias parciales.
+        """
+        empty = {"found": False, "response": False, "stop_flow": False,
+                 "allow_ai_after": True}
+        if not self._conversation_auto_policy(partner, session):
+            return dict(empty, allow_ai_after=False)
+        flow = current_flow or (session.current_flow if session else "none") or "none"
+        step = session.conversation_state if session else "idle"
+        # El contexto pendiente de confirmación tiene prioridad incluso si
+        # el llamador no suministró expresamente esa bandera.
+        if session:
+            context = session.get_context()
+            if isinstance(context, dict):
+                pending_confirmation = bool(pending_confirmation or
+                    context.get("pending_human_confirmation"))
+        route = self.env["whatsapp.intent.rule"]._conversation_route(
+            message, current_flow=flow, step=step,
+            menu_active=menu_active, pending_confirmation=pending_confirmation)
+        if route.get("route") != "social" or pending_confirmation:
+            return empty
+        # El agente puede redactar una respuesta natural con esta sugerencia.
+        # No se usan plantillas antiguas que puedan incluir menús o instrucciones
+        # contradictorias con el paso actual.
+        responses = {
+            "thanks": "¡Con mucho gusto! Estamos para ayudarte.",
+            "goodbye": "Gracias por comunicarte con nosotros. ¡Hasta pronto!",
+        }
+        response = responses.get(route.get("intent"))
+        if not response:
+            return empty
+        return dict(empty, found=True, response=response,
+                    category=route["intent"], preserve_flow=True,
+                    source="conversation_social")
+
+    # ==========================================================
     # API pública
     # ==========================================================
     @api.model
@@ -424,6 +486,16 @@ class WhatsappAutoResponse(models.Model):
         Orden conservado:
             priority desc, sequence asc, name asc
         """
+        # Opt-in desde el gateway; los consumidores históricos conservan
+        # el comportamiento original sin cambios en la firma pública.
+        if self.env.context.get("sat_openwa_conversation"):
+            return self._conversation_auto_candidate(
+                message, partner=partner, session=session,
+                current_flow=current_flow,
+                menu_active=bool(self.env.context.get("sat_openwa_menu_active")),
+                pending_confirmation=bool(self.env.context.get("sat_openwa_pending_confirmation")),
+            )
+
         message_clean = (
             str(message or "")
             .strip()
@@ -503,17 +575,18 @@ class WhatsappAutoResponse(models.Model):
                     continue
 
                 try:
-                    rule.sudo().write({
-                        "last_used_at": (
-                            fields.Datetime.now()
-                        ),
-                        "use_count": (
-                            rule.use_count + 1
-                        ),
-                        "last_matched_message": (
-                            message_clean[:500]
-                        ),
-                    })
+                    with self.env.cr.savepoint():
+                        rule.sudo().write({
+                            "last_used_at": (
+                                fields.Datetime.now()
+                            ),
+                            "use_count": (
+                                rule.use_count + 1
+                            ),
+                            "last_matched_message": (
+                                message_clean[:500]
+                            ),
+                        })
                 except Exception:
                     _logger.exception(
                         "[WA-AUTO] Error actualizando métricas | "
@@ -522,13 +595,16 @@ class WhatsappAutoResponse(models.Model):
                         rule.name,
                     )
 
-                response_text = (
-                    rule._render_response(
-                        partner=partner,
-                        extra=extra,
-                        session=session,
+                with self.env.cr.savepoint():
+                    response_text = (
+                        rule._render_response(
+                            partner=partner,
+                            extra=extra,
+                            session=session,
+                        )
                     )
-                )
+                if not response_text:
+                    continue
 
                 _logger.info(
                     "[WA-AUTO] Match | "
