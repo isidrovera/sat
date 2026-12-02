@@ -1229,12 +1229,31 @@ class WhatsAppPartnerMixin:
         if not matches:
             return self._ai_identity_result('not_found' if phone else 'identity_unresolved')
         partner = matches
+        # Comparte el bloqueo de fila con la activación manual y el cron.
+        partner._whatsapp_lock_human_state()
+        partner.invalidate_recordset([
+            'active', 'whatsapp_enabled', 'whatsapp_blocked',
+            'whatsapp_access_level', 'whatsapp_allow_ai',
+            'whatsapp_allow_auto_response', 'whatsapp_allow_odoo_lookup',
+        ])
         if not partner.active:
             return self._ai_identity_result('archived')
-        if partner.whatsapp_blocked or partner.whatsapp_access_level == 'blocked':
+        if (not partner.whatsapp_enabled or partner.whatsapp_blocked
+                or partner.whatsapp_access_level == 'blocked'):
             return self._ai_identity_result('blocked')
         if partner.whatsapp_human_mode:
+            # Este endpoint se invoca para mensajes entrantes reales.
+            # No reutilizarlo como consulta de autorización antes del envío:
+            # esa consulta debe ser de solo lectura.
+            partner._whatsapp_touch_human_activity()
             return self._ai_identity_result('human_mode', partner)
+        # Este flujo utiliza Gemini y respuestas automáticas. Si cualquiera
+        # de estos permisos está deshabilitado, no enviar ni una respuesta
+        # de verificación por esta integración.
+        if (not partner.whatsapp_can_use_ai_effective
+                or not partner.whatsapp_can_auto_response_effective
+                or not partner.whatsapp_allow_odoo_lookup):
+            return self._ai_identity_result('blocked')
         # Una asociación anterior incompatible requiere revisión, no reemplazo.
         stored_number = self._ai_identity_phone(partner.whatsapp_number or '', local_pe=True)
         stored_jid, stored_jid_lid = self._ai_identity_jid(partner.whatsapp_jid or '')

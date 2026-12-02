@@ -525,23 +525,95 @@ class ResPartner(models.Model):
     # ==========================================================
     # Acciones
     # ==========================================================
+    def _whatsapp_lock_human_state(self):
+        """Serializa cambios del contacto con el cron de liberación."""
+        if not self:
+            return
+        self.flush_recordset([
+            "whatsapp_human_mode", "whatsapp_human_since",
+            "whatsapp_human_by_id", "whatsapp_human_by_name",
+            "whatsapp_last_message_at",
+        ])
+        self.env.cr.execute(
+            "SELECT id FROM res_partner WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
+            (self.ids,),
+        )
+        self.invalidate_recordset([
+            "whatsapp_human_mode", "whatsapp_human_since",
+            "whatsapp_human_by_id", "whatsapp_human_by_name",
+            "whatsapp_last_message_at",
+        ])
+
+    def _whatsapp_take_human_mode(self, user=False, taken_by_name=False):
+        """Activa o mantiene la atención, sin tocar permisos permanentes."""
+        self._whatsapp_lock_human_state()
+        now = fields.Datetime.now()
+        for partner in self.sorted("id"):
+            vals = {"whatsapp_human_mode": True}
+            if not partner.whatsapp_human_mode or not partner.whatsapp_human_since:
+                vals["whatsapp_human_since"] = now
+            if not partner.whatsapp_last_message_at or partner.whatsapp_last_message_at < now:
+                vals["whatsapp_last_message_at"] = now
+            if user:
+                vals.update({
+                    "whatsapp_human_by_id": user.id,
+                    "whatsapp_human_by_name": user.name,
+                })
+            elif not partner.whatsapp_human_mode or not (
+                partner.whatsapp_human_by_id or partner.whatsapp_human_by_name
+            ):
+                vals.update({
+                    "whatsapp_human_by_id": False,
+                    "whatsapp_human_by_name": taken_by_name or "API / n8n",
+                })
+            elif taken_by_name and not partner.whatsapp_human_by_id:
+                vals["whatsapp_human_by_name"] = taken_by_name
+            partner.write(vals)
+            _logger.info("[WA-HUMAN] Atención activa | partner_id=%s", partner.id)
+        return True
+
+    def _whatsapp_touch_human_activity(self):
+        """Reinicia inactividad solo si la atención humana sigue activa.
+
+        Invocar desde la integración autenticada para mensajes entrantes
+        o humanos salientes. No invocar para respuestas automáticas.
+        """
+        self._whatsapp_lock_human_state()
+        now = fields.Datetime.now()
+        for partner in self.sorted("id"):
+            if partner.whatsapp_human_mode and (
+                not partner.whatsapp_last_message_at or partner.whatsapp_last_message_at < now
+            ):
+                partner.write({"whatsapp_last_message_at": now})
+        return True
+
     def action_whatsapp_enable_human_mode(self):
-        for partner in self:
-            partner.write({
-                "whatsapp_human_mode": True,
-                "whatsapp_human_since": fields.Datetime.now(),
-                "whatsapp_human_by_id": self.env.user.id,
-                "whatsapp_human_by_name": self.env.user.name,
-            })
+        return self._whatsapp_take_human_mode(user=self.env.user)
 
     def action_whatsapp_release_human_mode(self):
-        for partner in self:
-            partner.write({
-                "whatsapp_human_mode": False,
-                "whatsapp_human_since": False,
-                "whatsapp_human_by_id": False,
-                "whatsapp_human_by_name": False,
-            })
+        """Liberación explícita desde Odoo; cierra derivaciones y sesiones humanas.
+
+        Respeta los permisos del operador sobre los modelos relacionados.
+        """
+        if self.env.context.get("wa_releasing_human_mode"):
+            return self.whatsapp_release_human_mode_api()
+        self._whatsapp_lock_human_state()
+        for partner in self.sorted("id"):
+            scoped = partner.with_context(wa_releasing_human_mode=True)
+            if "whatsapp.handoff" in self.env:
+                handoffs = scoped.env["whatsapp.handoff"].search([
+                    ("partner_id", "=", partner.id),
+                    ("state", "in", ["pending", "assigned", "open", "escalated"]),
+                ])
+                for handoff in handoffs:
+                    handoff.action_release()
+            if "whatsapp.session" in self.env:
+                sessions = scoped.env["whatsapp.session"].search([
+                    ("partner_id", "=", partner.id), ("state", "=", "human"),
+                ])
+                sessions.action_reopen()
+            scoped.whatsapp_release_human_mode_api()
+        return True
 
     def action_whatsapp_block(self):
         for partner in self:
@@ -564,22 +636,23 @@ class ResPartner(models.Model):
             })
 
     def whatsapp_enable_human_mode_api(self, taken_by_name=False):
-        for partner in self:
-            partner.write({
-                "whatsapp_human_mode": True,
-                "whatsapp_human_since": fields.Datetime.now(),
-                "whatsapp_human_by_id": False,
-                "whatsapp_human_by_name": taken_by_name or "API / n8n",
-            })
+        return self._whatsapp_take_human_mode(taken_by_name=taken_by_name)
 
     def whatsapp_release_human_mode_api(self):
-        for partner in self:
+        """Libera únicamente el modo humano; nunca concede otros permisos.
+
+        Método de bajo nivel conservado para cron y handoffs existentes.
+        """
+        self._whatsapp_lock_human_state()
+        for partner in self.sorted("id"):
             partner.write({
                 "whatsapp_human_mode": False,
                 "whatsapp_human_since": False,
                 "whatsapp_human_by_id": False,
                 "whatsapp_human_by_name": False,
             })
+            _logger.info("[WA-HUMAN] Atención liberada | partner_id=%s", partner.id)
+        return True
 
     # ==========================================================
     # Identificadores WhatsApp / Baileys
@@ -649,6 +722,7 @@ class ResPartner(models.Model):
         integraciones que todavía lo invoquen. La fuente de actividad más
         precisa para una conversación activa es whatsapp.session.
         """
+        self._whatsapp_lock_human_state()
         now = fields.Datetime.now()
 
         for partner in self:

@@ -403,14 +403,19 @@ class WhatsAppPartnerApiController(
         matches = self._ai_identity_candidates(phone, jid, lid)
         if len(matches) != 1:
             return Partner.browse(), 'AMBIGUOUS_CONTACT' if matches else 'CONTACT_NOT_FOUND'
+        matches._whatsapp_lock_human_state()
+        matches.invalidate_recordset()
         if not matches.active:
             return Partner.browse(), 'CONTACT_ARCHIVED'
         if matches.whatsapp_blocked or matches.whatsapp_access_level == 'blocked':
             return Partner.browse(), 'CONTACT_BLOCKED'
         stored_number = self._ai_identity_phone(matches.whatsapp_number or '', local_pe=True)
         stored_jid, _ = self._ai_identity_jid(matches.whatsapp_jid or '')
+        _, stored_lid = self._ai_identity_jid(matches.whatsapp_lid or '')
         if (matches.whatsapp_number and not stored_number or
                 matches.whatsapp_jid and not stored_jid or
+                matches.whatsapp_lid and not stored_lid or
+                lid and stored_lid and lid != stored_lid or
                 stored_number and stored_jid and stored_number != stored_jid.split('@')[0] or
                 phone and stored_number and phone != stored_number or
                 jid and stored_jid and jid != stored_jid):
@@ -487,13 +492,16 @@ class WhatsAppPartnerApiController(
             registered = partner.whatsapp_registration_state == 'registered'
             if operation == 'profile':
                 status = ('human_mode' if partner.whatsapp_human_mode else
+                          'blocked' if not self._ai_bot_allowed(partner) else
                           'registered' if registered else
                           'incomplete' if partner.whatsapp_registration_state in ('waiting_dni', 'waiting_ruc') else
                           'verification_required')
                 result = self._ai_identity_result(status, partner)
-                return self._ai_response(result)
+                return self._ai_response(result, 403 if status == 'blocked' else 200)
             if partner.whatsapp_human_mode:
                 return self._ai_response({'ok': False, 'code': 'HUMAN_MODE'}, 403)
+            if not self._ai_bot_allowed(partner):
+                return self._ai_response({'ok': False, 'code': 'CONTACT_BLOCKED'}, 403)
             if not registered:
                 return self._ai_response({'ok': False, 'code': 'VERIFICATION_REQUIRED'}, 403)
             if operation == 'companies':
@@ -530,3 +538,110 @@ class WhatsAppPartnerApiController(
     @http.route('/sat/ai/equipment', type='http', auth='public', methods=['POST'], csrf=False)
     def sat_ai_equipment(self, **kwargs):
         return self._ai_read('equipment')
+
+
+    # ==========================================================
+    # Atención humana OpenWA / n8n. Solo backend autenticado.
+    # No exponer estas rutas como herramientas libres de Gemini.
+    # ==========================================================
+    def _ai_bot_allowed(self, partner):
+        return bool(partner.active and partner.whatsapp_enabled
+                    and not partner.whatsapp_blocked
+                    and partner.whatsapp_access_level != 'blocked'
+                    and not partner.whatsapp_human_mode
+                    and partner.whatsapp_can_use_ai_effective
+                    and partner.whatsapp_can_auto_response_effective
+                    and partner.whatsapp_allow_odoo_lookup)
+
+    def _ai_human_operation(self, operation):
+        if not self._ai_check_token():
+            return self._ai_response({'ok': False, 'can_send': False,
+                                      'code': 'UNAUTHORIZED'}, 401)
+        payload = request.httprequest.get_json(silent=True)
+        allowed = {'chat_id', 'reason'} if operation == 'take' else {'chat_id'}
+        if (not isinstance(payload, dict) or set(payload) - allowed
+                or not isinstance(payload.get('chat_id'), str)
+                or len(payload['chat_id']) > 80):
+            return self._ai_response({'ok': False, 'can_send': False,
+                                      'code': 'INVALID_PAYLOAD'}, 400)
+        reason = payload.get('reason')
+        if operation == 'take' and reason not in ('customer_request', 'manual_message'):
+            return self._ai_response({'ok': False, 'can_send': False,
+                                      'code': 'INVALID_REASON'}, 400)
+        try:
+            with request.env.cr.savepoint():
+                # Comparte el orden de bloqueo con /identify y el cron.
+                partner, error = self._ai_find_contact(payload['chat_id'])
+                if error:
+                    return self._ai_response({'ok': False, 'can_send': False,
+                                              'code': error}, {
+                        'INVALID_CHAT_ID': 400, 'CONTACT_BLOCKED': 403,
+                        'CONTACT_ARCHIVED': 403, 'AMBIGUOUS_CONTACT': 409,
+                        'IDENTITY_CONFLICT': 409,
+                    }.get(error, 404))
+                if operation == 'take':
+                    if reason == 'customer_request' and not partner.whatsapp_human_mode and (
+                            not self._ai_bot_allowed(partner)
+                            or not partner.whatsapp_allow_human_transfer):
+                        return self._ai_response({'ok': False, 'can_send': False,
+                                                  'code': 'TRANSFER_NOT_ALLOWED'}, 403)
+                    was_active = bool(partner.whatsapp_human_mode)
+                    label = ('Intervención manual WhatsApp' if reason == 'manual_message'
+                             else 'Solicitud de atención humana')
+                    # La activación es persistente incluso sin un flujo de IA activo.
+                    partner.whatsapp_enable_human_mode_api(taken_by_name=label)
+                    # Usar los identificadores del contacto ya validado.
+                    session = self._get_or_create_session(partner, {
+                        'phone': partner.whatsapp_number or False,
+                        'jid': partner.whatsapp_jid or False,
+                        'lid': partner.whatsapp_lid or False,
+                        'raw_jid': payload['chat_id'],
+                    })
+                    if session.state != 'human':
+                        session.action_set_human()
+                    Handoff = request.env['whatsapp.handoff'].sudo()
+                    handoff = Handoff.search([
+                        ('partner_id', '=', partner.id),
+                        ('session_id', '=', session.id),
+                        ('state', 'in', ['pending', 'assigned', 'open', 'escalated']),
+                    ], limit=1)
+                    if not handoff:
+                        Handoff.create({
+                            'partner_id': partner.id,
+                            'session_id': session.id,
+                            'company_id': partner.whatsapp_active_company_id.id or False,
+                            'state': 'open',
+                            'taken_by_name': label,
+                            'reason': label,
+                            'handoff_type': 'manual',
+                        })
+                    return self._ai_response({'ok': True, 'status': 'human_mode',
+                                              'human_mode': True, 'can_send': False,
+                                              'newly_activated': not was_active})
+                if operation == 'release':
+                    partner.action_whatsapp_release_human_mode()
+                # Consulta pura: no prolonga el temporizador y no crea sesiones.
+                # Por ahora solo se autoriza envío normal a registrados.
+                can_send = bool(self._ai_bot_allowed(partner)
+                                and partner.whatsapp_registration_state == 'registered')
+                status = ('human_mode' if partner.whatsapp_human_mode else
+                          'allowed' if can_send else 'blocked')
+                return self._ai_response({'ok': True, 'status': status,
+                                          'human_mode': bool(partner.whatsapp_human_mode),
+                                          'can_send': can_send})
+        except Exception:
+            _logger.exception('[SAT-AI-HUMAN] Error en operación %s', operation)
+            return self._ai_response({'ok': False, 'can_send': False,
+                                      'code': 'INTERNAL_ERROR'}, 500)
+
+    @http.route('/sat/ai/human/take', type='http', auth='public', methods=['POST'], csrf=False)
+    def sat_ai_human_take(self, **kwargs):
+        return self._ai_human_operation('take')
+
+    @http.route('/sat/ai/human/release', type='http', auth='public', methods=['POST'], csrf=False)
+    def sat_ai_human_release(self, **kwargs):
+        return self._ai_human_operation('release')
+
+    @http.route('/sat/ai/human/status', type='http', auth='public', methods=['POST'], csrf=False)
+    def sat_ai_human_status(self, **kwargs):
+        return self._ai_human_operation('status')

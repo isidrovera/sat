@@ -743,108 +743,73 @@ class WhatsappSession(models.Model):
     # Cron: liberar modo humano por inactividad
     # ==========================================================
     @api.model
-    def cron_auto_release_human_mode(self):
-        """
-        Libera automáticamente conversaciones en modo humano
-        después de X minutos sin actividad.
-
-        La inactividad se calcula desde whatsapp.session.last_message_at.
-
-        Parámetro configurable:
-        sat.whatsapp_human_auto_release_minutes
-
-        Valor por defecto:
-        60 minutos
-        """
-        ICP = self.env["ir.config_parameter"].sudo()
-
+    def _human_auto_release_minutes(self):
+        """0 deshabilita solo la liberación automática."""
+        raw = self.env['ir.config_parameter'].sudo().get_param(
+            'sat.whatsapp_human_auto_release_minutes', '60')
         try:
-            timeout_minutes = int(
-                ICP.get_param("sat.whatsapp_human_auto_release_minutes", "60")
-            )
-        except Exception:
-            timeout_minutes = 60
+            minutes = int(raw)
+            return minutes if minutes >= 0 else 60
+        except (TypeError, ValueError):
+            return 60
 
-        if timeout_minutes < 1:
-            timeout_minutes = 60
+    @api.model
+    def cron_auto_release_human_mode(self):
+        """Libera por contacto, no por una sesión antigua aislada.
 
+        La integración debe actualizar whatsapp_last_message_at o la
+        sesión activa con cada mensaje entrante y cada intervención humana.
+        La fecha de toma es el mínimo inicio válido del temporizador.
+        """
+        timeout = self._human_auto_release_minutes()
+        if not timeout:
+            return True
         now = fields.Datetime.now()
-        cutoff = now - timedelta(minutes=timeout_minutes)
-
-        sessions = self.search([
-            ("state", "=", "human"),
-            ("partner_id.whatsapp_human_mode", "=", True),
-            ("last_message_at", "!=", False),
-            ("last_message_at", "<=", cutoff),
+        cutoff = now - timedelta(minutes=timeout)
+        Partner = self.env['res.partner'].sudo().with_context(active_test=False)
+        Session = self.sudo()
+        Handoff = self.env['whatsapp.handoff'].sudo()
+        partners = Partner.search([
+            ('whatsapp_human_mode', '=', True),
+            ('whatsapp_human_since', '!=', False),
+            ('whatsapp_human_since', '<=', cutoff),
         ])
-
-        _logger.info(
-            "[WA-HUMAN] Cron auto-release | "
-            "sessions=%s timeout_minutes=%s cutoff=%s now=%s",
-            len(sessions),
-            timeout_minutes,
-            cutoff,
-            now,
-        )
-
-        Handoff = self.env["whatsapp.handoff"].sudo()
-
-        for session in sessions:
+        _logger.info('[WA-HUMAN] Auto-release candidatos=%s timeout=%s',
+                     len(partners), timeout)
+        for partner in partners:
             try:
-                partner = session.partner_id
-
-                if not partner:
-                    continue
-
-                inactivity_minutes = False
-                try:
-                    inactivity_minutes = int(
-                        (now - session.last_message_at).total_seconds() / 60
-                    )
-                except Exception:
-                    inactivity_minutes = False
-
-                _logger.info(
-                    "[WA-HUMAN] Liberando modo humano por inactividad | "
-                    "session=%s partner=%s last_message_at=%s "
-                    "inactivity_minutes=%s timeout_minutes=%s",
-                    session.id,
-                    partner.id,
-                    session.last_message_at,
-                    inactivity_minutes,
-                    timeout_minutes,
-                )
-
-                # 1) Liberar contacto
-                partner.sudo().whatsapp_release_human_mode_api()
-
-                # 2) Reabrir sesión
-                session.sudo().action_reopen()
-
-                # 3) Liberar handoff activo relacionado
-                handoffs = Handoff.search([
-                    ("session_id", "=", session.id),
-                    ("partner_id", "=", partner.id),
-                    ("state", "in", ["pending", "assigned", "open", "escalated"]),
-                ])
-
-                for handoff in handoffs:
-                    try:
-                        handoff.sudo().action_release()
-                    except Exception:
-                        _logger.exception(
-                            "[WA-SESSION] Error liberando handoff id=%s session=%s",
-                            handoff.id,
-                            session.id,
-                        )
-
-            except Exception as e:
-                _logger.exception(
-                    "[WA-SESSION] Error liberando modo humano session=%s error=%s",
-                    session.id,
-                    str(e),
-                )
-
+                with self.env.cr.savepoint():
+                    # No competir con una actualización simultánea del contacto.
+                    self.env.cr.execute(
+                        'SELECT id FROM res_partner WHERE id = %s FOR UPDATE SKIP LOCKED',
+                        (partner.id,))
+                    if not self.env.cr.fetchone():
+                        continue
+                    partner.invalidate_recordset()
+                    if not partner.whatsapp_human_mode or not partner.whatsapp_human_since:
+                        continue
+                    sessions = Session.search([
+                        ('partner_id', '=', partner.id),
+                        ('state', 'in', ['open', 'human']),
+                    ])
+                    sessions.invalidate_recordset()
+                    dates = [partner.whatsapp_human_since,
+                             partner.whatsapp_last_message_at]
+                    dates.extend(sessions.mapped('last_message_at'))
+                    latest = max(fields.Datetime.to_datetime(d) for d in dates if d)
+                    if latest > cutoff:
+                        continue
+                    handoffs = Handoff.search([
+                        ('partner_id', '=', partner.id),
+                        ('state', 'in', ['pending', 'assigned', 'open', 'escalated']),
+                    ])
+                    for handoff in handoffs:
+                        handoff.action_release()
+                    sessions.filtered(lambda s: s.state == 'human').action_reopen()
+                    # Solo libera modo humano; no altera bloqueo ni permisos.
+                    partner.whatsapp_release_human_mode_api()
+                    _logger.info('[WA-HUMAN] Liberado por inactividad partner=%s ultima_actividad=%s timeout=%s',
+                                 partner.id, latest, timeout)
+            except Exception:
+                _logger.exception('[WA-HUMAN] Error liberando partner=%s', partner.id)
         return True
-
-    
