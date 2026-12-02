@@ -1100,3 +1100,188 @@ class WhatsAppPartnerMixin:
                 session=session,
             ),
         )
+
+    # ==========================================================
+    # Identidad estricta para OpenWA / n8n (API empresarial).
+    # No modifica los flujos anteriores de WhatsApp.
+    # El controlador debe autenticar la petición antes de invocar
+    # estos métodos. resolved_phone solo procede de OpenWA, nunca
+    # del texto del cliente ni de una herramienta libre de Gemini.
+    # ==========================================================
+    def _ai_identity_phone(self, value, local_pe=False):
+        """Normaliza un teléfono sin confundirlo con un LID."""
+        if not isinstance(value, str):
+            return ''
+        value = value.strip()
+        if not re.fullmatch(r'\+?[0-9][0-9 ().-]*', value):
+            return ''
+        digits = re.sub(r'[^0-9]', '', value)
+        international = value.startswith('+') or digits.startswith('00')
+        if not value.startswith('+') and digits.startswith('00'):
+            digits = digits[2:]
+        if local_pe and not international and len(digits) == 9 and digits.startswith('9'):
+            digits = '51' + digits
+        return digits if re.fullmatch(r'[1-9][0-9]{6,14}', digits) else ''
+
+    def _ai_identity_jid(self, value):
+        if not isinstance(value, str):
+            return '', ''
+        match = re.fullmatch(r'([0-9]{6,20})@(lid|c\.us|s\.whatsapp\.net)', value.strip().lower())
+        if not match:
+            return '', ''
+        number, suffix = match.groups()
+        if suffix == 'lid':
+            return '', number + '@lid'
+        phone = self._ai_identity_phone(number)
+        return (phone + '@c.us', '') if phone else ('', '')
+
+    def _ai_identity_candidates(self, phone, jid, lid):
+        """Busca todos los candidatos, incluso archivados; nunca LIMIT 1."""
+        Partner = request.env['res.partner'].sudo().with_context(active_test=False)
+        fields_to_flush = ['phone', 'whatsapp_number', 'whatsapp_jid', 'whatsapp_lid']
+        if 'mobile' in Partner._fields:
+            fields_to_flush.append('mobile')
+        Partner.flush_model(fields_to_flush)
+        conditions, params = [], []
+        if phone:
+            for field in ('phone', 'mobile', 'whatsapp_number'):
+                if field not in Partner._fields:
+                    continue
+                raw = "trim(coalesce(%s, ''))" % field
+                digits = "regexp_replace(%s, '[^0-9]', '', 'g')" % raw
+                normal = "CASE WHEN %s NOT LIKE '+%%' AND %s LIKE '00%%' THEN substring(%s from 3) ELSE %s END" % (raw, digits, digits, digits)
+                conditions.append('(' + normal + ' = %s)')
+                params.append(phone)
+                if re.fullmatch(r'519[0-9]{8}', phone):
+                    conditions.append("(" + raw + " NOT LIKE '+%%' AND " + digits + " = %s)")
+                    params.append(phone[2:])
+            conditions.append("lower(trim(coalesce(whatsapp_jid, ''))) = ANY(%s)")
+            params.append([phone + '@c.us', phone + '@s.whatsapp.net'])
+        if lid:
+            conditions.append("lower(trim(coalesce(whatsapp_lid, ''))) = %s")
+            params.append(lid)
+        if not conditions:
+            return Partner.browse()
+        request.env.cr.execute('SELECT id FROM res_partner WHERE ' + ' OR '.join(conditions) + ' ORDER BY id LIMIT 2', tuple(params))
+        return Partner.browse([row[0] for row in request.env.cr.fetchall()]).exists()
+
+    def _ai_identity_result(self, status, partner=False, updated_fields=None):
+        """Contrato estable para el futuro Switch de n8n."""
+        registered = bool(partner and partner.whatsapp_registration_state == 'registered')
+        human = bool(partner and partner.whatsapp_human_mode)
+        result = {
+            'ok': status not in ('invalid_identity', 'identity_conflict', 'ambiguous', 'archived', 'blocked', 'identity_unresolved'),
+            'status': status,
+            'found': bool(partner),
+            'registered': registered,
+            'requires_verification': status in ('not_found', 'incomplete', 'verification_required', 'identity_unresolved'),
+            'human_mode': human,
+            'has_company': False,
+            'updated': bool(updated_fields),
+            'updated_fields': updated_fields or [],
+            'contact': None,
+            'companies': [],
+            'registration_state': partner.whatsapp_registration_state if partner and status in ('incomplete', 'verification_required') else None,
+        }
+        if partner and registered and status in ('registered', 'no_company') and not human:
+            companies = partner.whatsapp_company_ids
+            if partner.parent_id and partner.parent_id.is_company:
+                companies |= partner.parent_id
+            if partner.is_company:
+                companies |= partner
+            companies = companies.filtered(lambda p: p.active and p.is_company)
+            result.update({
+                'contact': {'id': partner.id, 'name': partner.name or '', 'phone': partner.phone or ''},
+                'companies': [{'id': c.id, 'name': c.name} for c in companies],
+                'has_company': bool(companies),
+                'status': 'registered' if companies else 'no_company',
+            })
+        return result
+
+    def _ai_identify_and_sync(self, chat_id, resolved_phone=None, resolved_lid=None):
+        """Identifica por remitente y datos de resolución confiables.
+
+        No crea contactos ni concede permisos. Para un LID nuevo, el
+        teléfono debe venir de la resolución del mismo remitente en OpenWA.
+        resolved_lid es opcional y debe tener esa misma procedencia.
+        """
+        jid, lid = self._ai_identity_jid(chat_id)
+        if not jid and not lid:
+            return self._ai_identity_result('invalid_identity')
+        phone = jid.split('@')[0] if jid else ''
+        if resolved_phone is not None and resolved_phone != '':
+            supplied_phone = self._ai_identity_phone(resolved_phone)
+            if not supplied_phone or (phone and phone != supplied_phone):
+                return self._ai_identity_result('identity_conflict')
+            phone = supplied_phone
+            jid = phone + '@c.us'
+        if resolved_lid is not None and resolved_lid != '':
+            other_jid, other_lid = self._ai_identity_jid(resolved_lid)
+            if other_jid or not other_lid or (lid and lid != other_lid):
+                return self._ai_identity_result('identity_conflict')
+            lid = other_lid
+        # Serializa las vinculaciones de esta API. No sustituye una
+        # restricción de unicidad frente a otros escritores de res.partner.
+        request.env.cr.execute('SELECT pg_advisory_xact_lock(%s, %s)', (193576, 19001))
+        matches = self._ai_identity_candidates(phone, jid, lid)
+        if len(matches) > 1:
+            return self._ai_identity_result('ambiguous')
+        if not matches:
+            return self._ai_identity_result('not_found' if phone else 'identity_unresolved')
+        partner = matches
+        if not partner.active:
+            return self._ai_identity_result('archived')
+        if partner.whatsapp_blocked or partner.whatsapp_access_level == 'blocked':
+            return self._ai_identity_result('blocked')
+        if partner.whatsapp_human_mode:
+            return self._ai_identity_result('human_mode', partner)
+        # Una asociación anterior incompatible requiere revisión, no reemplazo.
+        stored_number = self._ai_identity_phone(partner.whatsapp_number or '', local_pe=True)
+        stored_jid, stored_jid_lid = self._ai_identity_jid(partner.whatsapp_jid or '')
+        stored_other_jid, stored_lid = self._ai_identity_jid(partner.whatsapp_lid or '')
+        if (partner.whatsapp_number and not stored_number or
+                partner.whatsapp_jid and not stored_jid or
+                partner.whatsapp_lid and not stored_lid or
+                phone and stored_number and phone != stored_number or
+                jid and stored_jid and jid != stored_jid or
+                lid and stored_lid and lid != stored_lid):
+            return self._ai_identity_result('identity_conflict')
+        if stored_number and stored_jid and stored_number != stored_jid.split('@')[0]:
+            return self._ai_identity_result('identity_conflict')
+        # Si solo coincidió el LID, no asociar un teléfono incompatible
+        # con los números ya registrados en el contacto.
+        known_phones = {self._ai_identity_phone(getattr(partner, field, '') or '', local_pe=True)
+                        for field in ('phone', 'mobile', 'whatsapp_number')}
+        known_phones.discard('')
+        if stored_jid:
+            known_phones.add(stored_jid.split('@')[0])
+        if phone and known_phones and phone not in known_phones:
+            return self._ai_identity_result('identity_conflict')
+        vals = {}
+        if phone:
+            if not partner.whatsapp_number or stored_number == phone and partner.whatsapp_number != phone:
+                vals['whatsapp_number'] = phone
+            if not partner.whatsapp_jid:
+                vals['whatsapp_jid'] = jid
+            # No reemplazar un teléfono comercial diferente. Normalizar
+            # únicamente el mismo número o llenar un campo vacío.
+            if not partner.phone or self._ai_identity_phone(partner.phone, local_pe=True) == phone:
+                if partner.phone != '+' + phone:
+                    vals['phone'] = '+' + phone
+        if lid and not partner.whatsapp_lid:
+            vals['whatsapp_lid'] = lid
+        raw = chat_id.strip().lower()
+        if 'whatsapp_last_raw_jid' in partner._fields and partner.whatsapp_last_raw_jid != raw:
+            vals['whatsapp_last_raw_jid'] = raw
+        if vals:
+            with request.env.cr.savepoint():
+                partner.write(vals)
+            _logger.info('[SAT-AI-IDENTITY] partner_id=%s updated_fields=%s', partner.id, sorted(vals))
+        state = partner.whatsapp_registration_state
+        if state == 'registered':
+            status = 'registered'
+        elif state in ('waiting_dni', 'waiting_ruc'):
+            status = 'incomplete'
+        else:
+            status = 'verification_required'
+        return self._ai_identity_result(status, partner, sorted(vals))

@@ -364,7 +364,7 @@ class WhatsAppPartnerApiController(
             )
             return response
     # ==========================================================
-    # API empresarial para AI Agent / n8n (solo lectura)
+    # API empresarial para AI Agent / n8n (consulta y sincronización)
     # No crea sesiones, mensajes ni outbox de WhatsApp.
     # ==========================================================
     def _ai_check_token(self):
@@ -394,36 +394,70 @@ class WhatsAppPartnerApiController(
         return request.make_json_response(data, status=status, headers=[('Cache-Control', 'no-store')])
 
     def _ai_find_contact(self, chat_id):
-        import re
+        """Consulta estricta, sin modificar el contacto."""
         Partner = request.env['res.partner'].sudo()
-        if not isinstance(chat_id, str) or not re.fullmatch(r'[0-9]{6,20}@(lid|c\.us|s\.whatsapp\.net)', chat_id):
+        jid, lid = self._ai_identity_jid(chat_id)
+        if not jid and not lid:
             return Partner.browse(), 'INVALID_CHAT_ID'
-        if chat_id.endswith('@lid'):
-            matches = Partner.search([('whatsapp_lid', '=', chat_id)], limit=2)
-        else:
-            phone = self._phone_from_jid(chat_id)
-            if not phone:
-                return Partner.browse(), 'INVALID_CHAT_ID'
-            # Exact normalized number; never match just the last digits of
-            # an international number. Accept local 9-digit Peru numbers.
-            numbers = [phone]
-            if len(phone) == 11 and phone.startswith('51'):
-                numbers.append(phone[2:])
-            request.env.cr.execute('''
-                SELECT id FROM res_partner
-                 WHERE active IS TRUE AND (
-                    whatsapp_jid = %s OR
-                    regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g') = ANY(%s) OR
-                    regexp_replace(coalesce(mobile, ''), '[^0-9]', '', 'g') = ANY(%s) OR
-                    regexp_replace(coalesce(whatsapp_number, ''), '[^0-9]', '', 'g') = ANY(%s)
-                 ) LIMIT 2
-            ''', (chat_id, numbers, numbers, numbers))
-            matches = Partner.browse([row[0] for row in request.env.cr.fetchall()]).exists()
+        phone = jid.split('@')[0] if jid else ''
+        matches = self._ai_identity_candidates(phone, jid, lid)
         if len(matches) != 1:
             return Partner.browse(), 'AMBIGUOUS_CONTACT' if matches else 'CONTACT_NOT_FOUND'
+        if not matches.active:
+            return Partner.browse(), 'CONTACT_ARCHIVED'
         if matches.whatsapp_blocked or matches.whatsapp_access_level == 'blocked':
             return Partner.browse(), 'CONTACT_BLOCKED'
+        stored_number = self._ai_identity_phone(matches.whatsapp_number or '', local_pe=True)
+        stored_jid, _ = self._ai_identity_jid(matches.whatsapp_jid or '')
+        if (matches.whatsapp_number and not stored_number or
+                matches.whatsapp_jid and not stored_jid or
+                stored_number and stored_jid and stored_number != stored_jid.split('@')[0] or
+                phone and stored_number and phone != stored_number or
+                jid and stored_jid and jid != stored_jid):
+            return Partner.browse(), 'IDENTITY_CONFLICT'
         return matches, None
+
+    def _ai_identify(self):
+        """Sincronización exclusiva del backend autenticado de n8n.
+
+        resolved_phone/resolved_lid deben provenir de OpenWA para el mismo
+        remitente. No exponer este endpoint como herramienta libre de IA.
+        """
+        if not self._ai_check_token():
+            return self._ai_response({'ok': False, 'status': 'error', 'code': 'UNAUTHORIZED'}, 401)
+        payload = request.httprequest.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return self._ai_response({'ok': False, 'status': 'error', 'code': 'INVALID_JSON'}, 400)
+        allowed = {'chat_id', 'resolved_phone', 'resolved_lid'}
+        if set(payload) - allowed:
+            return self._ai_response({'ok': False, 'status': 'error', 'code': 'UNEXPECTED_FIELDS'}, 400)
+        if not isinstance(payload.get('chat_id'), str) or any(
+                value is not None and (not isinstance(value, str) or len(value) > 80)
+                for value in payload.values()):
+            return self._ai_response({'ok': False, 'status': 'invalid_identity', 'code': 'INVALID_IDENTITY'}, 400)
+        try:
+            with request.env.cr.savepoint():
+                result = self._ai_identify_and_sync(
+                    chat_id=payload['chat_id'],
+                    resolved_phone=payload.get('resolved_phone'),
+                    resolved_lid=payload.get('resolved_lid'),
+                )
+            status = result['status']
+            http_status = {
+                'invalid_identity': 400,
+                'identity_conflict': 409,
+                'ambiguous': 409,
+                'archived': 403,
+                'blocked': 403,
+                'identity_unresolved': 422,
+            }.get(status, 200)
+            if http_status != 200:
+                result['code'] = status.upper()
+            _logger.info('[SAT-AI-IDENTIFY] status=%s updated=%s', status, result.get('updated', False))
+            return self._ai_response(result, http_status)
+        except Exception:
+            _logger.exception('[SAT-AI-IDENTIFY] Error sincronizando contacto')
+            return self._ai_response({'ok': False, 'status': 'error', 'code': 'INTERNAL_ERROR'}, 500)
 
     def _ai_authorized_companies(self, partner):
         # Explicit relationships only; never infer authorization from a name,
@@ -444,11 +478,22 @@ class WhatsAppPartnerApiController(
         try:
             partner, error = self._ai_find_contact(payload.get('chat_id'))
             if error:
-                return self._ai_response({'ok': False, 'code': error}, 400 if error == 'INVALID_CHAT_ID' else 403 if error == 'CONTACT_BLOCKED' else 409 if error == 'AMBIGUOUS_CONTACT' else 404)
+                return self._ai_response({'ok': False, 'code': error}, {
+                    'INVALID_CHAT_ID': 400, 'CONTACT_BLOCKED': 403,
+                    'CONTACT_ARCHIVED': 403, 'AMBIGUOUS_CONTACT': 409,
+                    'IDENTITY_CONFLICT': 409,
+                }.get(error, 404))
             companies = self._ai_authorized_companies(partner)
             registered = partner.whatsapp_registration_state == 'registered'
             if operation == 'profile':
-                return self._ai_response({'ok': True, 'found': True, 'registered': registered, 'requires_verification': not registered, 'human_mode': bool(partner.whatsapp_human_mode), 'has_company': bool(companies)})
+                status = ('human_mode' if partner.whatsapp_human_mode else
+                          'registered' if registered else
+                          'incomplete' if partner.whatsapp_registration_state in ('waiting_dni', 'waiting_ruc') else
+                          'verification_required')
+                result = self._ai_identity_result(status, partner)
+                return self._ai_response(result)
+            if partner.whatsapp_human_mode:
+                return self._ai_response({'ok': False, 'code': 'HUMAN_MODE'}, 403)
             if not registered:
                 return self._ai_response({'ok': False, 'code': 'VERIFICATION_REQUIRED'}, 403)
             if operation == 'companies':
@@ -469,6 +514,10 @@ class WhatsAppPartnerApiController(
         except Exception:
             _logger.exception('[SAT-AI] Error en consulta %s', operation)
             return self._ai_response({'ok': False, 'code': 'INTERNAL_ERROR'}, 500)
+
+    @http.route('/sat/ai/identify', type='http', auth='public', methods=['POST'], csrf=False)
+    def sat_ai_identify(self, **kwargs):
+        return self._ai_identify()
 
     @http.route('/sat/ai/profile', type='http', auth='public', methods=['POST'], csrf=False)
     def sat_ai_profile(self, **kwargs):
