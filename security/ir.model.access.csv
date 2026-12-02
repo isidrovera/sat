@@ -388,3 +388,7 @@ access_sat_visita_evento_admin,sat.visita.evento.admin,model_sat_visita_evento,b
 access_sat_visita_tecnico_tecnico,sat.visita.tecnico.tecnico,model_sat_visita_tecnico,sat.sat_tecnica_group_user,1,0,0,0
 access_sat_visita_tecnico_jefes,sat.visita.tecnico.jefes,model_sat_visita_tecnico,sat.sat_jefes_group_user,1,1,1,0
 access_sat_visita_tecnico_admin,sat.visita.tecnico.admin,model_sat_visita_tecnico,base.group_system,1,1,1,1
+access_sat_openwa_chat_admin,sat.openwa.chat.admin,model_sat_openwa_chat,base.group_system,1,1,1,1
+access_sat_openwa_event_admin,sat.openwa.event.admin,model_sat_openwa_event,base.group_system,1,1,1,1
+access_sat_openwa_chat_jefe,sat.openwa.chat.jefe,model_sat_openwa_chat,sat.sat_jefes_group_user,1,1,0,0
+access_sat_openwa_event_jefe,sat.openwa.event.jefe,model_sat_openwa_event,sat.sat_jefes_group_user,1,0,0,0
