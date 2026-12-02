@@ -1149,11 +1149,11 @@ class WhatsAppPartnerMixin:
                     continue
                 raw = "trim(coalesce(%s, ''))" % field
                 digits = "regexp_replace(%s, '[^0-9]', '', 'g')" % raw
-                normal = "CASE WHEN %s NOT LIKE '+%%' AND %s LIKE '00%%' THEN substring(%s from 3) ELSE %s END" % (raw, digits, digits, digits)
+                normal = f"CASE WHEN left({raw}, 1) <> '+' AND left({digits}, 2) = '00' THEN substring({digits} from 3) ELSE {digits} END"
                 conditions.append('(' + normal + ' = %s)')
                 params.append(phone)
                 if re.fullmatch(r'519[0-9]{8}', phone):
-                    conditions.append("(" + raw + " NOT LIKE '+%%' AND " + digits + " = %s)")
+                    conditions.append(f"(left({raw}, 1) <> '+' AND {digits} = %s)")
                     params.append(phone[2:])
             conditions.append("lower(trim(coalesce(whatsapp_jid, ''))) = ANY(%s)")
             params.append([phone + '@c.us', phone + '@s.whatsapp.net'])
