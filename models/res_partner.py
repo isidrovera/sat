@@ -318,12 +318,6 @@ class ResPartner(models.Model):
     # ==========================================================
     # Onchange
     # ==========================================================
-    @api.onchange("mobile")
-    def _onchange_mobile_set_whatsapp_number(self):
-        for partner in self:
-            if partner.mobile and not partner.whatsapp_number:
-                partner.whatsapp_number = partner.mobile
-
     @api.onchange("phone")
     def _onchange_phone_set_whatsapp_number(self):
         for partner in self:
@@ -459,9 +453,6 @@ class ResPartner(models.Model):
     def _prepare_whatsapp_vals(self, vals):
         if not vals:
             return vals
-
-        if vals.get("mobile") and not vals.get("whatsapp_number"):
-            vals.setdefault("whatsapp_number", vals.get("mobile"))
 
         if vals.get("phone") and not vals.get("whatsapp_number"):
             vals.setdefault("whatsapp_number", vals.get("phone"))
@@ -897,7 +888,7 @@ class ResPartner(models.Model):
                 "name": company.name,
                 "vat": company.vat,
                 "phone": company.phone,
-                "mobile": company.mobile,
+                "mobile": company.phone or False,
                 "email": company.email,
                 "is_company": company.is_company,
             })
@@ -917,7 +908,7 @@ class ResPartner(models.Model):
             "company_type": self.company_type,
             "vat": self.vat,
             "phone": self.phone,
-            "mobile": self.mobile,
+            "mobile": self.phone or False,
             "email": self.email,
 
             "whatsapp": {
