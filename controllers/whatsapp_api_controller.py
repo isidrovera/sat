@@ -369,9 +369,26 @@ class WhatsAppPartnerApiController(
     # ==========================================================
     def _ai_check_token(self):
         import hmac
+
         token = request.env['ir.config_parameter'].sudo().get_param('sat.ai_api_token') or ''
         supplied = request.httprequest.headers.get('Authorization', '')
-        return bool(token and hmac.compare_digest(supplied.encode(), ('Bearer ' + token).encode()))
+        expected = 'Bearer ' + token
+        valid = bool(token and hmac.compare_digest(supplied.encode(), expected.encode()))
+
+        _logger.info(
+            '[SAT-AI-AUTH] db=%s | authorization_present=%s | '
+            'bearer_present=%s | received_length=%s | expected_length=%s | '
+            'configured_token_length=%s | valid=%s | user_agent=%r',
+            request.env.cr.dbname,
+            bool(supplied),
+            supplied.startswith('Bearer '),
+            len(supplied),
+            len(expected),
+            len(token),
+            valid,
+            request.httprequest.headers.get('User-Agent', '')[:200],
+        )
+        return valid
 
     def _ai_response(self, data, status=200):
         return request.make_json_response(data, status=status, headers=[('Cache-Control', 'no-store')])
