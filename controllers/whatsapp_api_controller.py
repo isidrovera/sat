@@ -363,3 +363,104 @@ class WhatsAppPartnerApiController(
                 start_ts=start_ts,
             )
             return response
+    # ==========================================================
+    # API empresarial para AI Agent / n8n (solo lectura)
+    # No crea sesiones, mensajes ni outbox de WhatsApp.
+    # ==========================================================
+    def _ai_check_token(self):
+        import hmac
+        token = request.env['ir.config_parameter'].sudo().get_param('sat.ai_api_token') or ''
+        supplied = request.httprequest.headers.get('Authorization', '')
+        return bool(token and hmac.compare_digest(supplied.encode(), ('Bearer ' + token).encode()))
+
+    def _ai_response(self, data, status=200):
+        return request.make_json_response(data, status=status, headers=[('Cache-Control', 'no-store')])
+
+    def _ai_find_contact(self, chat_id):
+        import re
+        Partner = request.env['res.partner'].sudo()
+        if not isinstance(chat_id, str) or not re.fullmatch(r'[0-9]{6,20}@(lid|c\.us|s\.whatsapp\.net)', chat_id):
+            return Partner.browse(), 'INVALID_CHAT_ID'
+        if chat_id.endswith('@lid'):
+            matches = Partner.search([('whatsapp_lid', '=', chat_id)], limit=2)
+        else:
+            phone = self._phone_from_jid(chat_id)
+            if not phone:
+                return Partner.browse(), 'INVALID_CHAT_ID'
+            # Exact normalized number; never match just the last digits of
+            # an international number. Accept local 9-digit Peru numbers.
+            numbers = [phone]
+            if len(phone) == 11 and phone.startswith('51'):
+                numbers.append(phone[2:])
+            request.env.cr.execute('''
+                SELECT id FROM res_partner
+                 WHERE active IS TRUE AND (
+                    whatsapp_jid = %s OR
+                    regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g') = ANY(%s) OR
+                    regexp_replace(coalesce(mobile, ''), '[^0-9]', '', 'g') = ANY(%s) OR
+                    regexp_replace(coalesce(whatsapp_number, ''), '[^0-9]', '', 'g') = ANY(%s)
+                 ) LIMIT 2
+            ''', (chat_id, numbers, numbers, numbers))
+            matches = Partner.browse([row[0] for row in request.env.cr.fetchall()]).exists()
+        if len(matches) != 1:
+            return Partner.browse(), 'AMBIGUOUS_CONTACT' if matches else 'CONTACT_NOT_FOUND'
+        if matches.whatsapp_blocked or matches.whatsapp_access_level == 'blocked':
+            return Partner.browse(), 'CONTACT_BLOCKED'
+        return matches, None
+
+    def _ai_authorized_companies(self, partner):
+        # Explicit relationships only; never infer authorization from a name,
+        # RUC supplied in chat, or the old active company alone.
+        companies = partner.whatsapp_company_ids
+        if partner.parent_id and partner.parent_id.is_company:
+            companies |= partner.parent_id
+        if partner.is_company:
+            companies |= partner
+        return companies.filtered(lambda p: p.active and p.is_company)
+
+    def _ai_read(self, operation):
+        if not self._ai_check_token():
+            return self._ai_response({'ok': False, 'code': 'UNAUTHORIZED'}, 401)
+        payload = request.httprequest.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return self._ai_response({'ok': False, 'code': 'INVALID_JSON'}, 400)
+        try:
+            partner, error = self._ai_find_contact(payload.get('chat_id'))
+            if error:
+                return self._ai_response({'ok': False, 'code': error}, 400 if error == 'INVALID_CHAT_ID' else 403 if error == 'CONTACT_BLOCKED' else 409 if error == 'AMBIGUOUS_CONTACT' else 404)
+            companies = self._ai_authorized_companies(partner)
+            registered = partner.whatsapp_registration_state == 'registered'
+            if operation == 'profile':
+                return self._ai_response({'ok': True, 'found': True, 'registered': registered, 'requires_verification': not registered, 'human_mode': bool(partner.whatsapp_human_mode), 'has_company': bool(companies)})
+            if not registered:
+                return self._ai_response({'ok': False, 'code': 'VERIFICATION_REQUIRED'}, 403)
+            if operation == 'companies':
+                return self._ai_response({'ok': True, 'companies': [{'id': c.id, 'name': c.name} for c in companies]})
+            company_id = payload.get('company_id')
+            if type(company_id) is not int or company_id not in companies.ids:
+                return self._ai_response({'ok': False, 'code': 'COMPANY_SELECTION_REQUIRED' if company_id is None else 'COMPANY_NOT_AUTHORIZED'}, 400 if company_id is None else 403)
+            domain = [('cliente_id', '=', company_id), ('estado_alquiler_id', '=', 'alquilada')]
+            offset = payload.get('offset', 0)
+            if type(offset) is not int or offset < 0 or offset > 10000:
+                return self._ai_response({'ok': False, 'code': 'INVALID_OFFSET'}, 400)
+            records = request.env['alquiler'].sudo().search(domain, order='id asc', offset=offset, limit=51)
+            return self._ai_response({'ok': True, 'equipment': [{
+                'id': rec.id, 'model': rec.name.name or '', 'brand': rec.marca or '',
+                'serial': rec.serie or '', 'location': rec.ubicacion_instalacion or '',
+                'type': rec.tipo_maquina_id or '',
+            } for rec in records[:50]], 'has_more': len(records) > 50, 'next_offset': offset + 50 if len(records) > 50 else None})
+        except Exception:
+            _logger.exception('[SAT-AI] Error en consulta %s', operation)
+            return self._ai_response({'ok': False, 'code': 'INTERNAL_ERROR'}, 500)
+
+    @http.route('/sat/ai/profile', type='http', auth='public', methods=['POST'], csrf=False)
+    def sat_ai_profile(self, **kwargs):
+        return self._ai_read('profile')
+
+    @http.route('/sat/ai/companies', type='http', auth='public', methods=['POST'], csrf=False)
+    def sat_ai_companies(self, **kwargs):
+        return self._ai_read('companies')
+
+    @http.route('/sat/ai/equipment', type='http', auth='public', methods=['POST'], csrf=False)
+    def sat_ai_equipment(self, **kwargs):
+        return self._ai_read('equipment')
