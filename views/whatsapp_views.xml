@@ -742,11 +742,11 @@
                     <field name="day_of_week"/>
                     <field name="active"/>
                     <field name="is_workday"/>
-                    <field name="open_time"/>
-                    <field name="close_time"/>
-                    <field name="has_break"/>
-                    <field name="break_start"/>
-                    <field name="break_end"/>
+                    <field name="open_time" widget="float_time"/>
+                    <field name="close_time" widget="float_time"/>
+                    <field name="has_break" widget="float_time"/>
+                    <field name="break_start" widget="float_time"/>
+                    <field name="break_end" widget="float_time"/>
                 </list>
             </field>
         </record>
@@ -814,8 +814,8 @@
                     <field name="event_type"/>
                     <field name="source"/>
                     <field name="is_closed"/>
-                    <field name="special_open_time"/>
-                    <field name="special_close_time"/>
+                    <field name="special_open_time" widget="float_time"/>
+                    <field name="special_close_time" widget="float_time"/>
                 </list>
             </field>
         </record>
@@ -840,11 +840,11 @@
                                 <field name="is_closed"/>
                             </group>
                             <group string="Horario especial">
-                                <field name="special_open_time" invisible="event_type != 'special_hours'"/>
-                                <field name="special_close_time" invisible="event_type != 'special_hours'"/>
-                                <field name="has_special_break" invisible="event_type != 'special_hours'"/>
-                                <field name="special_break_start" invisible="event_type != 'special_hours' or not has_special_break"/>
-                                <field name="special_break_end" invisible="event_type != 'special_hours' or not has_special_break"/>
+                                <field name="special_open_time" invisible="event_type != 'special_hours'" widget="float_time"/>
+                                <field name="special_close_time" invisible="event_type != 'special_hours'" widget="float_time"/>
+                                <field name="has_special_break" invisible="event_type != 'special_hours'" widget="float_time"/>
+                                <field name="special_break_start" invisible="event_type != 'special_hours' or not has_special_break" widget="float_time"/>
+                                <field name="special_break_end" invisible="event_type != 'special_hours' or not has_special_break" widget="float_time"/>
                             </group>
                         </group>
 
