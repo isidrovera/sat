@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import logging
+import traceback
 import re
 import unicodedata
 from urllib.parse import urlsplit
@@ -295,9 +296,11 @@ class WhatsAppRemoteMixin:
             return False, False, business_status
         if not partner.whatsapp_allow_human_transfer:
             return False, False, business_status
+        stage = "savepoint"
         try:
             # Una derivación incompleta no debe activar modo humano.
             with request.env.cr.savepoint():
+                stage = "create_handoff"
                 handoff = request.env["whatsapp.handoff"].sudo().create_remote_support_handoff(
                     partner, session=session, anydesk_code=False,
                     initial_message=initial_message or "Solicitud de asistencia remota RustDesk.",
@@ -312,14 +315,33 @@ class WhatsAppRemoteMixin:
                 )
                 if not handoff:
                     raise RuntimeError("Handoff remoto no creado")
+                stage = "enable_partner_human_mode"
                 partner.whatsapp_enable_human_mode_api(taken_by_name="Bot WhatsApp")
+                stage = "set_session_human"
                 session.action_set_human()
+                stage = "verify_human_mode"
                 if not partner.whatsapp_human_mode or session.state != "human":
                     raise RuntimeError("Modo humano no activado")
-        except Exception:
-            # No escribir credenciales ni capturas en logs de este mixin.
-            _logger.error("[WA-REMOTE] No se completó la derivación | partner=%s session=%s",
-                          partner.id, session.id)
+                stage = "flush_savepoint"
+        except Exception as exc:
+            # Diagnóstico sin mensaje de excepción, SQL ni variables locales:
+            # pueden contener credenciales, capturas o datos del cliente.
+            frames = traceback.extract_tb(exc.__traceback__)
+            location = " > ".join(
+                "%s:%s:%s" % (frame.filename.rsplit("/", 1)[-1],
+                               frame.lineno, frame.name)
+                for frame in frames
+            )
+            diag = getattr(exc, "diag", None)
+            sqlstate = getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)
+            _logger.error(
+                "[WA-REMOTE] No se completó la derivación | "
+                "partner=%s session=%s stage=%s exception=%s sqlstate=%s "
+                "column=%s location=%s",
+                partner.id, session.id, stage, type(exc).__name__,
+                sqlstate or "-", getattr(diag, "column_name", None) or "-",
+                location or "-",
+            )
             return False, False, business_status
         _logger.info("[WA-REMOTE] Derivación RustDesk registrada | handoff=%s session=%s",
                      handoff.id, session.id)
