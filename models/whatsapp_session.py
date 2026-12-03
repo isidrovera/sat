@@ -135,6 +135,7 @@ class WhatsappSession(models.Model):
             # Registro
             ("awaiting_dni", "Esperando DNI"),
             ("awaiting_ruc", "Esperando RUC"),
+            ("awaiting_email", "Esperando correo electrónico"),
             ("awaiting_company_selection", "Esperando selección de empresa"),
 
             # Flujo tóner

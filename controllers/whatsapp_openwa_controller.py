@@ -246,6 +246,226 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         event.write({'response':text.strip()[:12000], 'ack_human':ack, 'revision':event.chat_id.revision, 'status':'ready'})
         return {'ok':True,'route':'reply','token':event.token}
 
+    # ==========================================================
+    # Registro OpenWA: entradas deterministas, sin agente ni acceso a equipos.
+    # ==========================================================
+    def _registration_reply(self, event, text):
+        # Esta marca solo la escribe el gateway; no procede del webhook.
+        # No se reutiliza para autorizar dispatch de operaciones de negocio.
+        event.write({'identity_status': 'registration_reply',
+                     'message': '[Mensaje de registro recibido]'})
+        return self._ready(event, text)
+
+    def _registration_document_matches(self, value, company=False):
+        Partner = request.env['res.partner'].sudo().with_context(active_test=False)
+        Partner.flush_model(['vat', 'is_company'])
+        request.env.cr.execute(
+            """SELECT id FROM res_partner
+               WHERE regexp_replace(coalesce(vat, ''), '[^0-9]', '', 'g') = %s
+                 AND is_company = %s ORDER BY id""",
+            (value, company))
+        return Partner.browse([row[0] for row in request.env.cr.fetchall()]).exists()
+
+    def _registration_valid_ruc(self, value):
+        if not re.fullmatch(r'[0-9]{11}', value or ''):
+            return False
+        if value == '00000000000':
+            return False
+        weights = (5, 4, 3, 2, 7, 6, 5, 4, 3, 2)
+        check = (11 - sum(int(digit) * weight for digit, weight in
+                          zip(value[:10], weights)) % 11) % 10
+        return int(value[-1]) == check
+
+    def _registration_email_available(self, partner, email):
+        Partner = request.env['res.partner'].sudo()
+        Partner.flush_model(['email'])
+        request.env.cr.execute(
+            """SELECT 1 FROM res_partner
+               WHERE lower(trim(coalesce(email, ''))) = lower(%s)
+                 AND id <> %s LIMIT 1""", (email, partner.id))
+        return not bool(request.env.cr.fetchone())
+
+    def _registration_review(self, event, partner, session, ruc=False, company=False):
+        # El RUC indicado no se convierte en una relación de autorización.
+        # Se conserva como solicitud, visible para el responsable de Odoo.
+        if partner:
+            vals = {'whatsapp_registration_state': 'manual_review'}
+            if ruc:
+                note = 'Registro WhatsApp: RUC solicitado %s (vinculación pendiente de validar).' % ruc
+                existing = partner.whatsapp_notes or ''
+                if note not in existing.splitlines():
+                    vals['whatsapp_notes'] = (existing + '\n' + note).strip()
+            partner.write(vals)
+            if session and session.current_flow == 'registration':
+                session.complete_flow(close_reason='completed_registration')
+            if partner.whatsapp_allow_human_transfer:
+                Handoff = request.env['whatsapp.handoff'].sudo()
+                reason = 'Validación de registro WhatsApp y empresa'
+                try:
+                    with request.env.cr.savepoint():
+                        if not Handoff.search_count([
+                            ('partner_id', '=', partner.id),
+                            ('handoff_type', '=', 'manual'),
+                            ('reason', '=', reason),
+                            ('state', 'in', ['pending', 'assigned', 'open', 'escalated']),
+                        ]):
+                            Handoff.create({
+                                'partner_id': partner.id,
+                                'session_id': session.id if session else False,
+                                'company_id': company.id if company else False,
+                                'handoff_type': 'manual',
+                                'state': 'pending',
+                                'reason': reason,
+                                'initial_message': (
+                                    'RUC solicitado: %s' % ruc if ruc
+                                    else 'Identificación pendiente de validar'
+                                ),
+                            })
+                except Exception as exc:
+                    _logger.warning(
+                        '[SAT-OPENWA-REG] No se pudo crear revisión partner=%s tipo=%s',
+                        partner.id, type(exc).__name__)
+        return self._registration_reply(
+            event, self._render_template(
+                'registration_pending_review', partner=partner, session=session,
+                fallback='Recibimos tu solicitud de registro. Falta verificar la asociación con tu empresa antes de habilitar los servicios.'))
+
+    def _registration_finish(self, event, partner, session, ruc=False):
+        # Solo se reutilizan relaciones que ya estaban autorizadas en Odoo.
+        companies = self._ai_authorized_companies(partner)
+        selected = companies.filtered(
+            lambda c: self._only_digits(c.vat or '') == ruc
+        ) if ruc else companies
+        if len(selected) == 1:
+            partner.write({'whatsapp_registration_state': 'registered',
+                           'whatsapp_active_company_id': selected.id})
+            session.write({'active_company_id': selected.id})
+            session.complete_flow(close_reason='completed_registration')
+            return self._registration_reply(
+                event, self._render_template(
+                    'registration_completed', partner=partner, session=session,
+                    company=selected, fallback='Registro completado. Escribe MENU para continuar.'))
+        requested = self._registration_document_matches(ruc, company=True) if ruc else False
+        company = requested if requested and len(requested) == 1 and requested.active else False
+        return self._registration_review(event, partner, session, ruc, company)
+
+    def _registration_input(self, event, partner, identity):
+        chat = event.chat_id
+        phone, jid, lid = identity
+        identifiers = {'phone': phone or chat.phone or '',
+                       'jid': jid or (partner.whatsapp_jid if partner else ''),
+                       'lid': lid or chat.lid or '', 'raw_jid': event.address}
+        text = (event.message or '').strip() if event.message_type == 'text' else ''
+        # No aceptar datos de documentos, audios, imágenes ni respuestas de IA.
+        ask_dni = 'Bienvenido a *ANDES SOLUTION COPIERS*.\n\nPara iniciar tu registro, envíanos tu *DNI de 8 dígitos*.'
+        ask_ruc = 'Gracias. Ahora envíanos el *RUC de 11 dígitos* de tu empresa.'
+        ask_email = 'Por último, envíanos tu *correo electrónico*, preferentemente corporativo.\n\nSi no tienes correo, escribe *OMITIR*.'
+        def prompt(name, fallback, session=False):
+            return self._registration_reply(
+                event, self._render_template(name, partner=partner, session=session, fallback=fallback))
+
+        if partner and not self._permissions(partner):
+            event.write({'status': 'ignored'})
+            return {'ok': True, 'route': 'stop'}
+        if partner and partner.whatsapp_registration_state == 'manual_review':
+            return prompt('registration_pending_review',
+                          'Tu solicitud de registro está pendiente de validación.')
+
+        # No crear contactos al recibir un saludo. Primero obtener un DNI.
+        companies = self._ai_authorized_companies(partner) if partner else False
+        has_dni = bool(partner and re.fullmatch(r'[0-9]{8}', self._only_digits(partner.vat or '')))
+        session = self._current_session(partner) if partner else False
+        if session and session.current_flow not in ('none', 'registration'):
+            return self._registration_reply(event, 'Tu registro requiere revisión. No se modificó tu solicitud en curso.')
+        if session and session.current_flow == 'registration' and session.is_conversation_expired():
+            session.reset_conversation(reason='expired')
+        if partner and (partner.whatsapp_human_mode or (session and session.state == 'human')):
+            event.write({'status': 'ignored'})
+            return {'ok': True, 'route': 'stop'}
+
+        if not has_dni and not companies:
+            if not re.fullmatch(r'[0-9]{8}', text) or text == '00000000':
+                if partner and not partner.vat:
+                    partner.write({'whatsapp_registration_state': 'waiting_dni'})
+                return prompt('ask_dni', ask_dni, session)
+            matches = self._registration_document_matches(text)
+            if (partner and partner.vat and self._only_digits(partner.vat) != text) or any(
+                    not partner or rec.id != partner.id for rec in matches):
+                # No vincular un teléfono nuevo con un DNI ajeno o duplicado.
+                if partner:
+                    return self._registration_review(event, partner, session)
+                self._take(chat, False, 'Verificación de identidad pendiente')
+                event.write({'message': '[Mensaje de registro recibido]'})
+                return self._ready(event,
+                    'No pudimos completar la identificación automáticamente. Nuestro equipo deberá verificar el registro.', True)
+
+            Partner = request.env['res.partner'].sudo()
+            vals = {'vat': text, 'whatsapp_registration_state': 'waiting_ruc'}
+            dni_type = self._get_dni_type()
+            if dni_type and 'l10n_latam_identification_type_id' in Partner._fields:
+                vals['l10n_latam_identification_type_id'] = dni_type.id
+            if not partner:
+                vals.update(self._prepare_partner_whatsapp_values(identifiers))
+                vals['name'] = 'DNI %s' % text
+                partner = Partner.create(vals)
+                chat.write({'partner_id': partner.id})
+                # Confirmar nuevamente que el número solo corresponde a este contacto.
+                found, status = self._strict_partner(chat, identity)
+                if status != 'ok' or found != partner:
+                    raise ValueError('registration_identity_conflict')
+                try:
+                    with request.env.cr.savepoint():
+                        self._run_partner_document_autoload(partner)
+                except Exception as exc:
+                    _logger.warning('[SAT-OPENWA-REG] Consulta DNI no completada tipo=%s',
+                                    type(exc).__name__)
+            else:
+                partner.write(vals)
+            session = self._get_or_create_session(partner, identifiers, intent='registration')
+            session.start_flow('registration', 'awaiting_ruc')
+            return prompt('registration_ask_ruc', ask_ruc, session)
+
+        session = self._get_or_create_session(partner, identifiers, intent='registration')
+        if session.current_flow == 'registration' and session.conversation_state == 'awaiting_email':
+            ctx = session.get_context()
+            ruc = ctx.get('registration_requested_ruc') or False
+            if not ruc and not companies:
+                session.start_flow('registration', 'awaiting_ruc')
+                return prompt('registration_ask_ruc', ask_ruc, session)
+            if not partner.email:
+                if text.casefold() == 'omitir':
+                    pass
+                elif (len(text) > 254 or not re.fullmatch(
+                        r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+", text)
+                        or '..' in text or text.startswith('.') or '.@' in text
+                        or len(text.split('@')[0]) > 64):
+                    return prompt('registration_email_invalid', 'El correo no tiene un formato válido. Envíalo nuevamente o escribe OMITIR.', session)
+                elif not self._registration_email_available(partner, text):
+                    return self._registration_reply(event,
+                        'No pudimos asociar ese correo. Ingresa otro correo o escribe OMITIR.')
+                else:
+                    partner.write({'email': text})
+            return self._registration_finish(event, partner, session, ruc)
+
+        # Un contacto previamente asociado a una sola empresa no debe repetir el RUC.
+        if companies and len(companies) == 1:
+            ruc = False
+        else:
+            if not self._registration_valid_ruc(text):
+                partner.write({'whatsapp_registration_state': 'waiting_ruc'})
+                session.start_flow('registration', 'awaiting_ruc')
+                if re.fullmatch(r'[0-9]{11}', text):
+                    return prompt('ruc_error', 'El RUC no es válido. Verifica los 11 dígitos.', session)
+                return prompt('registration_ask_ruc', ask_ruc, session)
+            ruc = text
+
+        if partner.email:
+            return self._registration_finish(event, partner, session, ruc)
+        partner.write({'whatsapp_registration_state': 'waiting_ruc'})
+        session.start_flow('registration', 'awaiting_email',
+                           context={'registration_requested_ruc': ruc})
+        return prompt('registration_ask_email', ask_email, session)
+
     def _begin(self, payload):
         if self._event(payload,'in'):
             return {'ok':True,'route':'stop','code':'duplicate'}
@@ -283,11 +503,16 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         state = profile.get('status')
         event.write({'identity_status':state})
         if state in ('not_found','incomplete','verification_required','no_company'):
-            if partner and (not self._permissions(partner) or not partner.whatsapp_allow_human_transfer):
-                event.write({'status':'ignored'})
-                return {'ok':True,'route':'stop'}
-            self._take(chat,partner,'Verificación de identidad pendiente')
-            return self._ready(event,'Hola. Necesitamos verificar tu registro con nuestro equipo antes de consultar información o registrar solicitudes. Tu conversación quedó en revisión. Por seguridad, no envíes documentos de identidad ni contraseñas por aquí.',True)
+            # Registro independiente del agente. No habilita consultas ni tickets.
+            try:
+                with request.env.cr.savepoint():
+                    return self._registration_input(event, partner, identity)
+            except Exception as exc:
+                _logger.warning('[SAT-OPENWA-REG] Registro no completado event=%s tipo=%s',
+                                event.id, type(exc).__name__)
+                event.invalidate_recordset()
+                return self._registration_reply(event,
+                    'No pudimos procesar este paso del registro. Inténtalo nuevamente.')
         if state != 'registered' or not partner or not self._permissions(partner):
             event.write({'status':'ignored'})
             return {'ok':True,'route':'stop','code':state}
@@ -587,6 +812,14 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         partner,state=self._strict_partner(chat,(chat.phone or '',chat.phone+'@c.us' if chat.phone else '',chat.lid or ''))
         if event.ack_human:
             allowed=(state=='not_found' and not chat.partner_id and chat.anonymous_human and bool(chat.phone)) or (state=='ok' and partner==chat.partner_id and self._permissions(partner) and partner.whatsapp_human_mode and not partner.whatsapp_human_by_id)
+        elif event.identity_status == 'registration_reply':
+            # Excepción limitada a respuestas deterministas de registro.
+            # La identidad se vuelve a validar antes de cada envío.
+            allowed = bool(not chat.anonymous_human and (
+                (state == 'not_found' and not chat.partner_id and bool(chat.phone))
+                or (state == 'ok' and partner and partner == chat.partner_id
+                    and self._permissions(partner) and not partner.whatsapp_human_mode)
+            ))
         else:
             allowed=bool(self._validate_event(event))
         Event=request.env['sat.openwa.event'].sudo()

@@ -24,6 +24,48 @@ Envíanos el *RUC de 11 dígitos* de la empresa que deseas consultar.
 </field>
             <field name="active">True</field>
         </record>
+        <record id="whatsapp_template_registration_ask_ruc" model="whatsapp.template">
+            <field name="name">registration_ask_ruc</field>
+            <field name="title">Solicitar RUC durante el registro OpenWA</field>
+            <field name="category">registration</field>
+            <field name="body">
+Gracias. Ahora envíanos el *RUC de 11 dígitos* de la empresa con la que deseas realizar la atención.
+</field>
+            <field name="active">True</field>
+        </record>
+        <record id="whatsapp_template_registration_ask_email" model="whatsapp.template">
+            <field name="name">registration_ask_email</field>
+            <field name="title">Solicitar correo electrónico</field>
+            <field name="category">registration</field>
+            <field name="body">
+*Correo electrónico*
+
+Por último, envíanos tu correo electrónico, preferentemente corporativo.
+
+Si no tienes correo, escribe *OMITIR*.
+</field>
+            <field name="active">True</field>
+        </record>
+        <record id="whatsapp_template_registration_email_invalid" model="whatsapp.template">
+            <field name="name">registration_email_invalid</field>
+            <field name="title">Correo electrónico inválido</field>
+            <field name="category">registration</field>
+            <field name="body">
+El correo electrónico no tiene un formato válido. Envíalo nuevamente o escribe *OMITIR*.
+</field>
+            <field name="active">True</field>
+        </record>
+        <record id="whatsapp_template_registration_pending_review" model="whatsapp.template">
+            <field name="name">registration_pending_review</field>
+            <field name="title">Registro pendiente de validación</field>
+            <field name="category">registration</field>
+            <field name="body">
+*Solicitud de registro recibida*
+
+Necesitamos validar tu vinculación con la empresa antes de habilitar los servicios. Nuestro equipo revisará tu solicitud.
+</field>
+            <field name="active">True</field>
+        </record>
         <record id="whatsapp_template_dni_error" model="whatsapp.template">
             <field name="name">dni_error</field>
             <field name="title">Error validando DNI</field>
@@ -250,11 +292,11 @@ Elige una opción o cuéntanos qué necesitas.
 
 Puedes solicitar tóner por este chat o contactar a nuestro equipo:
 
-*Jennifer Allpes*
+*MILEYDI VERA*
 51999332772
-alquiler@andescopiers.com.pe
+comercial@andescopiers.com.pe
 
-*Lizeth Acuña*
+*TRIANA CERRATE*
 51981597727
 comercial01@andescopiers.com.pe
 </field>
@@ -269,11 +311,11 @@ comercial01@andescopiers.com.pe
 
 Para consultas comerciales, contacta a nuestro equipo:
 
-*Jennifer Allpes*
+*MILEYDI VERA*
 51999332772
-alquiler@andescopiers.com.pe
+comercial@andescopiers.com.pe
 
-*Lizeth Acuña*
+*TRIANA CERRATE*
 51981597727
 comercial01@andescopiers.com.pe
 </field>
@@ -288,11 +330,11 @@ comercial01@andescopiers.com.pe
 
 Para consultas sobre facturas, pagos, guías o cobranzas, contacta a nuestro equipo:
 
-*Jennifer Allpes*
+*MILEYDI VERA*
 51999332772
-alquiler@andescopiers.com.pe
+comercial@andescopiers.com.pe
 
-*Lizeth Acuña*
+*TRIANA CERRATE*
 51981597727
 comercial01@andescopiers.com.pe
 </field>
