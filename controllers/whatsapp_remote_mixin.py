@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 
 import logging
+import re
+import unicodedata
+from urllib.parse import urlsplit
 
 from odoo.http import request
 
@@ -9,20 +12,11 @@ _logger = logging.getLogger(__name__)
 
 
 class WhatsAppRemoteMixin:
-    """
-    Flujo conversacional para asistencia remota mediante AnyDesk.
+    """Asistencia remota RustDesk, con el estado histórico de sesión.
 
-    Se conserva la lógica funcional corregida:
-    - solicitar código AnyDesk;
-    - aceptar código numérico de 6 a 12 dígitos;
-    - aceptar imagen/documento cuando el cliente envía el código como media;
-    - solicitar descripción del problema;
-    - crear handoff con create_remote_support_handoff();
-    - activar modo humano únicamente cuando existe atención disponible.
-
-    La asistencia remota requiere disponibilidad de un técnico, por lo que
-    este mixin incorpora una validación defensiva de horario además de la
-    validación central realizada en whatsapp_process_mixin.py.
+    La recepción de imágenes analizadas requiere que el controlador OpenWA
+    entregue datos verificados en el contexto interno de la petición.
+    No guarda contraseñas completas en el contexto ni en el handoff.
     """
 
     # ==========================================================
@@ -123,9 +117,7 @@ class WhatsAppRemoteMixin:
             },
             fallback=(
                 "💻 *Asistencia remota*\n\n"
-                "La asistencia remota requiere la disponibilidad "
-                "de uno de nuestros técnicos y en este momento no "
-                "se encuentra disponible.\n\n"
+                "En este momento no contamos con asistencia remota.\n\n"
                 "Puedes registrar un *servicio técnico* para que "
                 "nuestro equipo continúe la atención al retomar "
                 "el horario correspondiente.\n\n"
@@ -133,521 +125,326 @@ class WhatsAppRemoteMixin:
             ),
         )
 
+
     # ==========================================================
-    # Handoff remoto
+    # RustDesk: configuración, mensajes y extracción conservadora
+    # ==========================================================
+    def _remote_download_url(self):
+        value = (request.env["ir.config_parameter"].sudo().get_param(
+            "sat.whatsapp_rustdesk_download_url", ""
+        ) or "").strip()
+        try:
+            parts = urlsplit(value)
+            if (parts.scheme == "https" and parts.hostname and
+                    not parts.username and not parts.password and
+                    not any(ch.isspace() for ch in value)):
+                return value
+        except ValueError:
+            pass
+        return False
+
+    def _remote_prompt(self):
+        return (
+            "💻 *Asistencia remota*\n\n"
+            "Utilizamos *RustDesk*. Envíanos una foto o captura donde se vean "
+            "tu ID y contraseña temporal, o escríbelos por este chat.\n\n"
+            "También puedes autorizar la conexión desde RustDesk cuando el técnico te lo indique. "
+            "Si no tienes el programa, avísanos.\n\n"
+            "↩️ *ATRÁS* | 🏠 *MENU* | ❌ *CANCELAR*"
+        )
+
+    def _remote_download_reply(self):
+        url = self._remote_download_url()
+        if not url:
+            return (
+                "📥 *Descarga de RustDesk*\n\n"
+                "El enlace de descarga todavía no está disponible en este canal. "
+                "Solicita a tu área de Sistemas que habilite RustDesk en tu computadora. "
+                "Cuando esté disponible, envíanos tus datos de conexión."
+            )
+        return (
+            "📥 *Descarga de RustDesk*\n\n%s\n\n"
+            "Abre el programa y envíanos una captura de pantalla o tus datos de conexión. "
+            "Si tu empresa restringe la instalación o ejecución, solicita apoyo a tu área de Sistemas."
+        ) % url
+
+    def _remote_permission_reply(self):
+        return (
+            "🔒 *Permisos de instalación*\n\n"
+            "Si tu computadora tiene restricciones para instalar o ejecutar RustDesk, "
+            "solicita el apoyo del área de Sistemas de tu empresa. "
+            "Nuestro equipo no puede modificar esos permisos.\n\n"
+            "Cuando tengas RustDesk disponible, envíanos tus datos de conexión."
+        )
+
+    def _remote_normalize(self, text):
+        return "".join(c for c in unicodedata.normalize("NFKD", (text or "").lower())
+                       if not unicodedata.combining(c)).strip()
+
+    def _remote_help_action(self, text):
+        text = self._remote_normalize(text)
+        if re.search(r"\b(?:permisos?|administrador|restriccion(?:es)?|bloquead[oa]|politicas? de seguridad)\b", text) or re.search(
+            r"\b(?:no puedo|no me deja|no me permite|no se puede|no logro)\b.{0,70}\b(?:instalar|ejecutar|abrir|descargar)\w*\b", text
+        ) or re.search(r"\b(?:no (?:me )?abre|no (?:me )?funciona|error (?:al|de) instalacion)\b", text):
+            return "permissions"
+        if re.search(r"\b(?:no tengo|no contamos con|no lo tengo|no esta instalado|no lo he instalado|no tengo instalado|donde (?:lo )?descargo|como (?:lo )?descargo|link|enlace|descarga|descargar|como (?:lo )?instalo|como instalar)\b", text):
+            return "download"
+        if re.search(r"\b(?:ya (?:lo )?instale|ya (?:lo )?tengo|ya me instalaron|ya esta instalado|ya lo abri)\b", text):
+            return "ready"
+        if re.search(r"\b(?:ya (?:te |les )?(?:envie|mande) (?:la |una )?(?:foto|imagen|captura)|recibiste (?:la |mi )?(?:foto|imagen|captura))\b", text):
+            return "check_photo"
+        if re.search(r"\banydesk\b", text):
+            return "download"
+        return False
+
+    def _remote_valid_id(self, value):
+        if not isinstance(value, str):
+            return False
+        value = re.sub(r"[ \t-]", "", value.strip())
+        return value if re.fullmatch(r"[0-9]{6,12}", value) else False
+
+    def _remote_valid_password(self, value):
+        # No imponer que la contraseña temporal sea exclusivamente numérica.
+        if not isinstance(value, str):
+            return False
+        value = value.strip()
+        return value if (4 <= len(value) <= 64 and
+                         all(c.isprintable() and not c.isspace() for c in value)) else False
+
+    def _remote_password_mask(self, value):
+        return "•" * max(4, min(12, len(value) - 2)) + value[-2:]
+
+    def _remote_extract_text(self, text, context):
+        text = (text or "").strip()
+        result = {}
+        id_match = re.search(r"\b(?:id(?:\s+(?:de\s+)?rustdesk)?|identificador)\s*[:=]?\s*([0-9][0-9 \t-]{4,30}[0-9])\b", text, re.I)
+        password_match = re.search(r"\b(?:contrase(?:ñ|n)a(?:\s+temporal)?|password|clave(?:\s+temporal)?)\s*[:=]?\s*([^\s,;]+)", text, re.I)
+        if id_match:
+            result["id"] = self._remote_valid_id(id_match.group(1))
+        if password_match:
+            password = self._remote_valid_password(password_match.group(1))
+            if password:
+                result["password_mask"] = self._remote_password_mask(password)
+        if not id_match and not password_match:
+            if not context.get("rustdesk_id"):
+                result["id"] = self._remote_valid_id(text)
+            elif not context.get("rustdesk_password_mask"):
+                # Un texto normal no se debe interpretar como contraseña.
+                if re.fullmatch(r"[0-9]{4,64}", text) or (
+                    re.fullmatch(r"[^\s]{4,64}", text) and
+                    re.search(r"[0-9]", text) and re.search(r"[A-Za-z]", text)
+                ):
+                    password = self._remote_valid_password(text)
+                    if password:
+                        result["password_mask"] = self._remote_password_mask(password)
+        if re.search(r"\b(?:autorizare|aceptare|confirmare) (?:la )?conexion\b", self._remote_normalize(text)):
+            result["manual_authorization"] = True
+        return {k: v for k, v in result.items() if v}
+
+    def _remote_extract_verified_image(self, payload):
+        # Contrato INTERNO pendiente de integrar en el gateway OpenWA:
+        # sat_openwa_rustdesk_analysis = {is_rustdesk: True, id: str,
+        # password: str|None, readable: True}. Nunca confiar en un campo
+        # de extracción enviado directamente por el cliente.
+        env_context = request.env.context
+        if not env_context.get("sat_openwa_conversation"):
+            return {}
+        data = env_context.get("sat_openwa_rustdesk_analysis")
+        if not isinstance(data, dict) or data.get("is_rustdesk") is not True or data.get("readable") is not True:
+            return {}
+        result = {}
+        identifier = self._remote_valid_id(data.get("id"))
+        password = self._remote_valid_password(data.get("password"))
+        if identifier:
+            result["id"] = identifier
+        if password:
+            result["password_mask"] = self._remote_password_mask(password)
+        return result
+
+    def _remote_existing_media(self, partner, session, payload):
+        # El motor ya registró el mensaje y su media. Reutilizar ese registro.
+        external_id = payload.get("external_message_id")
+        if not external_id:
+            return False
+        message = request.env["whatsapp.message"].sudo().search([
+            ("external_message_id", "=", external_id),
+            ("session_id", "=", session.id),
+            ("partner_id", "=", partner.id),
+            ("direction", "=", "in"),
+        ], limit=1)
+        if not message:
+            return False
+        return request.env["whatsapp.media"].sudo().search([
+            ("message_id", "=", message.id),
+            ("session_id", "=", session.id),
+            ("partner_id", "=", partner.id),
+            ("media_type", "=", "image"),
+        ], limit=1)
+
+    # ==========================================================
+    # Handoff: conservar API histórica y no utilizar el campo AnyDesk
     # ==========================================================
     def _create_remote_support_handoff_safe(
-        self,
-        partner,
-        session,
-        anydesk_code=False,
-        initial_message=False,
-        media=False,
-        context=None,
+        self, partner, session, anydesk_code=False, initial_message=False,
+        media=False, context=None,
     ):
-        """
-        Crea el handoff remoto usando exclusivamente el helper correcto:
-        create_remote_support_handoff().
-
-        No activa modo humano si no existe atención disponible.
-        """
         context = context if isinstance(context, dict) else {}
         business_status = self._remote_business_status_safe()
-        realtime_available = self._remote_is_available(
-            business_status
-        )
-
-        handoff = False
-
+        realtime_available = self._remote_is_available(business_status)
+        if not realtime_available:
+            return False, False, business_status
+        if not partner.whatsapp_allow_human_transfer:
+            return False, False, business_status
         try:
-            handoff = (
-                request.env["whatsapp.handoff"]
-                .sudo()
-                .create_remote_support_handoff(
-                    partner,
-                    session=session,
-                    anydesk_code=(
-                        anydesk_code
-                        or False
-                    ),
-                    initial_message=(
-                        initial_message
-                        or ""
-                    ),
-                    media=(
-                        media
-                        if media
-                        else False
-                    ),
+            # Una derivación incompleta no debe activar modo humano.
+            with request.env.cr.savepoint():
+                handoff = request.env["whatsapp.handoff"].sudo().create_remote_support_handoff(
+                    partner, session=session, anydesk_code=False,
+                    initial_message=initial_message or "Solicitud de asistencia remota RustDesk.",
+                    media=media or False,
                     context={
-                        "reason": (
-                            context.get("reason")
-                            or "Solicitud de soporte remoto."
-                        ),
-                        "flow_context": (
-                            context.get("flow_context")
-                            if isinstance(
-                                context.get("flow_context"),
-                                dict,
-                            )
-                            else context
-                        ),
-                        "business_status": business_status,
-                        "pending_until_business_hours": (
-                            not realtime_available
-                        ),
-                    },
-                )
-            )
-
-            _logger.info(
-                "[WA-REMOTE] Handoff remoto creado | "
-                "handoff_id=%s partner_id=%s session_id=%s "
-                "anydesk=%s media_id=%s realtime_available=%s",
-                handoff.id if handoff else False,
-                partner.id if partner else False,
-                session.id if session else False,
-                anydesk_code or False,
-                media.id if media else False,
-                realtime_available,
-            )
-
-        except Exception:
-            _logger.exception(
-                "[WA-REMOTE] Error creando handoff remoto | "
-                "partner_id=%s session_id=%s anydesk=%s",
-                partner.id if partner else False,
-                session.id if session else False,
-                anydesk_code or False,
-            )
-
-        if realtime_available:
-            try:
-                partner.whatsapp_enable_human_mode_api(
-                    taken_by_name="Bot WhatsApp"
-                )
-                session.action_set_human()
-
-                _logger.info(
-                    "[WA-REMOTE] Modo humano activado | "
-                    "partner_id=%s session_id=%s handoff_id=%s",
-                    partner.id if partner else False,
-                    session.id if session else False,
-                    handoff.id if handoff else False,
-                )
-
-            except Exception:
-                _logger.exception(
-                    "[WA-REMOTE] Error activando modo humano | "
-                    "partner_id=%s session_id=%s",
-                    partner.id if partner else False,
-                    session.id if session else False,
-                )
-
-            return handoff, True, business_status
-
-        try:
-            if session and session.current_flow != "none":
-                session.reset_conversation(
-                    reason="remote_pending_after_hours"
-                )
-        except Exception:
-            _logger.exception(
-                "[WA-REMOTE] Error cerrando flujo remoto "
-                "fuera de horario | session_id=%s",
-                session.id if session else False,
-            )
-
-        return handoff, False, business_status
-
-    # ==========================================================
-    # Flujo remoto / AnyDesk: iniciar
-    # ==========================================================
-    def _start_remote_flow(
-        self,
-        partner,
-        session,
-        identifiers,
-        payload=False,
-    ):
-        """
-        Inicia asistencia remota únicamente si existe atención disponible.
-
-        whatsapp_process_mixin.py ya realiza esta validación antes de llamar
-        a este método. La validación aquí es defensiva para evitar que una
-        llamada directa o futura reutilización salte la política de horario.
-        """
-        business_status = self._remote_business_status_safe()
-
-        if not self._remote_is_available(
-            business_status
-        ):
-            _logger.info(
-                "[WA-REMOTE] Inicio bloqueado por horario | "
-                "partner_id=%s session_id=%s reason=%s",
-                partner.id if partner else False,
-                session.id if session else False,
-                business_status.get("reason") or False,
-            )
-
-            try:
-                if session and session.current_flow != "none":
-                    session.reset_conversation(
-                        reason="remote_unavailable_at_start"
-                    )
-            except Exception:
-                pass
-
-            return self._remote_unavailable_reply(
-                partner=partner,
-                session=session,
-                business_status=business_status,
-            )
-
-        session.start_flow(
-            "remote",
-            "awaiting_anydesk_code",
-            context={
-                "intent": "remote_service",
-                "initial_message": (
-                    (payload or {}).get("message")
-                    or (payload or {}).get("text")
-                    or ""
-                ),
-            },
-        )
-
-        _logger.info(
-            "[WA-REMOTE] Flujo iniciado | "
-            "partner_id=%s session_id=%s state=awaiting_anydesk_code",
-            partner.id if partner else False,
-            session.id if session else False,
-        )
-
-        return self._render_template(
-            "ask_anydesk_code",
-            partner=partner,
-            session=session,
-            fallback=(
-                "💻 *Asistencia remota · Paso 1*\n\n"
-                "Para continuar, envíanos el *código AnyDesk* "
-                "del equipo o computadora que deseas que revisemos.\n\n"
-                "El código debe contener entre *6 y 12 dígitos*.\n\n"
-                "%s"
-            ) % self._remote_navigation_footer(
-                include_back=True
-            ),
-        )
-
-    # ==========================================================
-    # Flujo remoto / AnyDesk: continuación
-    # ==========================================================
-    def _continue_remote_flow(
-        self,
-        partner,
-        session,
-        identifiers,
-        text,
-        payload=False,
-    ):
-        """
-        Continúa el flujo remoto.
-
-        Estados:
-        - awaiting_anydesk_code
-        - awaiting_remote_problem
-        """
-        context = session.get_context()
-        context = (
-            context
-            if isinstance(context, dict)
-            else {}
-        )
-
-        text_clean = (
-            text
-            or ""
-        ).strip()
-
-        state = session.conversation_state
-
-        _logger.info(
-            "[WA-REMOTE] Continuando flujo | "
-            "partner_id=%s session_id=%s state=%s text=%r "
-            "context_keys=%s",
-            partner.id if partner else False,
-            session.id if session else False,
-            state,
-            text_clean[:200],
-            list(context.keys()),
-        )
-
-        # ------------------------------------------------------
-        # Validación defensiva de horario
-        # ------------------------------------------------------
-        business_status = self._remote_business_status_safe()
-
-        if not self._remote_is_available(
-            business_status
-        ):
-            _logger.info(
-                "[WA-REMOTE] Continuación bloqueada por horario | "
-                "partner_id=%s session_id=%s state=%s reason=%s",
-                partner.id if partner else False,
-                session.id if session else False,
-                state,
-                business_status.get("reason") or False,
-            )
-
-            try:
-                session.reset_conversation(
-                    reason="remote_unavailable_during_flow"
-                )
-            except Exception:
-                _logger.exception(
-                    "[WA-REMOTE] No se pudo cerrar flujo bloqueado | "
-                    "session_id=%s",
-                    session.id if session else False,
-                )
-
-            return self._remote_unavailable_reply(
-                partner=partner,
-                session=session,
-                business_status=business_status,
-            )
-
-        # ======================================================
-        # PASO 1: CÓDIGO ANYDESK
-        # ======================================================
-        if state == "awaiting_anydesk_code":
-            media = False
-
-            # --------------------------------------------------
-            # Cliente envía imagen/documento con el código
-            # --------------------------------------------------
-            if payload and (
-                payload.get("media_url")
-                or payload.get("url")
-                or payload.get("media_id")
-                or payload.get("external_media_id")
-            ):
-                media = self._create_media_from_payload(
-                    session=session,
-                    partner=partner,
-                    message=False,
-                    payload=payload or {},
-                )
-
-                if media:
-                    try:
-                        media.mark_for_human_review(
-                            reason=(
-                                "Imagen/documento enviado "
-                                "como código AnyDesk."
-                            )
-                        )
-                    except Exception:
-                        _logger.exception(
-                            "[WA-REMOTE] No se pudo marcar media | "
-                            "media_id=%s",
-                            media.id,
-                        )
-
-                    handoff, human_active, business_status = (
-                        self._create_remote_support_handoff_safe(
-                            partner=partner,
-                            session=session,
-                            anydesk_code=False,
-                            initial_message=(
-                                text_clean
-                                or (
-                                    "Cliente envió imagen/documento "
-                                    "con AnyDesk."
-                                )
-                            ),
-                            media=media,
-                            context={
-                                "reason": (
-                                    "Cliente envió media "
-                                    "para código AnyDesk."
-                                ),
-                                "flow_context": context,
-                            },
-                        )
-                    )
-
-                    if human_active:
-                        return (
-                            "✅ *Información recibida*\n\n"
-                            "Recibí la imagen o documento con los datos "
-                            "de AnyDesk y la solicitud fue derivada a "
-                            "nuestro equipo técnico.\n\n"
-                            "Por favor mantén AnyDesk disponible y "
-                            "permanece atento(a) a este chat."
-                        )
-
-                    return self._remote_unavailable_reply(
-                        partner=partner,
-                        session=session,
-                        business_status=business_status,
-                    )
-
-            # --------------------------------------------------
-            # Código escrito por texto
-            # --------------------------------------------------
-            if not self._looks_like_anydesk(
-                text_clean
-            ):
-                _logger.info(
-                    "[WA-REMOTE] Código AnyDesk inválido | "
-                    "partner_id=%s session_id=%s value=%r",
-                    partner.id if partner else False,
-                    session.id if session else False,
-                    text_clean,
-                )
-
-                return (
-                    "⚠️ *Código AnyDesk no válido*\n\n"
-                    "Envía únicamente los números del código AnyDesk. "
-                    "Debe contener entre *6 y 12 dígitos*.\n\n"
-                    "Ejemplo: *123456789*\n\n"
-                    "%s"
-                ) % self._remote_navigation_footer(
-                    include_back=True
-                )
-
-            anydesk_code = self._only_digits(
-                text_clean
-            )
-
-            session.advance_state(
-                "awaiting_remote_problem",
-                {
-                    "anydesk_code": (
-                        anydesk_code
-                    ),
-                },
-            )
-
-            _logger.info(
-                "[WA-REMOTE] Código AnyDesk aceptado | "
-                "partner_id=%s session_id=%s anydesk=%s "
-                "next_state=awaiting_remote_problem",
-                partner.id if partner else False,
-                session.id if session else False,
-                anydesk_code,
-            )
-
-            return (
-                "✅ *Código AnyDesk recibido*\n"
-                "*%s*\n\n"
-                "💻 *Asistencia remota · Paso 2*\n\n"
-                "Describe brevemente el problema que deseas que "
-                "revise nuestro técnico.\n\n"
-                "Ejemplos:\n"
-                "• No puedo imprimir.\n"
-                "• El escáner no envía al correo.\n"
-                "• La impresora no aparece en mi computadora.\n\n"
-                "%s"
-            ) % (
-                anydesk_code,
-                self._remote_navigation_footer(
-                    include_back=True
-                ),
-            )
-
-        # ======================================================
-        # PASO 2: DESCRIPCIÓN DEL PROBLEMA
-        # ======================================================
-        if state == "awaiting_remote_problem":
-            if len(text_clean) < 3:
-                return (
-                    "⚠️ *Necesito un poco más de información*\n\n"
-                    "Describe brevemente el inconveniente para que "
-                    "el técnico pueda identificar qué debe revisar.\n\n"
-                    "%s"
-                ) % self._remote_navigation_footer(
-                    include_back=True
-                )
-
-            context = session.update_context({
-                "remote_problem": text_clean,
-            })
-
-            anydesk_code = (
-                context.get("anydesk_code")
-                or ""
-            )
-
-            handoff, human_active, business_status = (
-                self._create_remote_support_handoff_safe(
-                    partner=partner,
-                    session=session,
-                    anydesk_code=anydesk_code,
-                    initial_message=text_clean,
-                    context={
-                        "reason": (
-                            "Solicitud de soporte remoto."
-                        ),
+                        "reason": "Solicitud de asistencia remota RustDesk.",
+                        "remote_provider": "rustdesk",
                         "flow_context": context,
+                        "business_status": business_status,
+                        "pending_until_business_hours": False,
                     },
                 )
-            )
+                if not handoff:
+                    raise RuntimeError("Handoff remoto no creado")
+                partner.whatsapp_enable_human_mode_api(taken_by_name="Bot WhatsApp")
+                session.action_set_human()
+                if not partner.whatsapp_human_mode or session.state != "human":
+                    raise RuntimeError("Modo humano no activado")
+        except Exception:
+            # No escribir credenciales ni capturas en logs de este mixin.
+            _logger.error("[WA-REMOTE] No se completó la derivación | partner=%s session=%s",
+                          partner.id, session.id)
+            return False, False, business_status
+        _logger.info("[WA-REMOTE] Derivación RustDesk registrada | handoff=%s session=%s",
+                     handoff.id, session.id)
+        return handoff, True, business_status
 
-            _logger.info(
-                "[WA-REMOTE] Solicitud remota procesada | "
-                "partner_id=%s session_id=%s handoff_id=%s "
-                "anydesk=%s human_active=%s problem=%r",
-                partner.id if partner else False,
-                session.id if session else False,
-                handoff.id if handoff else False,
-                anydesk_code,
-                human_active,
-                text_clean[:250],
-            )
+    # ==========================================================
+    # Flujo remoto: iniciar y continuar
+    # ==========================================================
+    def _start_remote_flow(self, partner, session, identifiers, payload=False):
+        business_status = self._remote_business_status_safe()
+        if not self._remote_is_available(business_status):
+            if session and session.current_flow == "remote":
+                session.reset_conversation(reason="remote_unavailable_at_start")
+            return self._remote_unavailable_reply(partner, session, business_status)
+        if not partner.whatsapp_allow_human_transfer:
+            return "Tu contacto no tiene habilitada la asistencia remota."
+        # Se conserva el nombre interno para compatibilidad con la Selection
+        # actual de whatsapp.session. Se renombrará con la migración completa.
+        session.start_flow("remote", "awaiting_anydesk_code", context={
+            "intent": "remote_service", "remote_provider": "rustdesk",
+        })
+        payload = payload or {}
+        text = payload.get("message") or payload.get("text") or ""
+        if self._remote_help_action(text) or self._remote_extract_text(text, {}):
+            return self._continue_remote_flow(partner, session, identifiers, text, payload)
+        return self._remote_prompt()
 
-            if not human_active:
-                return self._remote_unavailable_reply(
-                    partner=partner,
-                    session=session,
-                    business_status=business_status,
-                )
-
-            return self._render_template(
-                "remote_handoff_created",
-                partner=partner,
-                session=session,
-                extra={
-                    "anydesk_code": anydesk_code,
-                    "remote_problem": text_clean,
-                },
-                fallback=(
-                    "✅ *Solicitud de asistencia remota registrada*\n\n"
-                    "Código AnyDesk: *%s*\n"
-                    "Problema reportado: %s\n\n"
-                    "La solicitud fue derivada a nuestro equipo técnico. "
-                    "Por favor mantén AnyDesk disponible y permanece "
-                    "atento(a) a este chat."
-                ) % (
-                    anydesk_code,
-                    text_clean,
-                ),
-            )
-
-        # ======================================================
-        # Estado desconocido
-        # ======================================================
-        _logger.warning(
-            "[WA-REMOTE] Estado no reconocido | "
-            "partner_id=%s session_id=%s state=%s",
-            partner.id if partner else False,
-            session.id if session else False,
-            state,
+    def _continue_remote_flow(self, partner, session, identifiers, text, payload=False):
+        payload = payload or {}
+        text = (text or "").strip()
+        context = session.get_context()
+        context = context if isinstance(context, dict) else {}
+        business_status = self._remote_business_status_safe()
+        if not self._remote_is_available(business_status):
+            session.reset_conversation(reason="remote_unavailable_during_flow")
+            return self._remote_unavailable_reply(partner, session, business_status)
+        if not partner.whatsapp_allow_human_transfer:
+            session.reset_conversation(reason="remote_not_authorized")
+            return "Tu contacto no tiene habilitada la asistencia remota."
+        if context.get("remote_provider") != "rustdesk" or session.conversation_state != "awaiting_anydesk_code":
+            # Las sesiones antiguas no deben tratar un código AnyDesk como ID RustDesk.
+            session.start_flow("remote", "awaiting_anydesk_code", context={
+                "intent": "remote_service", "remote_provider": "rustdesk",
+            })
+            context = session.get_context()
+            return self._remote_prompt()
+        media_type = payload.get("media_type") or payload.get("message_type") or "text"
+        if media_type == "image":
+            media = self._remote_existing_media(partner, session, payload)
+            if not media or not media.attachment_id or not media.attachment_id.datas:
+                return "📷 No pude recuperar la imagen. Envíala nuevamente o escribe tus datos de RustDesk."
+            data = self._remote_extract_verified_image(payload)
+            if not data:
+                session.update_context({"rustdesk_photo_received": True})
+                return "📷 Recibí tu imagen, pero no pude verificar los datos de RustDesk. Envía una captura legible o escríbelos."
+            context = session.update_context({"rustdesk_photo_received": True,
+                                              "rustdesk_media_id": media.id})
+        elif media_type != "text":
+            return "Para la asistencia remota, envía una captura de RustDesk o escribe el ID y la contraseña temporal."
+        else:
+            action = self._remote_help_action(text)
+            if action == "permissions":
+                return self._remote_permission_reply()
+            if action == "download":
+                return self._remote_download_reply()
+            if action == "ready":
+                return self._remote_prompt()
+            if action == "check_photo":
+                if context.get("rustdesk_photo_received"):
+                    return "📷 Sí, recibí una imagen. " + self._remote_missing_reply(context)
+                return "Todavía no tengo una imagen registrada en esta solicitud. Envíala nuevamente o escribe tus datos."
+            data = self._remote_extract_text(text, context)
+        updates = {}
+        if data.get("id"):
+            if context.get("rustdesk_id") and context["rustdesk_id"] != data["id"]:
+                updates.update(rustdesk_password_mask=False, rustdesk_manual_authorization=False,
+                               rustdesk_password_message_id=False)
+            updates["rustdesk_id"] = data["id"]
+        if data.get("password_mask"):
+            updates["rustdesk_password_mask"] = data["password_mask"]
+            updates["rustdesk_password_message_id"] = payload.get("external_message_id") or False
+        if data.get("manual_authorization"):
+            updates["rustdesk_manual_authorization"] = True
+        if updates:
+            context = session.update_context(updates)
+        if not context.get("rustdesk_id") or not (context.get("rustdesk_password_mask") or context.get("rustdesk_manual_authorization")):
+            return self._remote_missing_reply(context)
+        # El técnico consulta el mensaje/captura original de WhatsApp cuando
+        # se utiliza una contraseña temporal. No copiar el secreto al handoff.
+        safe_context = {key: context[key] for key in (
+            "remote_provider", "rustdesk_id", "rustdesk_password_mask",
+            "rustdesk_manual_authorization", "rustdesk_password_message_id",
+            "rustdesk_media_id",
+        ) if context.get(key)}
+        media = False
+        if safe_context.get("rustdesk_media_id"):
+            media = request.env["whatsapp.media"].sudo().search([
+                ("id", "=", safe_context["rustdesk_media_id"]),
+                ("session_id", "=", session.id), ("partner_id", "=", partner.id),
+                ("media_type", "=", "image"),
+            ], limit=1)
+        handoff, active, status = self._create_remote_support_handoff_safe(
+            partner, session, media=media, context=safe_context,
+            initial_message="Asistencia remota RustDesk | ID: %s" % context["rustdesk_id"],
         )
+        if not handoff or not active:
+            if not self._remote_is_available(status):
+                return self._remote_unavailable_reply(partner, session, status)
+            return "No pude completar la derivación en este momento. Tus datos siguen en la solicitud; intenta nuevamente."
+        lines = ["✅ *Datos de acceso recibidos*", "", "💻 RustDesk",
+                 "🔢 ID: *%s*" % context["rustdesk_id"]]
+        if context.get("rustdesk_password_mask"):
+            lines.append("🔑 Contraseña temporal: *%s*" % context["rustdesk_password_mask"])
+        else:
+            lines.append("🔑 Autorización manual de conexión")
+        lines.extend(["", "Un técnico se pondrá en contacto contigo por este mismo chat.", "",
+                      "Mientras tanto, indícanos qué configuración o inconveniente necesitas resolver.",
+                      "Por favor, mantén RustDesk abierto."])
+        return "\n".join(lines)
 
-        return (
-            "⚠️ No pude determinar en qué paso de la asistencia "
-            "remota te encuentras.\n\n"
-            "Escribe *MENU* para volver al menú principal e iniciar "
-            "nuevamente la solicitud."
-        )
+    def _remote_missing_reply(self, context):
+        if context.get("rustdesk_id"):
+            return ("✅ ID recibido: *%s*.\n\n"
+                    "Envíanos la contraseña temporal o indica que autorizarás la conexión manualmente "
+                    "(por ejemplo: *Autorizaré la conexión*).") % context["rustdesk_id"]
+        if context.get("rustdesk_password_mask") or context.get("rustdesk_manual_authorization"):
+            return "✅ Recibí tu información. Solo falta el *ID de RustDesk*."
+        return self._remote_prompt()

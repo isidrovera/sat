@@ -490,12 +490,9 @@ class WhatsAppProcessMixin:
                 session=session,
                 extra=extra,
                 fallback=(
-                    "💻 *Asistencia remota*\n\n"
-                    "En este momento la asistencia remota no se encuentra "
-                    "disponible. Puedes registrar un servicio técnico y "
-                    "nuestro equipo continuará la atención al retomar el "
-                    "horario correspondiente.\n\n"
-                    "Escribe *MENU* para volver al menú principal."
+                    "*Asistencia remota*\n\n"
+                    "No estamos disponibles en este momento. Puedes registrar "
+                    "un servicio técnico para nuestro próximo horario de atención."
                 ),
             )
 
@@ -505,12 +502,9 @@ class WhatsAppProcessMixin:
             session=session,
             extra=extra,
             fallback=(
-                "👨‍💼 *Atención directa con un técnico*\n\n"
-                "En este momento la atención directa con nuestro equipo "
-                "técnico no se encuentra disponible. Puedes registrar una "
-                "solicitud de tóner o servicio técnico para ser atendida "
-                "al retomar el horario correspondiente.\n\n"
-                "Escribe *MENU* para volver al menú principal."
+                "*Atención técnica*\n\n"
+                "No estamos disponibles en este momento. Puedes registrar "
+                "una solicitud de tóner o servicio técnico."
             ),
         )
 
@@ -591,7 +585,7 @@ class WhatsAppProcessMixin:
             emitted.get("outbox_id"),
         )
 
-        self._safe_log_api(
+        self._process_log_api_private(
             endpoint,
             payload,
             response,
@@ -606,6 +600,33 @@ class WhatsAppProcessMixin:
     # ==========================================================
     # Proceso principal
     # ==========================================================
+    def _process_log_api_private(
+        self, endpoint, payload, response, identifiers=None,
+        partner=False, session=False, **kwargs,
+    ):
+        """No duplicar credenciales de asistencia remota en el historial API.
+
+        El payload operativo permanece intacto para el motor conversacional.
+        El indicador de privacidad se conserva aunque el handoff limpie el flujo.
+        """
+        if self._wa_remote_private_payload(session, payload):
+            payload = self._wa_remote_storage_payload(payload)
+            original = response if isinstance(response, dict) else {}
+            # Lista cerrada: no almacenar perfiles, textos, imágenes ni contextos.
+            response = {"remote_private": True}
+            for key in ("ok", "found", "continued_flow", "human_mode",
+                        "bot_reply", "stop_bot", "partner_id", "session_id",
+                        "outbox_id", "pending_human_confirmation"):
+                value = original.get(key)
+                if type(value) in (bool, int):
+                    response[key] = value
+            if kwargs.get("error_message"):
+                kwargs["error_message"] = "Detalle omitido por privacidad"
+        return self._safe_log_api(
+            endpoint, payload, response, identifiers,
+            partner=partner, session=session, **kwargs,
+        )
+
     def _process_whatsapp_conversation(self, endpoint, payload, identifiers, start_ts=False):
         payload = payload or {}
         identifiers = identifiers or {}
@@ -633,7 +654,7 @@ class WhatsAppProcessMixin:
             identifiers.get("jid") or False,
             identifiers.get("lid") or False,
             identifiers.get("raw_jid") or False,
-            message_text[:300] if message_text else "",
+            "[omitido]",
         )
 
         # ======================================================
@@ -653,7 +674,7 @@ class WhatsAppProcessMixin:
         if not partner and self._looks_like_dni(message_text):
             _logger.info(
                 "[WA-PROCESS] Partner no existe y mensaje parece DNI | dni=%s",
-                message_text,
+                "[omitido]",
             )
 
             partner, session, reply = self._register_dni_inline(
@@ -686,7 +707,7 @@ class WhatsAppProcessMixin:
                 "profile": partner.get_whatsapp_profile_payload() if partner else False,
             }
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -726,7 +747,7 @@ class WhatsAppProcessMixin:
                 identifiers.get("lid") or False,
             )
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -748,6 +769,9 @@ class WhatsAppProcessMixin:
             partner,
             identifiers,
         )
+
+        if self._wa_remote_private_payload(session, payload):
+            request.update_context(sat_wa_remote_private_request=True)
 
         incoming_message = self._record_whatsapp_message(
             session=session,
@@ -828,7 +852,7 @@ class WhatsAppProcessMixin:
                 ),
             }
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -873,7 +897,7 @@ class WhatsAppProcessMixin:
                 "profile": partner.get_whatsapp_profile_payload(),
             }
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -907,7 +931,7 @@ class WhatsAppProcessMixin:
                 "profile": partner.get_whatsapp_profile_payload(),
             }
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -976,7 +1000,7 @@ class WhatsAppProcessMixin:
                     "profile": partner.get_whatsapp_profile_payload(),
                 }
 
-                self._safe_log_api(
+                self._process_log_api_private(
                     endpoint,
                     payload,
                     response,
@@ -1015,7 +1039,7 @@ class WhatsAppProcessMixin:
                 "profile": partner.get_whatsapp_profile_payload(),
             }
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -1099,7 +1123,7 @@ class WhatsAppProcessMixin:
                         "profile": partner.get_whatsapp_profile_payload(),
                     }
 
-                    self._safe_log_api(
+                    self._process_log_api_private(
                         endpoint,
                         payload,
                         response,
@@ -1138,7 +1162,7 @@ class WhatsAppProcessMixin:
                     "profile": partner.get_whatsapp_profile_payload(),
                 }
 
-                self._safe_log_api(
+                self._process_log_api_private(
                     endpoint,
                     payload,
                     response,
@@ -1160,7 +1184,7 @@ class WhatsAppProcessMixin:
                 "[WA-PROCESS] Continuando selección de empresa | partner_id=%s session_id=%s message=%s",
                 partner.id if partner else False,
                 session.id if session else False,
-                message_text[:300] if message_text else "",
+                "[omitido]",
             )
 
             reply = self._continue_company_selection(
@@ -1189,7 +1213,7 @@ class WhatsAppProcessMixin:
                 "profile": partner.get_whatsapp_profile_payload(),
             }
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -1233,7 +1257,7 @@ class WhatsAppProcessMixin:
                 "profile": partner.get_whatsapp_profile_payload(),
             }
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -1257,7 +1281,7 @@ class WhatsAppProcessMixin:
                 "[WA-HUMAN] Respuesta a confirmación pendiente | partner_id=%s session_id=%s message=%r",
                 partner.id if partner else False,
                 session.id if session else False,
-                message_text[:160] if message_text else "",
+                "[omitido]",
             )
 
             if self._is_yes(message_text):
@@ -1360,7 +1384,7 @@ class WhatsAppProcessMixin:
                     emitted.get("outbox_id"),
                 )
 
-                self._safe_log_api(
+                self._process_log_api_private(
                     endpoint,
                     payload,
                     response,
@@ -1413,7 +1437,7 @@ class WhatsAppProcessMixin:
                     emitted.get("outbox_id"),
                 )
 
-                self._safe_log_api(
+                self._process_log_api_private(
                     endpoint,
                     payload,
                     response,
@@ -1511,7 +1535,7 @@ class WhatsAppProcessMixin:
                     partner.id if partner else False,
                     session.id if session else False,
                     session.conversation_state,
-                    message_text,
+                    "[omitido]",
                 )
 
             _logger.info(
@@ -1520,7 +1544,7 @@ class WhatsAppProcessMixin:
                 session.id if session else False,
                 session.current_flow,
                 session.conversation_state,
-                message_text[:300] if message_text else "",
+                "[omitido]",
             )
 
             reply = self._continue_active_flow(
@@ -1573,7 +1597,7 @@ class WhatsAppProcessMixin:
                 emitted.get("outbox_id"),
             )
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -1591,12 +1615,12 @@ class WhatsAppProcessMixin:
             "[WA-PROCESS] Detectar intención | partner_id=%s session_id=%s message=%s ai_provider=%s ai_intent=%s ai_sub_intent=%s ai_confidence=%s ai_reason=%s",
             partner.id if partner else False,
             session.id if session else False,
-            message_text[:300] if message_text else "",
+            "[omitido]",
             payload.get("ai_provider") or False,
             payload.get("ai_intent") or False,
             payload.get("ai_sub_intent") or False,
             payload.get("ai_confidence") or 0,
-            payload.get("ai_reason") or False,
+            "[omitido]",
         )
 
         # La clasificación funcional del contacto ya no depende de is_open.
@@ -1705,7 +1729,7 @@ class WhatsAppProcessMixin:
                 "profile": partner.get_whatsapp_profile_payload(),
             }
 
-            self._safe_log_api(
+            self._process_log_api_private(
                 endpoint,
                 payload,
                 response,
@@ -1764,7 +1788,7 @@ class WhatsAppProcessMixin:
             emitted.get("outbox_id"),
         )
 
-        self._safe_log_api(
+        self._process_log_api_private(
             endpoint,
             payload,
             response,

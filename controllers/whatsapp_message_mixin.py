@@ -399,6 +399,42 @@ class WhatsAppMessageMixin:
 
         return active_session
 
+    # ==========================================================
+    # Privacidad de la asistencia remota
+    # ==========================================================
+    def _wa_remote_private_payload(self, session=False, payload=False, intent=False):
+        """Identificar el flujo remoto, incluso después de limpiar la sesión.
+
+        El indicador en env.context se usa solamente durante la petición HTTP.
+        No contiene datos de conexión ni se escribe en la base de datos.
+        """
+        payload = payload if isinstance(payload, dict) else {}
+        return bool(
+            (session and session.current_flow == "remote")
+            or intent in ("remote", "remote_service")
+            or payload.get("ai_intent") == "remote_service"
+            or request.env.context.get("sat_wa_remote_private_request")
+        )
+
+    def _wa_remote_storage_payload(self, payload):
+        """Conservar metadatos técnicos, no texto, captions ni secretos.
+
+        La lista explícita también excluye estructuras anidadas de IA,
+        base64, transcripciones y campos de credenciales desconocidos.
+        No modifica el payload original que consume el motor SAT.
+        """
+        payload = payload if isinstance(payload, dict) else {}
+        result = {"remote_private": True}
+        for key in (
+            "message_type", "media_type", "media_mimetype", "mimetype",
+            "media_id", "external_media_id", "external_message_id",
+            "ai_provider", "ai_intent", "template_used",
+        ):
+            value = payload.get(key)
+            if isinstance(value, str) and value and len(value) <= 512:
+                result[key] = value
+        return result
+
     def _create_media_from_payload(self, session=False, partner=False, message=False, payload=False):
         payload = payload or {}
 
@@ -408,6 +444,14 @@ class WhatsAppMessageMixin:
         filename = payload.get("filename") or payload.get("file_name")
         caption = payload.get("caption")
         external_media_id = payload.get("media_id") or payload.get("external_media_id")
+        remote_private = self._wa_remote_private_payload(session, payload)
+        if remote_private:
+            caption = False
+            # Un payload entrante reutilizado para responder no representa
+            # un nuevo archivo saliente. Evitar duplicar la captura.
+            if message and message.direction == "out":
+                return request.env["whatsapp.media"].sudo()
+            filename = "Captura de asistencia remota" if media_type == "image" else "Archivo de asistencia remota"
 
         if not media_url and not external_media_id and media_type not in (
             "image",
@@ -424,7 +468,21 @@ class WhatsAppMessageMixin:
 
         company = partner.whatsapp_active_company_id if partner and partner.whatsapp_active_company_id else False
 
-        media = request.env["whatsapp.media"].sudo().create({
+        Media = request.env["whatsapp.media"].sudo()
+        if remote_private and session and partner and message and external_media_id:
+            # Reutilizar exclusivamente el archivo del mismo mensaje/contacto.
+            # No buscar por un ID de media global que pueda corresponder a otro chat.
+            existing_media = Media.search([
+                ("session_id", "=", session.id),
+                ("partner_id", "=", partner.id),
+                ("message_id", "=", message.id),
+                ("external_media_id", "=", external_media_id),
+                ("media_type", "=", media_type),
+            ], limit=1)
+            if existing_media:
+                return existing_media
+
+        media = Media.create({
             "name": filename or caption or "Media WhatsApp",
             "message_id": message.id if message else False,
             "session_id": session.id if session else False,
@@ -436,7 +494,7 @@ class WhatsAppMessageMixin:
             "url": media_url or False,
             "external_media_id": external_media_id or False,
             "caption": caption or False,
-            "raw_payload": payload,
+            "raw_payload": self._wa_remote_storage_payload(payload) if remote_private else payload,
         })
 
         _logger.info(
@@ -487,6 +545,19 @@ class WhatsAppMessageMixin:
 
         payload = payload or {}
         identifiers = identifiers or {}
+        remote_private = self._wa_remote_private_payload(session, payload, intent)
+        if remote_private and direction == "in":
+            # Permite proteger el payload de la respuesta aunque action_set_human
+            # haya borrado el contexto conversacional antes de emitirla.
+            request.update_context(sat_wa_remote_private_request=True)
+        stored_payload = self._wa_remote_storage_payload(payload) if remote_private else payload
+        stored_content = content
+        if remote_private and direction == "in":
+            stored_content = (
+                "[Captura de asistencia remota recibida; consultar WhatsApp]"
+                if message_type == "image"
+                else "[Mensaje de asistencia remota; consultar WhatsApp]"
+            )
         company = (
             partner.whatsapp_active_company_id
             if partner and partner.whatsapp_active_company_id
@@ -533,7 +604,7 @@ class WhatsAppMessageMixin:
             "role": role,
             "direction": direction,
             "message_type": message_type or "text",
-            "content": content or "",
+            "content": stored_content or "",
             "phone": self._resolve_identifier_phone(
                 identifiers,
                 partner=partner,
@@ -564,7 +635,7 @@ class WhatsAppMessageMixin:
             ),
             "current_flow": session.current_flow if session else "none",
             "flow_step": session.conversation_state if session else False,
-            "raw_payload": payload,
+            "raw_payload": stored_payload,
             "message_date": fields.Datetime.now(),
         }
 
@@ -625,7 +696,7 @@ class WhatsAppMessageMixin:
         if direction == "in":
             session.touch(
                 intent=intent,
-                user_message=content,
+                user_message=stored_content,
             )
         else:
             session.touch(
@@ -654,7 +725,11 @@ class WhatsAppMessageMixin:
             "current_flow": session.current_flow if session else "none",
             "flow_step": session.conversation_state if session else False,
             "state": "pending",
-            "raw_payload": payload or {},
+            "raw_payload": (
+                self._wa_remote_storage_payload(payload)
+                if self._wa_remote_private_payload(session, payload)
+                else (payload or {})
+            ),
         })
 
         _logger.info(

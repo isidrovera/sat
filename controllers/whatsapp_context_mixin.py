@@ -128,20 +128,20 @@ class WhatsAppContextMixin:
 
         fallback_map = {
             "ask_dni": (
-                "👋 Para identificarte y continuar con la atención, "
-                "envíanos tu *DNI de 8 dígitos*."
+                "👋 *Identificación*\n\n"
+                "Para continuar, envíanos tu *DNI de 8 dígitos*."
             ),
             "ask_ruc": (
-                "🏢 Ahora envíanos el *RUC de 11 dígitos* de la empresa "
-                "con la que deseas realizar la atención."
+                "🏢 *Identificación de empresa*\n\n"
+                "Envíanos el *RUC de 11 dígitos* de la empresa."
             ),
             "blocked_contact": (
                 "⚠️ Este número no se encuentra habilitado actualmente "
                 "para recibir atención mediante este canal."
             ),
             "human_mode_active": (
-                "👨‍💼 Tu conversación está siendo atendida por un integrante "
-                "de nuestro equipo. La atención continuará por este mismo chat."
+                "👨‍💼 *Atención personalizada*\n\n"
+                "Un integrante de nuestro equipo continuará la atención por este chat."
             ),
             "after_hours": (
                 business_status.get("message")
@@ -154,7 +154,8 @@ class WhatsAppContextMixin:
                 else "En este momento nuestro equipo se encuentra en horario de refrigerio."
             ),
             "select_company": (
-                "🏢 Selecciona la empresa con la que deseas realizar esta atención."
+                "🏢 *Selecciona tu empresa*\n\n"
+                "¿Con qué empresa deseas realizar la atención?"
             ),
             "greeting_registered": "¿En qué podemos ayudarte?",
         }
@@ -229,8 +230,8 @@ class WhatsAppContextMixin:
             name = ", %s" % partner.name.split()[0]
 
         fallback = (
-            "%s%s. 👋\n\n"
-            "Soy el asistente virtual de *ANDES SOLUTION COPIERS*.\n\n"
+            "👋 ¡%s%s!\n\n"
+            "Te saluda el asistente virtual de *ANDES SOLUTION COPIERS*.\n\n"
             "¿En qué podemos ayudarte?"
         ) % (
             fallback,
@@ -298,14 +299,14 @@ class WhatsAppContextMixin:
                                    if key in details})
         else:
             status["message"] = (
-                "No podemos confirmar la disponibilidad de atención en tiempo real. "
+                "⚪ *Disponibilidad no confirmada*\n\n"
                 "Puedes registrar solicitudes de tóner o servicio técnico."
             )
         if status["is_open"]:
             status.update(message=False, template_name=False)
         elif not status["message"]:
             status["message"] = (
-                "En este momento no contamos con atención en tiempo real. "
+                "🕒 *Atención no disponible en este momento*\n\n"
                 "Puedes registrar solicitudes de tóner o servicio técnico."
             )
         _logger.info("[WA-HOURS] Calendario efectivo | date=%s is_open=%s reason=%s",
@@ -372,32 +373,64 @@ class WhatsAppContextMixin:
             "reference_now": now.isoformat(),
         }
 
+    def _calendar_date_label(self, value, include_weekday=True):
+        """Fecha legible en español, independiente del locale del servidor."""
+        try:
+            day = datetime.strptime(str(value), "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            return str(value or "")
+        weekdays = ("Lunes", "Martes", "Miércoles", "Jueves", "Viernes",
+                    "Sábado", "Domingo")
+        months = ("enero", "febrero", "marzo", "abril", "mayo", "junio",
+                  "julio", "agosto", "septiembre", "octubre", "noviembre",
+                  "diciembre")
+        label = "%s de %s de %s" % (day.day, months[day.month - 1], day.year)
+        return "%s %s" % (weekdays[day.weekday()], label) if include_weekday else label
+
     def _format_conversation_calendar(self, calendar_context):
-        """Respuesta de respaldo basada solo en los datos comprobados de Odoo."""
+        """Presentación WhatsApp basada únicamente en el calendario efectivo."""
         days = calendar_context.get("business_schedule") or []
         status = calendar_context.get("business_status") or {}
         next_open = calendar_context.get("business_next_opening") or {}
-        lines = []
+        lines = ["📅 *Horario de atención*"]
         for day in days:
-            label = "%s %s" % (day["weekday"], day["date"])
+            label = self._calendar_date_label(day["date"])
+            lines.append("")
             if not day["configured"]:
-                detail = "Horario no confirmado"
+                lines.extend(["⚪ *%s*" % label, "Horario no confirmado."])
             elif not day["is_workday"]:
-                detail = "Cerrado — " + day["reason_label"]
+                reason = day.get("reason_label")
+                lines.extend(["🔴 *%s*" % label,
+                              "Cerrado%s." % (" · " + reason if reason else "")])
             else:
-                detail = day["display_hours"]
-            lines.append("%s: %s" % (label, detail))
+                lines.append("🟢 *%s*" % label)
+                if day.get("opening") and day.get("closing"):
+                    lines.append("Atención: *%s a %s*" % (day["opening"], day["closing"]))
+                    if day.get("break_start") and day.get("break_end"):
+                        lines.append("🍴 Refrigerio: %s a %s" % (day["break_start"], day["break_end"]))
+                else:
+                    lines.append(day["display_hours"])
+                if day.get("origin") == "horario_especial" and day.get("reason_label"):
+                    lines.append("Horario especial · %s" % day["reason_label"])
         if status:
-            state = ("Horario no confirmado" if not status["configured"] else
-                     "Refrigerio" if status["in_break"] else
-                     "Abierto" if status["is_open"] else "Cerrado")
-            lines.append("Disponibilidad al momento consultado (%s): %s." %
-                         (status["checked_at"], state))
+            checked_at = status["checked_at"]
+            try:
+                checked = datetime.fromisoformat(checked_at)
+                checked_at = "%s, %s" % (self._calendar_date_label(
+                    checked.date().isoformat(), include_weekday=False), checked.strftime("%H:%M"))
+            except (TypeError, ValueError):
+                pass
+            state = ("⚪ Horario no confirmado" if not status["configured"] else
+                     "🟡 En refrigerio" if status["in_break"] else
+                     "🟢 Abierto" if status["is_open"] else "🔴 Cerrado")
+            lines.extend(["", "*Disponibilidad a la hora consultada*",
+                          "%s · %s" % (state, checked_at)])
         if next_open.get("found"):
-            lines.append("Próximo inicio de atención: %s a las %s." %
-                         (next_open["date"], next_open["time"]))
+            lines.extend(["", "🕒 *Próximo inicio de atención*",
+                          "%s a las %s" % (self._calendar_date_label(next_open["date"]),
+                                               next_open["time"])])
         elif next_open:
-            lines.append("No podemos confirmar la próxima apertura con el calendario disponible.")
+            lines.extend(["", "No podemos confirmar la próxima apertura con el calendario disponible."])
         return "\n".join(lines)
 
     def _get_applies_to(

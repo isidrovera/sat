@@ -38,29 +38,23 @@ class WhatsAppOnsiteMixin:
 
         Reutiliza el helper global del flow mixin cuando está disponible.
         """
-        if hasattr(self, "_flow_navigation_footer"):
-            try:
-                return self._flow_navigation_footer(
-                    include_back=include_back
-                )
-            except Exception:
-                pass
-
-        lines = []
-
+        parts = []
         if include_back:
-            lines.append(
-                "↩️ Escribe *ATRÁS* para regresar al paso anterior."
-            )
+            parts.append("↩️ *ATRÁS*")
+        parts.extend(["🏠 *MENU*", "❌ *CANCELAR*"])
+        return " | ".join(parts)
 
-        lines.append(
-            "🏠 Escribe *MENU* para volver al menú principal."
-        )
-        lines.append(
-            "❌ Escribe *CANCELAR* para cancelar la solicitud."
-        )
-
-        return "\n".join(lines)
+    def _onsite_machine_display(self, machine):
+        """Modelo y serie en una línea; área de instalación debajo."""
+        if not machine:
+            return ""
+        model, serie, area = self._get_machine_label_parts(machine)
+        text = "🖨️ *%s*" % model
+        if serie:
+            text += " | Serie: %s" % serie
+        if area:
+            text += "\n📍 %s" % area
+        return text
 
     # ==========================================================
     # Horario / derivación segura
@@ -622,13 +616,11 @@ class WhatsAppOnsiteMixin:
             machines,
             (
                 "🛠️ *Servicio técnico · Paso 1*\n\n"
-                "Selecciona el equipo que presenta el inconveniente.\n"
+                "¿Qué equipo necesita servicio técnico?\n"
                 "Responde con el *número* correspondiente:"
             ),
             footer=(
-                "Después de seleccionar el equipo te solicitaré una "
-                "breve descripción del problema.\n\n"
-                + self._onsite_navigation_footer(
+                self._onsite_navigation_footer(
                     include_back=True
                 )
             ),
@@ -807,15 +799,15 @@ class WhatsAppOnsiteMixin:
             )
 
             return (
-                "✅ *Equipo seleccionado*\n"
+                "✅ *Equipo seleccionado*\n\n"
                 "%s\n\n"
-                "🛠️ *Servicio técnico · Paso 2*\n\n"
-                "Describe brevemente el problema que presenta el equipo.\n\n"
-                "Ejemplo: “No imprime y muestra atasco de papel”.\n\n"
-                "Si prefieres utilizar el formulario web, escribe *LINK*.\n\n"
+                "🛠️ *Cuéntame qué sucede*\n\n"
+                "Describe el problema del equipo.\n"
+                "Ejemplo: No imprime, atasca papel o muestra un error.\n\n"
+                "Para usar el formulario web, escribe *LINK*.\n\n"
                 "%s"
             ) % (
-                machine_label,
+                self._onsite_machine_display(machine),
                 self._onsite_navigation_footer(
                     include_back=True
                 ),
@@ -854,13 +846,10 @@ class WhatsAppOnsiteMixin:
             )
 
             return (
-                "✅ *Descripción registrada*\n\n"
-                "📷 *Servicio técnico · Paso 3*\n\n"
-                "Si tienes una foto del problema o del mensaje que "
-                "aparece en el equipo, envíala ahora.\n\n"
-                "La foto es opcional. Si no deseas adjuntar una, "
-                "responde *NO* y registraré el servicio con la "
-                "información proporcionada.\n\n"
+                "✅ *Descripción recibida*\n\n"
+                "📷 *¿Tienes una foto del problema?*\n\n"
+                "Envíanos una imagen del inconveniente o código de error.\n\n"
+                "Si no tienes una foto, escribe *NO* para registrar el servicio.\n\n"
                 "%s"
             ) % self._onsite_navigation_footer(
                 include_back=True
@@ -949,6 +938,9 @@ class WhatsAppOnsiteMixin:
                             media.id,
                         )
 
+                machine_display = self._onsite_machine_display(
+                    self._get_context_machine(context)
+                )
                 session.complete_flow(
                     close_reason="completed_onsite"
                 )
@@ -965,14 +957,16 @@ class WhatsAppOnsiteMixin:
                 )
 
                 return (
-                    "✅ *Servicio técnico registrado correctamente*\n\n"
-                    "Referencia: *%s*\n\n"
-                    "Nuestro equipo revisará la solicitud y continuará "
-                    "la atención de acuerdo con el proceso correspondiente.\n\n"
-                    "Escribe *MENU* si deseas realizar otra gestión."
+                    "✅ *Servicio técnico registrado*\n\n"
+                    "🎫 Referencia: *%s*\n\n"
+                    "%s"
+                    "📝 Problema: %s\n\n"
+                    "Nuestro equipo revisará tu solicitud.\n\n"
+                    "Gracias por comunicarte con nosotros."
                 ) % (
-                    ticket.display_name
-                    or ticket.id
+                    ticket.display_name or ticket.id,
+                    machine_display + "\n\n" if machine_display else "",
+                    context.get("service_description") or "Sin descripción",
                 )
 
             # --------------------------------------------------

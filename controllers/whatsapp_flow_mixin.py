@@ -129,14 +129,10 @@ class WhatsAppFlowMixin:
     # ==========================================================
     def _flow_navigation_footer(self, include_back=True):
         parts = []
-
         if include_back:
-            parts.append("↩️ Escribe *ATRÁS* para regresar al paso anterior.")
-
-        parts.append("🏠 Escribe *MENU* o *AYUDA* para volver al menú principal.")
-        parts.append("❌ Escribe *CANCELAR* para cancelar la operación.")
-
-        return "\n".join(parts)
+            parts.append("↩️ *ATRÁS*")
+        parts.extend(["🏠 *MENU*", "❌ *CANCELAR*"])
+        return " | ".join(parts)
 
     def _flow_cancel_reply(self, partner=False, session=False):
         """
@@ -543,39 +539,17 @@ class WhatsAppFlowMixin:
     # ATRÁS: asistencia remota
     # ==========================================================
     def _go_back_remote_flow(self, partner, session, identifiers, step, payload=False):
-        # Primer paso -> menú
+        # El nombre interno del primer paso se conserva por compatibilidad
+        # con la Selection del modelo whatsapp.session.
         if step == "awaiting_anydesk_code":
             session.reset_conversation(reason="back_from_remote_start")
+            return self._build_main_menu_text(partner=partner, session=session)
 
-            return self._build_main_menu_text(
-                partner=partner,
-                session=session,
-            )
-
-        # Problema -> código AnyDesk
+        # Migrar sesiones antiguas al nuevo flujo sin reutilizar credenciales.
         if step == "awaiting_remote_problem":
-            self._clean_flow_context_keys(
-                session,
-                [
-                    "anydesk_code",
-                    "remote_problem",
-                ],
-            )
-            session.advance_state("awaiting_anydesk_code")
-
-            return self._render_template(
-                "ask_anydesk_code",
-                partner=partner,
-                session=session,
-                fallback=(
-                    "%s\n\n"
-                    "💻 *Asistencia remota · Código AnyDesk*\n\n"
-                    "Envía nuevamente el código AnyDesk, entre 6 y 12 dígitos.\n\n"
-                    "%s"
-                ) % (
-                    self._flow_back_intro(partner, session),
-                    self._flow_navigation_footer(include_back=True),
-                ),
+            session.reset_conversation(reason="back_from_legacy_remote_problem")
+            return self._start_remote_flow(
+                partner, session, identifiers, payload=False,
             )
 
         _logger.warning(
@@ -583,13 +557,8 @@ class WhatsAppFlowMixin:
             session.id if session else False,
             step,
         )
-
         session.reset_conversation(reason="back_unknown_remote_step")
-
-        return self._build_main_menu_text(
-            partner=partner,
-            session=session,
-        )
+        return self._build_main_menu_text(partner=partner, session=session)
 
     # ==========================================================
     # Ejecutar ATRÁS
@@ -701,7 +670,7 @@ class WhatsAppFlowMixin:
             session.id if session else False,
             flow,
             step,
-            (message_text or "")[:300],
+            "[contenido omitido: asistencia remota]" if flow == "remote" else (message_text or "")[:300],
         )
 
         # ======================================================

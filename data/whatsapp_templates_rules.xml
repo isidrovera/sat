@@ -7,13 +7,9 @@
             <field name="title">Solicitar DNI</field>
             <field name="category">dni</field>
             <field name="body">
-👋 *Bienvenido(a) a ANDES SOLUTION COPIERS*
+Bienvenido a *ANDES SOLUTION COPIERS*.
 
-Para identificarte y continuar con la atención, envíanos por favor tu *DNI de 8 dígitos*.
-
-🔒 Utilizaremos este dato únicamente para validar tu registro y las empresas asociadas.
-
-Puedes escribir *MENU* en cualquier momento para volver al menú principal.
+Para verificar tu registro, envíanos tu *DNI de 8 dígitos*. Lo utilizaremos únicamente para identificarte y validar tus empresas asociadas.
 </field>
             <field name="active">True</field>
         </record>
@@ -22,11 +18,9 @@ Puedes escribir *MENU* en cualquier momento para volver al menú principal.
             <field name="title">Solicitar RUC</field>
             <field name="category">ruc</field>
             <field name="body">
-Gracias, {{partner_name}}. ✅
+Gracias, {{partner_name}}.
 
-Ahora envíanos el *RUC de 11 dígitos* de la empresa con la que deseas realizar la atención.
-
-Puedes escribir *MENU* para volver al menú principal.
+Envíanos el *RUC de 11 dígitos* de la empresa que deseas consultar.
 </field>
             <field name="active">True</field>
         </record>
@@ -35,13 +29,9 @@ Puedes escribir *MENU* para volver al menú principal.
             <field name="title">Error validando DNI</field>
             <field name="category">dni</field>
             <field name="body">
-⚠️ *No pudimos validar el DNI*
+⚠️ *DNI no validado*
 
-Verifica que hayas enviado exactamente *8 dígitos* e inténtalo nuevamente.
-
-Si el número es correcto y el inconveniente continúa, podremos orientarte con la siguiente alternativa de atención disponible.
-
-Escribe *MENU* para volver al menú principal.
+Verifica los 8 dígitos e inténtalo nuevamente. Si el inconveniente continúa, avísanos.
 </field>
             <field name="active">True</field>
         </record>
@@ -50,13 +40,9 @@ Escribe *MENU* para volver al menú principal.
             <field name="title">Error validando RUC</field>
             <field name="category">ruc</field>
             <field name="body">
-⚠️ *No pudimos validar el RUC*
+⚠️ *RUC no validado*
 
-Verifica que hayas enviado exactamente *11 dígitos* e inténtalo nuevamente.
-
-Si el número es correcto y el inconveniente continúa, podremos orientarte con la siguiente alternativa de atención disponible.
-
-Escribe *MENU* para volver al menú principal.
+Verifica los 11 dígitos e inténtalo nuevamente. Si el inconveniente continúa, avísanos.
 </field>
             <field name="active">True</field>
         </record>
@@ -65,14 +51,11 @@ Escribe *MENU* para volver al menú principal.
             <field name="title">Registro completado</field>
             <field name="category">registration</field>
             <field name="body">
-✅ *Registro completado correctamente*
+✅ *Registro completado*
 
-Empresa activa:
-🏢 *{{company_name}}*
+Empresa: *{{company_name}}*
 
-Ya puedes utilizar nuestros servicios por este canal.
-
-Escribe *MENU* para ver las opciones disponibles.
+Ya puedes utilizar nuestros servicios. ¿En qué podemos ayudarte?
 </field>
             <field name="active">True</field>
         </record>
@@ -81,11 +64,9 @@ Escribe *MENU* para ver las opciones disponibles.
             <field name="title">Contacto bloqueado</field>
             <field name="category">blocked</field>
             <field name="body">
-⚠️ *Canal de atención no disponible*
+*Atención no disponible*
 
-Este número no se encuentra habilitado actualmente para recibir atención mediante este canal.
-
-Si consideras que se trata de un error, comunícate con tu contacto habitual de ANDES SOLUTION COPIERS.
+Este número no está habilitado para este canal. Comunícate con tu contacto habitual de ANDES SOLUTION COPIERS.
 </field>
             <field name="active">True</field>
         </record>
@@ -94,11 +75,9 @@ Si consideras que se trata de un error, comunícate con tu contacto habitual de 
             <field name="title">Atención humana activa</field>
             <field name="category">human</field>
             <field name="body">
-👨‍💼 *Atención con asesor en curso*
+*Atención personalizada*
 
-Tu conversación está siendo atendida por un integrante de nuestro equipo.
-
-Por favor mantente atento(a) a este chat; la atención continuará por este mismo medio.
+Nuestro equipo continuará la atención por este mismo chat.
 </field>
             <field name="active">True</field>
         </record>
@@ -107,11 +86,9 @@ Por favor mantente atento(a) a este chat; la atención continuará por este mism
             <field name="title">Conversación tomada por asesor</field>
             <field name="category">human</field>
             <field name="body">
-👨‍💼 *Un asesor continuará tu atención*
+*Atención personalizada*
 
-Tu solicitud ya fue derivada a nuestro equipo.
-
-Por favor mantente atento(a) a este chat para continuar la atención por este mismo medio.
+Tu solicitud fue derivada a nuestro equipo. Un integrante continuará la atención por este chat según disponibilidad.
 </field>
             <field name="active">True</field>
         </record>
@@ -120,11 +97,7 @@ Por favor mantente atento(a) a este chat para continuar la atención por este mi
             <field name="title">Asistente virtual habilitado nuevamente</field>
             <field name="category">human</field>
             <field name="body">
-✅ *Atención del asistente virtual habilitada*
-
-La atención humana ha finalizado y nuestro asistente virtual está disponible nuevamente.
-
-Escribe *MENU* para ver las opciones disponibles.
+La atención del asistente virtual está disponible nuevamente. ¿En qué podemos ayudarte?
 </field>
             <field name="active">True</field>
         </record>
@@ -133,18 +106,11 @@ Escribe *MENU* para ver las opciones disponibles.
             <field name="title">Fuera de horario de atención</field>
             <field name="category">after_hours</field>
             <field name="body">
-🌙 *Fuera de horario de atención*
+*Fuera de horario de atención*
 
 {{business_message}}
 
-Puedes continuar registrando por este canal:
-*1* 🖨️ Solicitud de tóner
-*2* 🛠️ Servicio técnico
-*5* 🏢 Cambiar / ver empresa activa
-
-La *asistencia remota* y la *atención directa con un técnico* estarán disponibles al retomar nuestro horario de atención.
-
-Escribe *MENU* para volver al menú principal.
+Puedes registrar solicitudes de tóner y servicio técnico. La asistencia remota y la atención directa se reanudarán en nuestro horario de atención.
 </field>
             <field name="active">True</field>
         </record>
@@ -153,14 +119,11 @@ Escribe *MENU* para volver al menú principal.
             <field name="title">Horario de atención disponible</field>
             <field name="category">fallback</field>
             <field name="body">
-✅ *Estamos en horario de atención*
+*Horario de atención*
 
-Horario de hoy:
-{{display_hours}}
+Hoy: {{display_hours}}
 
-Puedes continuar con cualquiera de las opciones disponibles en nuestro menú.
-
-Escribe *MENU* para ver el menú principal.
+¿En qué podemos ayudarte?
 </field>
             <field name="active">True</field>
         </record>
@@ -169,15 +132,9 @@ Escribe *MENU* para ver el menú principal.
             <field name="title">Seleccionar empresa</field>
             <field name="category">company</field>
             <field name="body">
-🏢 *Selecciona la empresa para esta atención*
+*Seleccionar empresa*
 
-Hola, {{partner_name}}. Estas son las empresas asociadas a tu contacto.
-
-Responde únicamente con el *número* de la empresa que deseas utilizar.
-
-Después de seleccionarla podrás continuar con la solicitud correspondiente.
-
-Escribe *MENU* para volver al menú principal.
+{{partner_name}}, responde con el número de la empresa que deseas utilizar.
 </field>
             <field name="active">True</field>
         </record>
@@ -186,19 +143,17 @@ Escribe *MENU* para volver al menú principal.
             <field name="title">Empresa seleccionada</field>
             <field name="category">company</field>
             <field name="body">
-✅ *Empresa seleccionada correctamente*
+✅ *Empresa seleccionada*
 
-🏢 Empresa activa: *{{company_name}}*
+Empresa: *{{company_name}}*
 
-¿Qué deseas realizar?
+*1.* Solicitar tóner
+*2.* Servicio técnico
+*3.* Asistencia remota
+*4.* Hablar con un técnico
+*5.* Consultar o cambiar empresa
 
-*1* 🖨️ Solicitar tóner
-*2* 🛠️ Registrar servicio técnico
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Hablar con un técnico
-*5* 🏢 Cambiar / ver empresa activa
-
-Escribe el *número* de una opción o *MENU* para volver a mostrar este menú.
+Elige una opción o cuéntanos qué necesitas.
 </field>
             <field name="active">True</field>
         </record>
@@ -207,26 +162,20 @@ Escribe el *número* de una opción o *MENU* para volver a mostrar este menú.
             <field name="title">Saludo registrado</field>
             <field name="category">greeting</field>
             <field name="body">
-👋 Hola, {{partner_name}}.
+Hola, {{partner_name}}.
 
-Soy el asistente virtual de *ANDES SOLUTION COPIERS*.
-
-🏢 Empresa activa: *{{company_name}}*
+Te damos la bienvenida a *ANDES SOLUTION COPIERS*.
+Empresa: *{{company_name}}*
 
 ¿En qué podemos ayudarte?
 
-*1* 🖨️ Solicitar tóner
-*2* 🛠️ Registrar servicio técnico
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Hablar con un técnico
-*5* 🏢 Cambiar / ver empresa activa
+*1.* Solicitar tóner
+*2.* Servicio técnico
+*3.* Asistencia remota
+*4.* Hablar con un técnico
+*5.* Consultar o cambiar empresa
 
-Responde con el *número* de una opción.
-
-Durante cualquier proceso puedes escribir:
-↩️ *ATRÁS* para regresar al paso anterior
-🏠 *MENU* para volver al menú principal
-❌ *CANCELAR* para cancelar la operación actual
+Elige una opción o cuéntanos qué necesitas.
 </field>
             <field name="active">True</field>
         </record>
@@ -235,13 +184,12 @@ Durante cualquier proceso puedes escribir:
             <field name="title">Link de servicio</field>
             <field name="category">service</field>
             <field name="body">
-🛠️ *Registro de servicio técnico*
+*Servicio técnico*
 
-Puedes registrar tu solicitud mediante el siguiente enlace:
-
+Registra tu solicitud aquí:
 {{service_link}}
 
-Si deseas continuar utilizando este chat, escribe *MENU* para ver las opciones disponibles.
+También puedes continuar por este chat.
 </field>
             <field name="active">True</field>
         </record>
@@ -250,19 +198,15 @@ Si deseas continuar utilizando este chat, escribe *MENU* para ver las opciones d
             <field name="title">Consulta no identificada</field>
             <field name="category">fallback</field>
             <field name="body">
-🤔 *Necesito un poco más de información*
+No pude identificar tu consulta. ¿Puedes indicarme qué necesitas?
 
-No pude identificar con suficiente seguridad lo que necesitas.
+*1.* Solicitar tóner
+*2.* Servicio técnico
+*3.* Asistencia remota
+*4.* Hablar con un técnico
+*5.* Consultar o cambiar empresa
 
-Puedes escribir nuevamente tu consulta con un poco más de detalle o elegir una opción:
-
-*1* 🖨️ Solicitar tóner
-*2* 🛠️ Registrar servicio técnico
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Hablar con un técnico
-*5* 🏢 Cambiar / ver empresa activa
-
-También puedes escribir *MENU* para volver al menú principal.
+Elige una opción o cuéntanos qué necesitas.
 </field>
             <field name="active">True</field>
         </record>
@@ -280,26 +224,20 @@ También puedes escribir *MENU* para volver al menú principal.
             <field name="title">Menú principal técnico</field>
             <field name="category">fallback</field>
             <field name="body">
-👋 Hola, {{partner_name}}.
+Hola, {{partner_name}}.
 
-Soy el asistente virtual de *ANDES SOLUTION COPIERS*.
-
-🏢 Empresa activa: *{{company_name}}*
+Te damos la bienvenida a *ANDES SOLUTION COPIERS*.
+Empresa: *{{company_name}}*
 
 ¿En qué podemos ayudarte?
 
-*1* 🖨️ Solicitar tóner
-*2* 🛠️ Registrar servicio técnico
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Hablar con un técnico
-*5* 🏢 Cambiar / ver empresa activa
+*1.* Solicitar tóner
+*2.* Servicio técnico
+*3.* Asistencia remota
+*4.* Hablar con un técnico
+*5.* Consultar o cambiar empresa
 
-Responde con el *número* de una opción.
-
-Durante cualquier proceso puedes escribir:
-↩️ *ATRÁS* para regresar al paso anterior
-🏠 *MENU* para volver al menú principal
-❌ *CANCELAR* para cancelar la operación actual
+Elige una opción o cuéntanos qué necesitas.
 </field>
             <field name="active">True</field>
         </record>
@@ -308,21 +246,17 @@ Durante cualquier proceso puedes escribir:
             <field name="title">Ayuda para solicitud de tóner</field>
             <field name="category">toner</field>
             <field name="body">
-🖨️ *Tóner y suministros*
+*Tóner y suministros*
 
-Puedes registrar tu solicitud directamente por este chat.
+Puedes solicitar tóner por este chat o contactar a nuestro equipo:
 
-Si necesitas orientación adicional, puedes comunicarte con:
+*Jennifer Allpes*
+51999332772
+alquiler@andescopiers.com.pe
 
-👤 *Jennifer Allpes*
-📞 51999332772
-📧 alquiler@andescopiers.com.pe
-
-👤 *Lizeth Acuña*
-📞 51981597727
-📧 comercial01@andescopiers.com.pe
-
-Escribe *MENU* para volver al menú principal.
+*Lizeth Acuña*
+51981597727
+comercial01@andescopiers.com.pe
 </field>
             <field name="active">True</field>
         </record>
@@ -331,21 +265,17 @@ Escribe *MENU* para volver al menú principal.
             <field name="title">Ventas, alquiler y cotizaciones</field>
             <field name="category">sales</field>
             <field name="body">
-💼 *Ventas, alquiler y cotizaciones*
+*Ventas, alquiler y cotizaciones*
 
-Gracias por comunicarte con *ANDES SOLUTION COPIERS*.
+Para consultas comerciales, contacta a nuestro equipo:
 
-Para consultas sobre venta, alquiler, renovación o cotización de equipos, puedes contactar a nuestro equipo comercial:
+*Jennifer Allpes*
+51999332772
+alquiler@andescopiers.com.pe
 
-👤 *Jennifer Allpes*
-📞 51999332772
-📧 alquiler@andescopiers.com.pe
-
-👤 *Lizeth Acuña*
-📞 51981597727
-📧 comercial01@andescopiers.com.pe
-
-Escribe *MENU* para volver al menú principal.
+*Lizeth Acuña*
+51981597727
+comercial01@andescopiers.com.pe
 </field>
             <field name="active">True</field>
         </record>
@@ -354,19 +284,17 @@ Escribe *MENU* para volver al menú principal.
             <field name="title">Facturación, pagos y administración</field>
             <field name="category">billing</field>
             <field name="body">
-🧾 *Facturación, pagos y administración*
+*Facturación y administración*
 
-Para consultas sobre facturas, pagos, comprobantes, guías, cobranzas u otros temas administrativos, puedes comunicarte con:
+Para consultas sobre facturas, pagos, guías o cobranzas, contacta a nuestro equipo:
 
-👤 *Jennifer Allpes*
-📞 51999332772
-📧 alquiler@andescopiers.com.pe
+*Jennifer Allpes*
+51999332772
+alquiler@andescopiers.com.pe
 
-👤 *Lizeth Acuña*
-📞 51981597727
-📧 comercial01@andescopiers.com.pe
-
-Escribe *MENU* para volver al menú principal.
+*Lizeth Acuña*
+51981597727
+comercial01@andescopiers.com.pe
 </field>
             <field name="active">True</field>
         </record>
@@ -375,20 +303,11 @@ Escribe *MENU* para volver al menú principal.
             <field name="title">Ayuda para asistencia remota</field>
             <field name="category">remote</field>
             <field name="body">
-💻 *Asistencia remota*
+*Asistencia remota*
 
-Podemos ayudarte con configuraciones relacionadas con:
+Te ayudamos con la configuración de impresión, escaneo y conexión en red mediante RustDesk.
 
-• Escáner y correo
-• Carpetas compartidas
-• Drivers y configuración de impresión
-• Conexión de impresoras en red
-• AnyDesk y revisión remota
-
-Cuando el asistente lo solicite, envía tu *código AnyDesk*.
-
-↩️ Escribe *ATRÁS* para regresar.
-🏠 Escribe *MENU* para volver al menú principal.
+Si no tienes el programa, solicita el enlace de descarga. Si requiere permisos de instalación, contacta al área de Sistemas de tu empresa.
 </field>
             <field name="active">True</field>
         </record>
@@ -397,17 +316,13 @@ Cuando el asistente lo solicite, envía tu *código AnyDesk*.
             <field name="title">Consulta no identificada - solicitar aclaración</field>
             <field name="category">fallback</field>
             <field name="body">
-🤔 *No pude identificar con claridad tu solicitud*
+No pude identificar tu solicitud. Cuéntanos qué necesitas o elige una opción:
 
-Para ayudarte correctamente, describe brevemente qué necesitas o selecciona una opción:
-
-*1* 🖨️ Solicitar tóner
-*2* 🛠️ Registrar servicio técnico
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Hablar con un técnico
-*5* 🏢 Cambiar / ver empresa activa
-
-Escribe *MENU* para volver al menú principal.
+*1.* Solicitar tóner
+*2.* Servicio técnico
+*3.* Asistencia remota
+*4.* Hablar con un técnico
+*5.* Consultar o cambiar empresa
 </field>
             <field name="active">True</field>
         </record>
@@ -416,9 +331,7 @@ Escribe *MENU* para volver al menú principal.
             <field name="title">Respuesta agradecimiento</field>
             <field name="category">fallback</field>
             <field name="body">
-Con mucho gusto, {{partner_name}}. 🙌
-
-Estamos para ayudarte. Si necesitas realizar otra gestión, escribe *MENU*.
+Con mucho gusto, {{partner_name}}. Estamos para ayudarte.
 </field>
             <field name="active">True</field>
         </record>
@@ -427,11 +340,7 @@ Estamos para ayudarte. Si necesitas realizar otra gestión, escribe *MENU*.
             <field name="title">Respuesta despedida</field>
             <field name="category">fallback</field>
             <field name="body">
-Gracias por comunicarte con *ANDES SOLUTION COPIERS*, {{partner_name}}. 👋
-
-Ha sido un gusto atenderte.
-
-Cuando necesites realizar una nueva gestión, puedes escribirnos nuevamente por este mismo medio.
+Gracias por comunicarte con *ANDES SOLUTION COPIERS*, {{partner_name}}. Que tengas un excelente día.
 </field>
             <field name="active">True</field>
         </record>
@@ -440,11 +349,9 @@ Cuando necesites realizar una nueva gestión, puedes escribirnos nuevamente por 
             <field name="title">Operación cancelada</field>
             <field name="category">fallback</field>
             <field name="body">
-✅ *Operación cancelada*
+✅ *Solicitud cancelada*
 
-La gestión que estabas realizando fue cancelada correctamente.
-
-Escribe *MENU* para volver al menú principal.
+Puedes iniciar otra gestión cuando lo necesites.
 </field>
             <field name="active">True</field>
         </record>
@@ -458,143 +365,71 @@ Escribe *MENU* para volver al menú principal.
  ========================================================= 
 -->
         <record id="whatsapp_template_in_break" model="whatsapp.template"><field name="name">in_break</field><field name="title">Horario de refrigerio</field><field name="category">after_hours</field><field name="body">
-🕐 *Horario de refrigerio*
+*Horario de refrigerio*
 
 {{business_message}}
 
-Puedes continuar registrando por este canal:
-*1* 🖨️ Solicitud de tóner
-*2* 🛠️ Servicio técnico
-*5* 🏢 Cambiar / ver empresa activa
+Puedes registrar solicitudes de tóner y servicio técnico. La asistencia remota y la atención directa se reanudarán al finalizar el refrigerio.
+</field><field name="description">Plantilla mostrada cuando el horario comercial está en refrigerio.</field><field name="active">True</field></record><record id="whatsapp_template_ask_anydesk_code" model="whatsapp.template"><field name="name">ask_anydesk_code</field><field name="title">Solicitar datos de RustDesk</field><field name="category">anydesk</field><field name="body">
+*Asistencia remota · RustDesk*
 
-Durante el refrigerio no se encuentra disponible:
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Atención directa con un técnico
+Envíanos una captura de RustDesk con tu ID y contraseña temporal, o escribe los datos aquí. También puedes autorizar la conexión manualmente.
 
-Estas opciones estarán disponibles nuevamente al finalizar el horario de refrigerio.
+Si no tienes el programa, avísanos para enviarte el enlace de descarga.
 
-Escribe *MENU* para volver al menú principal.
-</field><field name="description">Plantilla mostrada cuando el horario comercial está en refrigerio.</field><field name="active">True</field></record><record id="whatsapp_template_ask_anydesk_code" model="whatsapp.template"><field name="name">ask_anydesk_code</field><field name="title">Solicitar código AnyDesk</field><field name="category">anydesk</field><field name="body">
-💻 *Asistencia remota · Código AnyDesk*
-
-Para continuar, envíanos el *código AnyDesk* del equipo o computadora que deseas que revisemos.
-
-El código debe contener entre *6 y 12 dígitos*.
-
-↩️ Escribe *ATRÁS* para regresar.
-🏠 Escribe *MENU* para volver al menú principal.
-❌ Escribe *CANCELAR* para cancelar esta solicitud.
+*ATRÁS* · *MENU* · *CANCELAR*
 </field><field name="description">Solicita el código AnyDesk al iniciar el flujo de soporte remoto.</field><field name="active">True</field></record><record id="whatsapp_template_remote_handoff_created" model="whatsapp.template"><field name="name">remote_handoff_created</field><field name="title">Asistencia remota derivada</field><field name="category">remote</field><field name="body">
-✅ *Solicitud de asistencia remota registrada*
+✅ *Asistencia remota solicitada*
 
-Hemos recibido la información necesaria y la solicitud fue derivada a nuestro equipo técnico.
-
-💻 Código AnyDesk: *{{anydesk_code}}*
-📝 Problema reportado: {{remote_problem}}
-
-Un técnico continuará la atención por este mismo chat cuando tome la solicitud.
-
-Por favor mantén AnyDesk disponible para facilitar la conexión.
+Un técnico se pondrá en contacto contigo por este chat. Indícanos qué configuración o inconveniente necesitas resolver y mantén RustDesk abierto.
 </field><field name="description">Confirmación enviada al completar el flujo remoto y crear el handoff.</field><field name="active">True</field></record><record id="whatsapp_template_navigation_help" model="whatsapp.template"><field name="name">navigation_help</field><field name="title">Ayuda de navegación</field><field name="category">fallback</field><field name="body">
-ℹ️ *Opciones de navegación*
+*Opciones de navegación*
 
-Durante cualquier proceso puedes utilizar:
-
-↩️ *ATRÁS* — regresar al paso anterior
-🏠 *MENU* — volver al menú principal
-❌ *CANCELAR* — cancelar la operación actual
-
-También puedes responder directamente a la pregunta que aparece en pantalla.
+*ATRÁS*: regresar al paso anterior.
+*MENU*: ver opciones.
+*CANCELAR*: cancelar la solicitud.
 </field><field name="description">Ayuda estándar de navegación para todos los flujos.</field><field name="active">True</field></record><record id="whatsapp_template_invalid_option" model="whatsapp.template"><field name="name">invalid_option</field><field name="title">Opción no válida</field><field name="category">error</field><field name="body">
-⚠️ *No pude relacionar esa respuesta con las opciones disponibles*
+⚠️ No pude identificar esa opción. Revisa la lista e inténtalo nuevamente.
 
-Revisa las opciones mostradas e inténtalo nuevamente.
-
-↩️ Escribe *ATRÁS* para regresar al paso anterior.
-🏠 Escribe *MENU* para volver al menú principal.
-❌ Escribe *CANCELAR* para cancelar la operación.
+*ATRÁS* · *MENU* · *CANCELAR*
 </field><field name="description">Respuesta estándar ante una opción inválida dentro de un flujo.</field><field name="active">True</field></record><record id="whatsapp_template_back_step" model="whatsapp.template"><field name="name">back_step</field><field name="title">Regresar al paso anterior</field><field name="category">fallback</field><field name="body">
-↩️ *Regresamos al paso anterior*
-
-Puedes modificar la información solicitada y continuar con el proceso.
-
-Escribe *MENU* si deseas volver al menú principal.
+*Regresamos al paso anterior*
 </field><field name="description">Mensaje estándar al ejecutar la navegación ATRÁS.</field><field name="active">True</field></record><record id="whatsapp_template_human_confirmation" model="whatsapp.template"><field name="name">human_confirmation</field><field name="title">Confirmar atención humana</field><field name="category">confirmation</field><field name="body">
-👨‍💼 *Atención con un asesor*
+¿Deseas que un integrante de nuestro equipo continúe la atención?
 
-¿Deseas que tu conversación sea derivada a un integrante de nuestro equipo?
-
-Responde:
-*SI* — derivar la conversación
-*NO* — continuar con el asistente virtual
-
-También puedes escribir *MENU* para volver al menú principal.
+*SÍ*: solicitar atención.
+*NO*: continuar con el asistente.
 </field><field name="description">Confirmación previa antes de activar intervención humana.</field><field name="active">True</field></record><record id="whatsapp_template_human_confirmation_cancelled" model="whatsapp.template"><field name="name">human_confirmation_cancelled</field><field name="title">Atención humana no solicitada</field><field name="category">human</field><field name="body">
-✅ Continuaremos con el asistente virtual.
-
-Puedes escribir tu consulta o *MENU* para ver las opciones disponibles.
+De acuerdo. Continuaremos con el asistente virtual. ¿En qué puedo ayudarte?
 </field><field name="description">Respuesta cuando el cliente rechaza la derivación humana.</field><field name="active">True</field></record><record id="whatsapp_template_human_unavailable" model="whatsapp.template"><field name="name">human_unavailable</field><field name="title">Atención humana fuera de horario</field><field name="category">after_hours</field><field name="body">
-👨‍💼 *Atención directa con un técnico*
+*Atención directa no disponible*
 
-En este momento la atención directa con nuestro equipo técnico no se encuentra disponible.
-
-Puedes registrar una solicitud de:
-*1* 🖨️ Tóner
-*2* 🛠️ Servicio técnico
-
-La solicitud quedará registrada para ser atendida al retomar el horario correspondiente.
-
-Escribe *MENU* para volver al menú principal.
+Puedes registrar una solicitud de tóner o servicio técnico. Nuestro equipo la revisará al retomar la atención.
 </field><field name="description">Respuesta cuando se solicita un técnico durante refrigerio o fuera de horario.</field><field name="active">True</field></record><record id="whatsapp_template_remote_unavailable" model="whatsapp.template"><field name="name">remote_unavailable</field><field name="title">Asistencia remota fuera de horario</field><field name="category">after_hours</field><field name="body">
-💻 *Asistencia remota*
+*Asistencia remota no disponible*
 
-La asistencia remota requiere la disponibilidad de uno de nuestros técnicos y en este momento no se encuentra disponible.
-
-Puedes registrar un *servicio técnico* y nuestro equipo continuará la atención al retomar el horario correspondiente.
-
-*2* 🛠️ Registrar servicio técnico
-
-Escribe *MENU* para volver al menú principal.
+En este momento no contamos con atención remota. Puedes registrar un servicio técnico para que nuestro equipo lo revise al retomar la atención.
 </field><field name="description">Respuesta cuando se solicita soporte remoto durante refrigerio o fuera de horario.</field><field name="active">True</field></record><record id="whatsapp_template_clarification_first" model="whatsapp.template"><field name="name">clarification_first</field><field name="title">Primera solicitud de aclaración</field><field name="category">fallback</field><field name="body">
-🤔 *Necesito un poco más de información*
+¿Puedes contarnos con un poco más de detalle qué necesitas?
 
-No pude identificar con suficiente seguridad lo que necesitas.
-
-Describe brevemente tu consulta o selecciona una opción:
-
-*1* 🖨️ Solicitar tóner
-*2* 🛠️ Registrar servicio técnico
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Hablar con un técnico
-*5* 🏢 Cambiar / ver empresa activa
-
-Escribe *MENU* para volver al menú principal.
+*1.* Solicitar tóner
+*2.* Servicio técnico
+*3.* Asistencia remota
+*4.* Hablar con un técnico
+*5.* Consultar o cambiar empresa
 </field><field name="description">Primera respuesta cuando la intención no puede determinarse con seguridad.</field><field name="active">True</field></record><record id="whatsapp_template_clarification_human_offer" model="whatsapp.template"><field name="name">clarification_human_offer</field><field name="title">Ofrecer atención humana tras aclaración</field><field name="category">confirmation</field><field name="body">
-🤝 *Podemos derivar tu consulta*
+No pude identificar tu consulta. ¿Deseas que un asesor continúe la atención?
 
-Todavía no pude identificar con suficiente claridad tu solicitud.
-
-¿Deseas que un asesor continúe la atención?
-
-Responde:
-*SI* — solicitar atención de un asesor
-*NO* — continuar con el asistente virtual
-
-También puedes escribir *MENU* para volver al menú principal.
+*SÍ*: solicitar atención.
+*NO*: continuar con el asistente.
 </field><field name="description">Oferta de handoff después de intentos de aclaración fallidos.</field><field name="active">True</field></record><record id="whatsapp_template_toner_after_hours_registered" model="whatsapp.template"><field name="name">toner_after_hours_registered</field><field name="title">Tóner registrado fuera de horario</field><field name="category">toner</field><field name="body">
 ✅ *Solicitud de tóner registrada*
 
-Tu solicitud quedó registrada correctamente.
-
-En este momento nos encontramos fuera del horario de atención disponible para gestión inmediata. Nuestro equipo continuará con la solicitud al retomar sus actividades.
-
-Puedes escribir *MENU* para realizar otra gestión.
+Nuestro equipo continuará la atención al retomar su horario.
 </field><field name="description">Confirmación preparada para solicitudes de tóner registradas fuera de horario.</field><field name="active">True</field></record><record id="whatsapp_template_onsite_after_hours_registered" model="whatsapp.template"><field name="name">onsite_after_hours_registered</field><field name="title">Servicio técnico registrado fuera de horario</field><field name="category">onsite</field><field name="body">
 ✅ *Servicio técnico registrado*
 
-Tu solicitud quedó registrada correctamente y será revisada por nuestro equipo al retomar el horario de atención.
-
-Si necesitas realizar otra gestión, escribe *MENU*.
+Nuestro equipo revisará tu solicitud al retomar su horario.
 </field><field name="description">Confirmación preparada para tickets de servicio registrados fuera de horario.</field><field name="active">True</field></record><record id="whatsapp_auto_response_saludo_hola" model="whatsapp.auto.response">
             <field name="name">Saludo - hola</field>
             <field name="active">True</field>
@@ -605,21 +440,12 @@ Si necesitas realizar otra gestión, escribe *MENU*.
             <field name="match_type">contains</field>
             <field name="applies_to">all</field>
             <field name="response">
-👋 Hola, {{partner_name}}.
+Hola, {{partner_name}}.
 
-Soy el asistente virtual de *ANDES SOLUTION COPIERS*.
-
-🏢 Empresa activa: *{{company_name}}*
+Te damos la bienvenida a *ANDES SOLUTION COPIERS*.
+Empresa: *{{company_name}}*
 
 ¿En qué podemos ayudarte?
-
-*1* 🖨️ Solicitar tóner
-*2* 🛠️ Registrar servicio técnico
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Hablar con un técnico
-*5* 🏢 Cambiar / ver empresa activa
-
-Responde con el *número* de una opción o escribe *MENU*.
 </field>
             <field name="stop_flow">False</field>
             <field name="allow_ai_after">True</field>
@@ -634,21 +460,12 @@ Responde con el *número* de una opción o escribe *MENU*.
             <field name="match_type">contains</field>
             <field name="applies_to">all</field>
             <field name="response">
-☀️ Buenos días, {{partner_name}}.
+Buenos días, {{partner_name}}.
 
-Soy el asistente virtual de *ANDES SOLUTION COPIERS*.
-
-🏢 Empresa activa: *{{company_name}}*
+Te damos la bienvenida a *ANDES SOLUTION COPIERS*.
+Empresa: *{{company_name}}*
 
 ¿En qué podemos ayudarte?
-
-*1* 🖨️ Solicitar tóner
-*2* 🛠️ Registrar servicio técnico
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Hablar con un técnico
-*5* 🏢 Cambiar / ver empresa activa
-
-Responde con el *número* de una opción o escribe *MENU*.
 </field>
             <field name="stop_flow">False</field>
             <field name="allow_ai_after">True</field>
@@ -663,21 +480,12 @@ Responde con el *número* de una opción o escribe *MENU*.
             <field name="match_type">contains</field>
             <field name="applies_to">all</field>
             <field name="response">
-🌤️ Buenas tardes, {{partner_name}}.
+Buenas tardes, {{partner_name}}.
 
-Soy el asistente virtual de *ANDES SOLUTION COPIERS*.
-
-🏢 Empresa activa: *{{company_name}}*
+Te damos la bienvenida a *ANDES SOLUTION COPIERS*.
+Empresa: *{{company_name}}*
 
 ¿En qué podemos ayudarte?
-
-*1* 🖨️ Solicitar tóner
-*2* 🛠️ Registrar servicio técnico
-*3* 💻 Asistencia remota
-*4* 👨‍💼 Hablar con un técnico
-*5* 🏢 Cambiar / ver empresa activa
-
-Responde con el *número* de una opción o escribe *MENU*.
 </field>
             <field name="stop_flow">False</field>
             <field name="allow_ai_after">True</field>
@@ -692,7 +500,9 @@ Responde con el *número* de una opción o escribe *MENU*.
             <field name="match_type">regex</field>
             <field name="applies_to">blocked</field>
             <field name="response">
-⚠️ Este número no se encuentra habilitado actualmente para recibir atención mediante este canal.
+*Atención no disponible*
+
+Este número no está habilitado para este canal. Comunícate con tu contacto habitual de ANDES SOLUTION COPIERS.
 </field>
             <field name="stop_flow">True</field>
             <field name="allow_ai_after">False</field>
@@ -707,11 +517,11 @@ Responde con el *número* de una opción o escribe *MENU*.
             <field name="match_type">regex</field>
             <field name="applies_to">after_hours</field>
             <field name="response">
-🌙 *Fuera de horario de atención*
+*Fuera de horario de atención*
 
 {{business_message}}
 
-Puedes registrar solicitudes de *tóner* y *servicio técnico*. La asistencia remota y la atención directa con un técnico estarán disponibles al retomar nuestro horario.
+Puedes registrar solicitudes de tóner y servicio técnico. La asistencia remota y la atención directa se reanudarán en nuestro horario de atención.
 </field>
             <field name="stop_flow">False</field>
             <field name="allow_ai_after">True</field>
@@ -727,7 +537,9 @@ Puedes registrar solicitudes de *tóner* y *servicio técnico*. La asistencia re
             <field name="match_type">regex</field>
             <field name="applies_to">human</field>
             <field name="response">
-👨‍💼 Tu conversación está siendo atendida por un integrante de nuestro equipo. Por favor mantente atento(a) a este chat.
+*Atención personalizada*
+
+Nuestro equipo continuará la atención por este mismo chat.
 </field>
             <field name="stop_flow">True</field>
             <field name="allow_ai_after">False</field>
@@ -742,7 +554,7 @@ Puedes registrar solicitudes de *tóner* y *servicio técnico*. La asistencia re
             <field name="match_type">contains</field>
             <field name="applies_to">all</field>
             <field name="response">
-Con mucho gusto, {{partner_name}}. 🙌 Si necesitas realizar otra gestión, escribe *MENU*.
+Con mucho gusto, {{partner_name}}. Estamos para ayudarte.
 </field>
             <field name="stop_flow">True</field>
             <field name="allow_ai_after">False</field>
@@ -844,7 +656,7 @@ Con mucho gusto, {{partner_name}}. 🙌 Si necesitas realizar otra gestión, esc
             <field name="pattern">
                 scanner|escáner|escaner|scan|correo|carpeta|configuracion|configuración|no
                 escanea|no llega al correo|carpeta compartida|scan to folder|scan to
-                email|smb|driver|instalar driver|configurar impresora|anydesk|remoto|conexion
+                email|smb|driver|instalar driver|configurar impresora|rustdesk|anydesk|remoto|conexion
                 remota|conexión remota|teamviewer|ip impresora|ip de impresora|no conecta|no puedo
                 imprimir desde mi pc|no imprime desde pc|windows|mac|red|wifi|wi-fi
 </field>
@@ -1353,7 +1165,7 @@ Con mucho gusto, {{partner_name}}. 🙌 Si necesitas realizar otra gestión, esc
 </record>
 
 <record id="whatsapp_intent_rule_anydesk_directo" model="whatsapp.intent.rule">
-    <field name="name">Remoto - AnyDesk directo</field>
+    <field name="name">Remoto - RustDesk / programas de acceso remoto</field>
     <field name="active">True</field>
     <field name="sequence">137</field>
     <field name="priority">96</field>
@@ -1362,7 +1174,7 @@ Con mucho gusto, {{partner_name}}. 🙌 Si necesitas realizar otra gestión, esc
     <field name="target_flow">remote</field>
     <field name="match_type">regex</field>
     <field name="pattern">
-        anydesk|anidesk|codigo anydesk|código anydesk|te paso anydesk|mi anydesk|soporte remoto|asistencia remota|conexion remota|conexión remota|teamviewer|conectarse a mi pc|pueden entrar a mi pc|revisar mi pc|ayuda remota
+        rustdesk|anydesk|anidesk|codigo anydesk|código anydesk|te paso anydesk|mi anydesk|soporte remoto|asistencia remota|conexion remota|conexión remota|teamviewer|conectarse a mi pc|pueden entrar a mi pc|revisar mi pc|ayuda remota
     </field>
     <field name="applies_to">all</field>
     <field name="requires_registered">True</field>
@@ -1518,19 +1330,13 @@ Con mucho gusto, {{partner_name}}. 🙌 Si necesitas realizar otra gestión, esc
     <field name="title">Consulta de horario de atención</field>
     <field name="category">fallback</field>
     <field name="body">
-🕒 *Horario de atención*
+*Horario de atención*
 
-Estado actual:
-*{{business_reason}}*
-
-Horario de hoy:
-{{display_hours}}
-
+Estado: *{{business_reason}}*
+Hoy: {{display_hours}}
 {{business_message}}
 
-Las solicitudes de *tóner* y *servicio técnico* pueden registrarse por este canal incluso fuera del horario de atención.
-
-Escribe *MENU* para volver al menú principal.
+Puedes registrar solicitudes de tóner y servicio técnico fuera de horario.
 </field>
     <field name="active">True</field>
 </record>

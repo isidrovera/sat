@@ -152,9 +152,9 @@ class WhatsappSession(models.Model):
             ("awaiting_service_photo", "Servicio: Esperando foto opcional"),
             ("awaiting_service_confirmation", "Servicio: Esperando confirmación"),
 
-            # Flujo remoto / AnyDesk
-            ("awaiting_anydesk_code", "Remoto: Esperando código AnyDesk"),
-            ("awaiting_remote_problem", "Remoto: Esperando descripción del problema"),
+            # Claves históricas conservadas por compatibilidad con los controladores.
+            ("awaiting_anydesk_code", "Remoto: Esperando datos de conexión"),
+            ("awaiting_remote_problem", "Remoto: Esperando descripción (flujo anterior)"),
 
             # Genéricos
             ("awaiting_human", "Esperando atención humana"),
@@ -366,7 +366,13 @@ class WhatsappSession(models.Model):
             vals["last_intent"] = intent
 
         if user_message:
-            vals["last_user_message"] = user_message
+            # Los datos de acceso pueden llegar en texto libre o mensajes separados.
+            # El técnico consulta el mensaje original en WhatsApp.
+            vals["last_user_message"] = (
+                "[Mensaje de asistencia remota recibido]"
+                if self.current_flow == "remote"
+                else user_message
+            )
 
         if bot_message:
             vals["last_bot_message"] = bot_message
@@ -408,10 +414,10 @@ class WhatsappSession(models.Model):
             return {}
         try:
             return json.loads(self.conversation_context)
-        except Exception as e:
+        except Exception:
             _logger.error(
-                "[WA-SESSION] Error parseando contexto sesión id=%s error=%s contexto=%r",
-                self.id, str(e), self.conversation_context,
+                "[WA-SESSION] Error parseando contexto sesión id=%s",
+                self.id,
             )
             return {}
 

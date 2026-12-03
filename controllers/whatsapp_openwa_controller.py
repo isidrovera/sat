@@ -316,6 +316,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                 'flow':active.current_flow if active else 'none',
                 'step':active.conversation_state if active else 'idle',
                 'pendingConfirmation':bool(context.get('pending_human_confirmation')),
+                 'remoteRustdesk':bool(active and active.current_flow=='remote' and active.conversation_state=='awaiting_anydesk_code' and context.get('remote_provider')=='rustdesk'),
                 'referenceNow':self._now_lima().isoformat(), 'timezone':'America/Lima',
                 'businessStatus':self._compute_business_status(),
                 'memoryKey':payload['sessionId']+':partner:'+str(partner.id)}
@@ -328,10 +329,18 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                            previous.response.startswith('*Menú de atención*') and
                            previous.write_date and previous.write_date >= fields.Datetime.now()-timedelta(minutes=15))
         context = self._get_session_context_safe(session)
-        return request.env['whatsapp.intent.rule'].sudo()._conversation_route(
+        result = request.env['whatsapp.intent.rule'].sudo()._conversation_route(
             event.message or '', current_flow=session.current_flow if session else 'none',
             step=session.conversation_state if session else 'idle', menu_active=menu_active,
             pending_confirmation=bool(context.get('pending_human_confirmation')))
+        # Los datos de conexión y las dificultades de RustDesk son entradas
+        # del flujo, no consultas generales para la memoria del agente.
+        if (session and session.current_flow == 'remote'
+                and result['route'] not in ('command', 'menu_option', 'social')
+                and event.message_type == 'text'):
+            if self._remote_help_action(event.message or '') or self._remote_extract_text(event.message or '', context):
+                return dict(result, route='flow_input', intent='flow_input')
+        return result
 
     def _calendar_answer(self, calendar):
         if not isinstance(calendar, dict):
@@ -398,7 +407,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             return '\n'.join(lines) if len(lines)>1 else 'No encontramos solicitudes recientes autorizadas.'
         return None
 
-    def _business(self,event,partner,intent,answer,analysis,photo=None,calendar=None):
+    def _business(self,event,partner,intent,answer,analysis,photo=None,calendar=None,rustdesk=None):
         chat=event.chat_id
         companies = self._ai_authorized_companies(partner)
         if partner.whatsapp_active_company_id and partner.whatsapp_active_company_id not in companies:
@@ -420,7 +429,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             if intent == 'menu':
                 if active or pending_human:
                     return self._ready(event, 'Tienes una solicitud pendiente. Puedes continuarla, escribir CANCELAR o preguntar directamente por otro tema.')
-                return self._ready(event, '*Menú de atención*\n\n1. Solicitar tóner\n2. Servicio técnico\n3. Asistencia remota\n4. Hablar con un técnico\n5. Consultar o cambiar empresa\n\nTambién puedes escribir directamente tu consulta.')
+                return self._ready(event, '*Menú de atención*\n\n*1.* 🖨️ Solicitar tóner\n*2.* 🛠️ Servicio técnico\n*3.* 💻 Asistencia remota\n*4.* 👨‍🔧 Hablar con un técnico\n*5.* 🏢 Consultar o cambiar empresa\n\nSelecciona una opción o cuéntame qué necesitas.')
             if intent == 'business_hours':
                 return self._ready(event, self._calendar_answer(calendar))
             if intent in ('sales','billing'):
@@ -449,6 +458,8 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             if intent in ('human','remote_service') and not self._compute_business_status().get('is_open'):
                 calendar_now = self._get_conversation_calendar_context(include_next=True)
                 return self._ready(event, 'Por el momento no contamos con atención inmediata. Puedes registrar una solicitud de servicio técnico.\n\n'+self._format_conversation_calendar(calendar_now))
+            if intent == 'remote_service' and active and current.current_flow == 'remote':
+                return self._ready(event, self._remote_missing_reply(context))
             if intent in ('toner','onsite_service','remote_service') and (active or pending_human):
                 return self._ready(event, 'Tienes una solicitud en curso. Si deseas iniciar otra, escribe CANCELAR primero. Puedes seguir consultándome otros temas sin perder tu solicitud.')
             if intent == 'chat' and partner.whatsapp_requires_company_selection and re.fullmatch(r'[0-9]+', (event.message or '').strip()):
@@ -468,14 +479,25 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                 return self._ready(event, '¿A qué solicitud u opción te refieres? Puedes escribir MENU para ver las opciones.')
         # No tratar una transcripción/imagen/archivo como consentimiento de registro.
         photo_step=bool(current and current.current_flow=='onsite' and current.conversation_state=='awaiting_service_photo' and not current.is_conversation_expired())
+        remote_photo_step=bool(current and current.current_flow=='remote' and current.conversation_state=='awaiting_anydesk_code' and context.get('remote_provider')=='rustdesk' and not current.is_conversation_expired())
         photo_ok=False
-        if photo_step and event.message_type=='image' and isinstance(photo,dict):
+        mime=encoded=None
+        if (photo_step or remote_photo_step) and event.message_type=='image' and isinstance(photo,dict):
             mime=photo.get('mime'); encoded=photo.get('data')
             if mime in ('image/jpeg','image/png','image/webp') and isinstance(encoded,str) and len(encoded)<=7_000_000:
                 try:
                     raw=base64.b64decode(encoded,validate=True)
                     photo_ok=bool(raw and (mime=='image/jpeg' and raw.startswith(b'\xff\xd8\xff') or mime=='image/png' and raw.startswith(b'\x89PNG\r\n\x1a\n') or mime=='image/webp' and raw[:4]==b'RIFF' and raw[8:12]==b'WEBP'))
                 except (ValueError,binascii.Error): pass
+        if remote_photo_step and event.message_type != 'text':
+            if not partner.whatsapp_allow_human_transfer:
+                return self._ready(event, 'Tu contacto no tiene autorización para solicitar soporte remoto.')
+            if not self._compute_business_status().get('is_open'):
+                return self._ready(event, self._remote_unavailable_reply(partner, current))
+            if not photo_ok:
+                return self._ready(event, '📷 Envíanos una captura legible de RustDesk o escribe los datos de conexión.')
+            # Un archivo no autoriza otras operaciones; solo continúa el flujo remoto activo.
+            intent = 'flow_input'
         if event.message_type != 'text' and not photo_ok:
             info = analysis.strip()[:650] if isinstance(analysis,str) else ''
             return self._ready(event, ('Recibí tu archivo. ' + ('Interpretación automática: '+info+'\n\n' if info else '') + 'Para continuar, escribe tu solicitud o responde por texto al paso pendiente. No se registró ninguna operación a partir del archivo.'))
@@ -520,15 +542,23 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         # Motor SAT existente: empresa, menús, colores, contómetros, evidencias y confirmación.
         identifiers={'phone':chat.phone or partner.whatsapp_number,'jid':partner.whatsapp_jid,'lid':chat.lid or partner.whatsapp_lid,'raw_jid':event.address}
         payload={'message':event.message or '', 'message_type':'text', 'external_message_id':'openwa:'+event.session_key+':'+event.message_key,'ai_provider':'gemini','ai_intent':intent if intent in ('toner','onsite_service','remote_service','business_hours','billing','sales') else False,'ai_confidence':1.0}
+        verified_rustdesk = False
         if photo_ok:
             payload.update({'message_type':'image','media_type':'image','media_mimetype':mime,'filename':'evidencia-whatsapp','media_id':event.message_key})
-        request.update_context(sat_openwa_conversation=True, sat_openwa_verified_partner=partner.id, sat_openwa_photo_data=encoded if photo_ok else False, sat_openwa_photo_mime=mime if photo_ok else False, sat_openwa_created_toner=False, sat_openwa_customer_id=False)
+            if remote_photo_step and isinstance(rustdesk, dict):
+                # Contrato del analizador autenticado, vinculado al evento por token.
+                # Nunca aceptar estos datos desde el texto o caption del cliente.
+                if rustdesk.get('is_rustdesk') is True and rustdesk.get('readable') is True:
+                    verified_rustdesk = {'is_rustdesk': True, 'readable': True,
+                                         'id': self._remote_valid_id(rustdesk.get('id')) or None,
+                                         'password': self._remote_valid_password(rustdesk.get('password')) or None}
+        request.update_context(sat_openwa_conversation=True, sat_openwa_verified_partner=partner.id, sat_openwa_photo_data=encoded if photo_ok else False, sat_openwa_photo_mime=mime if photo_ok else False, sat_openwa_rustdesk_analysis=verified_rustdesk, sat_openwa_created_toner=False, sat_openwa_customer_id=False)
         created_toner=False
         try:
             result=self._process_whatsapp_conversation('/sat/whatsapp/process',payload,identifiers,start_ts=time.time())
             created_toner=request.env.context.get('sat_openwa_created_toner')
         finally:
-            request.update_context(sat_openwa_conversation=False, sat_openwa_verified_partner=False, sat_openwa_photo_data=False, sat_openwa_photo_mime=False, sat_openwa_customer_id=False, sat_openwa_created_toner=False)
+            request.update_context(sat_openwa_conversation=False, sat_openwa_verified_partner=False, sat_openwa_photo_data=False, sat_openwa_photo_mime=False, sat_openwa_rustdesk_analysis=False, sat_openwa_customer_id=False, sat_openwa_created_toner=False)
         if not isinstance(result,dict) or result.get('ok') is not True or result.get('duplicate') or result.get('blocked'):
             event.write({'status':'ignored'})
             return {'ok':True,'route':'stop'}
@@ -644,7 +674,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                             analysis=data.get('analysis') if isinstance(data.get('analysis'),str) else ''
                             try:
                                 with request.env.cr.savepoint():
-                                    result = self._business(event, partner, intent, answer[:2000], analysis[:2000], data.get('photo'), data.get('calendar'))
+                                    result = self._business(event, partner, intent, answer[:2000], analysis[:2000], data.get('photo'), data.get('calendar'), data.get('rustdesk'))
                             except Exception:
                                 _logger.exception('[SAT-OPENWA-AI] Operación fallida: dispatch | event=%s intent=%s', event.id, intent)
                                 # Se ha revertido el negocio; comprobar nuevamente identidad y permisos.

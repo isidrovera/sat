@@ -31,20 +31,10 @@ class WhatsAppTonerMixin:
     # Presentación / navegación
     # ==========================================================
     def _toner_navigation_footer(self, include_back=True):
-        if hasattr(self, "_flow_navigation_footer"):
-            try:
-                return self._flow_navigation_footer(
-                    include_back=include_back
-                )
-            except Exception:
-                pass
-
-        lines = []
-        if include_back:
-            lines.append("↩️ Escribe *ATRÁS* para regresar al paso anterior.")
-        lines.append("🏠 Escribe *MENU* para volver al menú principal.")
-        lines.append("❌ Escribe *CANCELAR* para cancelar la solicitud.")
-        return "\n".join(lines)
+        # Navegación compacta: conserva los comandos existentes.
+        commands = ["↩️ *ATRÁS*"] if include_back else []
+        commands.extend(["🏠 *MENU*", "❌ *CANCELAR*"])
+        return " | ".join(commands)
 
     def _toner_business_status_safe(self):
         try:
@@ -291,15 +281,11 @@ class WhatsAppTonerMixin:
 
         if recent:
             lines.append(
-                "Estos contadores se encuentran dentro de la ventana "
-                "de actualización de 48 horas y serán utilizados "
-                "automáticamente."
+                "Usaré estas lecturas automáticamente (actualizadas en las últimas 48 horas)."
             )
         else:
             lines.append(
-                "Los contadores no están suficientemente actualizados "
-                "o se encuentran incompletos. Por seguridad te solicitaré "
-                "la lectura actual."
+                "Necesito una lectura actual porque los datos registrados no están actualizados o están incompletos."
             )
 
         return "\n".join(lines)
@@ -371,26 +357,22 @@ class WhatsAppTonerMixin:
             },
         ]
 
-        lines = [
-            "🎨 *Selecciona el tóner o color que necesitas*",
-            "",
-        ]
+        lines = ["🎨 *¿Qué color de tóner necesitas?*", ""]
+        icons = {"black": "⚫", "cyan": "🔵", "magenta": "🟣",
+                 "yellow": "🟡", "cmyk": "📦", "other": "❔"}
+        display = {"cyan": "Cian", "yellow": "Amarillo",
+                   "cmyk": "Kit completo CMYK", "other": "No estoy seguro"}
         for option in options:
-            lines.append(
-                "*%s* %s" % (
-                    option["position"],
-                    option["label"],
-                )
-            )
+            code = option["code"]
+            lines.append("*%s.* %s %s" % (
+                option["position"], icons.get(code, ""),
+                display.get(code, option["label"]),
+            ))
 
         lines.extend([
             "",
-            "Puedes elegir *uno o varios colores*.",
-            "Responde con los números separados por *coma*.",
-            "Ejemplos: *1* · *1,3* · *3,4,2* · *1, 3*",
-            "",
-            "Si eliges *5*, se tomará como kit completo CMYK.",
-            "La opción *6* no puede combinarse con otros colores.",
+            "Responde con un número o varios separados por coma: *1,3*.",
+            "*5*: los cuatro colores. *6*: solo esa opción.",
         ])
 
         return {
@@ -715,7 +697,7 @@ class WhatsAppTonerMixin:
             msg = [
                 "📊 *Contadores verificados*",
                 "",
-                "Utilizaré los contadores registrados recientemente:",
+                "Usaré las últimas lecturas registradas:",
                 "• B/N: *%s*" % vals["counter_bn"],
             ]
             if is_color:
@@ -729,8 +711,7 @@ class WhatsAppTonerMixin:
             msg.extend([
                 "",
                 "📝 *Observaciones*",
-                "¿Deseas agregar alguna observación a la solicitud?",
-                "Si no deseas agregar ninguna, responde *NO*.",
+                "Escribe una observación o responde *NO* para continuar.",
                 "",
                 self._toner_navigation_footer(include_back=True),
             ])
@@ -762,38 +743,39 @@ class WhatsAppTonerMixin:
             fallback_label=context.get("toner_color") or "",
         )
 
-        lines = [
-            "✅ *Confirma tu solicitud de tóner*",
-            "",
-            "🖨️ Equipo: *%s*" % (context.get("machine_label") or ""),
-            "⚙️ Tipo: %s" % ("Color" if is_color else "Monocromático"),
-            "🎨 Tóner solicitado: *%s*" % colors_label,
-            "📦 Cantidad: *%s*" % (context.get("toner_quantity") or "1"),
-            "📊 Contador B/N: *%s*" % (context.get("counter_bn") or ""),
-        ]
-
-        if is_color:
-            lines.append(
-                "📊 Contador color: *%s*"
-                % (context.get("counter_color") or "")
-            )
-
-        if context.get("counter_source") == "alquiler":
-            lines.append("🔄 Contadores cargados automáticamente: Sí")
-            if context.get("counter_date_text"):
-                lines.append(
-                    "🕒 Fecha de lectura: %s"
-                    % context.get("counter_date_text")
-                )
-
+        lines = ["📋 *Confirma tu solicitud de tóner*", ""]
+        if context.get("machine_label"):
+            lines.append("🖨️ %s" % context["machine_label"])
+        lines.extend(["", "*Tóner solicitado*"])
+        icons = {"black": "⚫ Negro", "cyan": "🔵 Cian",
+                 "magenta": "🟣 Magenta", "yellow": "🟡 Amarillo"}
+        quantity = context.get("toner_quantity") or "1"
+        colors = context.get("toner_colors") or []
+        if isinstance(colors, str):
+            colors = [colors]
+        if colors:
+            for color in colors:
+                lines.append("%s: *%s* unidad(es)" % (
+                    icons.get(color, color), quantity))
+        else:
+            lines.append("%s: *%s* unidad(es)" % (colors_label, quantity))
         lines.extend([
-            "📝 Observaciones: %s"
-            % (context.get("observations") or "Sin observaciones"),
-            "",
-            "Responde:",
-            "*SI* — registrar la solicitud",
-            "*ATRÁS* — modificar el paso anterior",
-            "*CANCELAR* — cancelar la solicitud",
+            "", "📊 *Contómetros*",
+            "B/N: *%s*" % (context.get("counter_bn") or ""),
+        ])
+        if is_color:
+            lines.append("Color: *%s*" % (context.get("counter_color") or ""))
+        if context.get("counter_source") == "alquiler":
+            lines.append("Lecturas automáticas")
+            if context.get("counter_date_text"):
+                lines.append("Actualización: %s" % context["counter_date_text"])
+        if context.get("observations"):
+            lines.extend(["", "📝 Observaciones: %s" % context["observations"]])
+        lines.extend([
+            "", "¿Los datos son correctos?",
+            "✅ *SI* — Registrar",
+            "↩️ *ATRÁS* — Corregir",
+            "❌ *NO* o *CANCELAR* — Cancelar",
         ])
 
         return "\n".join(lines)
@@ -985,12 +967,10 @@ class WhatsAppTonerMixin:
             machines,
             (
                 "🖨️ *Solicitud de tóner · Paso 1*\n\n"
-                "Selecciona el equipo para el cual necesitas tóner.\n"
-                "Responde con el *número* correspondiente:"
+                "¿Para qué equipo necesitas tóner?"
             ),
             footer=(
-                "Después de seleccionar el equipo continuaremos con el "
-                "tipo de tóner, cantidad y contadores.\n\n"
+                "Responde con el *número* del equipo.\n\n"
                 + self._toner_navigation_footer(include_back=True)
             ),
             include_link=False,
@@ -1142,7 +1122,7 @@ class WhatsAppTonerMixin:
                     "⚫ Este equipo es monocromático, por lo que se "
                     "seleccionó automáticamente *tóner negro*.\n\n"
                     "📦 *Solicitud de tóner · Cantidad*\n"
-                    "¿Cuántos tóner necesitas? Responde únicamente con un número.\n\n"
+                    "¿Cuántas unidades necesitas? Responde con un número del 1 al 10.\n\n"
                     "%s"
                 ) % (
                     machine_label,
@@ -1260,8 +1240,8 @@ class WhatsAppTonerMixin:
             return (
                 "✅ Tóner seleccionado: *%s*\n\n"
                 "📦 *Solicitud de tóner · Cantidad*\n"
-                "¿Cuántos tóner necesitas? Responde únicamente con un número.\n"
-                "La cantidad se aplicará a *cada color seleccionado*.\n\n"
+                "¿Cuántas unidades necesitas? Responde con un número del 1 al 10.\n"
+                "Cantidad por cada color seleccionado.\n\n"
                 "%s"
             ) % (
                 color_label,
@@ -1298,8 +1278,8 @@ class WhatsAppTonerMixin:
                 return (
                     "✅ Continuaremos con: *%s*\n\n"
                     "📦 *Solicitud de tóner · Cantidad*\n"
-                    "¿Cuántos tóner necesitas? Responde únicamente con un número.\n"
-                    "La cantidad se aplicará a *cada color seleccionado*.\n\n"
+                    "¿Cuántas unidades necesitas? Responde con un número del 1 al 10.\n"
+                    "Cantidad por cada color seleccionado.\n\n"
                     "%s"
                 ) % (
                     color_label,
@@ -1479,8 +1459,7 @@ class WhatsAppTonerMixin:
 
             return (
                 "📝 *Observaciones*\n\n"
-                "¿Deseas agregar alguna observación a la solicitud? "
-                "Si no deseas agregar ninguna, responde *NO*.\n\n"
+                "Escribe una observación o responde *NO* para continuar.\n\n"
                 + self._toner_navigation_footer(include_back=True)
             )
 
@@ -1519,8 +1498,7 @@ class WhatsAppTonerMixin:
 
             return (
                 "📝 *Observaciones*\n\n"
-                "¿Deseas agregar alguna observación a la solicitud? "
-                "Si no deseas agregar ninguna, responde *NO*.\n\n"
+                "Escribe una observación o responde *NO* para continuar.\n\n"
                 + self._toner_navigation_footer(include_back=True)
             )
 
@@ -1608,13 +1586,27 @@ class WhatsAppTonerMixin:
                     rec.id,
                 )
 
-                return (
-                    "✅ *Solicitud de tóner registrada correctamente*\n\n"
-                    "Número de referencia: *%s*\n\n"
-                    "Nuestro equipo continuará con la gestión de acuerdo "
-                    "con el proceso de atención correspondiente.\n\n"
-                    "Escribe *MENU* si deseas realizar otra gestión."
-                ) % (rec.display_name or rec.id)
+                lines = [
+                    "✅ *¡Solicitud de tóner registrada!*",
+                    "",
+                    "📋 Referencia: *%s*" % (rec.display_name or rec.id),
+                ]
+                if context.get("machine_label"):
+                    lines.extend(["", "🖨️ %s" % context["machine_label"]])
+                colors = context.get("toner_colors") or []
+                if isinstance(colors, str):
+                    colors = [colors]
+                if colors:
+                    lines.extend([
+                        "🎨 Tóner: %s" % self._toner_colors_label(colors),
+                        "📦 Cantidad por color: *%s*" % (context.get("toner_quantity") or "1"),
+                    ])
+                lines.extend([
+                    "",
+                    "Nuestro equipo continuará con la atención de tu solicitud.",
+                    "¡Gracias por comunicarte con nosotros!",
+                ])
+                return "\n".join(lines)
 
             handoff, human_active, business_status = (
                 self._toner_create_handoff_safe(

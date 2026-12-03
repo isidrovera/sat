@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError, UserError
@@ -87,7 +88,7 @@ class WhatsappHandoff(models.Model):
 
     handoff_type = fields.Selection(
         selection=[
-            ("remote_support", "Soporte remoto / AnyDesk"),
+            ("remote_support", "Soporte remoto"),
             ("onsite_support", "Soporte presencial"),
             ("unknown_intent", "Intención no reconocida"),
             ("complex_inquiry", "Consulta compleja"),
@@ -165,6 +166,19 @@ class WhatsappHandoff(models.Model):
         string="Código AnyDesk",
         index=True,
         help="Si la derivación es por soporte remoto, código AnyDesk del cliente.",
+    )
+
+    remote_provider = fields.Selection(
+        [("anydesk", "AnyDesk"), ("rustdesk", "RustDesk")],
+        string="Programa de asistencia remota", index=True, copy=False,
+    )
+    rustdesk_id = fields.Char(string="ID RustDesk", index=True, copy=False)
+    rustdesk_password_mask = fields.Char(
+        string="Contraseña temporal (parcial)", copy=False,
+        help="Solo referencia enmascarada. Consultar el mensaje original de WhatsApp.",
+    )
+    rustdesk_manual_authorization = fields.Boolean(
+        string="Autorización manual de conexión", copy=False,
     )
 
     media_ids = fields.Many2many(
@@ -612,17 +626,61 @@ class WhatsappHandoff(models.Model):
             default_reason="Soporte remoto solicitado por cliente.",
         )
 
-        if anydesk_code:
+        remote_vals = {}
+        if context.get("remote_provider") == "rustdesk":
+            flow = context.get("flow_context") or {}
+            if not isinstance(flow, dict):
+                raise ValidationError(_("Contexto RustDesk inválido."))
+            remote_id = str(flow.get("rustdesk_id") or "").strip()
+            mask = str(flow.get("rustdesk_password_mask") or "").strip()
+            manual = flow.get("rustdesk_manual_authorization") is True
+            if not re.fullmatch(r"[0-9]{6,20}", remote_id):
+                raise ValidationError(_("ID RustDesk inválido."))
+            # Aceptar solo una máscara; jamás guardar aquí una contraseña íntegra.
+            if mask and not re.fullmatch(r"[•*]{2,32}[^\s•*]{0,2}", mask):
+                raise ValidationError(_("La contraseña temporal debe estar enmascarada."))
+            if not mask and not manual:
+                raise ValidationError(_("Faltan datos de autorización de RustDesk."))
+            if media:
+                for item in media:
+                    if (not session or item.session_id != session or
+                            item.partner_id != partner or item.media_type != "image"):
+                        raise ValidationError(_("La captura no pertenece a esta solicitud."))
+            safe_flow = {
+                "remote_provider": "rustdesk", "rustdesk_id": remote_id,
+                "rustdesk_password_mask": mask or False,
+                "rustdesk_manual_authorization": manual,
+            }
+            reference = flow.get("rustdesk_password_message_id")
+            if isinstance(reference, str) and len(reference) <= 512:
+                safe_flow["rustdesk_password_message_id"] = reference
+            if media:
+                safe_flow["rustdesk_media_id"] = media[0].id
+            context = {
+                "remote_provider": "rustdesk", "flow_context": safe_flow,
+                "reason": "Solicitud de asistencia remota RustDesk.",
+                "pending_until_business_hours": bool(context.get("pending_until_business_hours")),
+            }
+            reason = context["reason"]
+            anydesk_code = False
+            initial_message = "Asistencia remota RustDesk | ID: %s" % remote_id
+            remote_vals = {
+                "remote_provider": "rustdesk", "rustdesk_id": remote_id,
+                "rustdesk_password_mask": mask or False,
+                "rustdesk_manual_authorization": manual,
+            }
+        elif anydesk_code:
             context["anydesk_code"] = anydesk_code
+            remote_vals = {"remote_provider": "anydesk"}
 
         _logger.info(
             "[WA-HANDOFF] Creando remote_support | "
-            "partner=%s session=%s machine=%s anydesk=%s "
+            "partner=%s session=%s machine=%s provider=%s "
             "pending_after_hours=%s",
             partner.id if partner else False,
             session.id if session else False,
             machine.id if machine else False,
-            anydesk_code or False,
+            remote_vals.get("remote_provider") or "unspecified",
             bool(context.get("pending_until_business_hours")),
         )
 
@@ -642,12 +700,14 @@ class WhatsappHandoff(models.Model):
             "initial_message": initial_message or False,
             "context_data": context,
             "reason": reason,
+            **remote_vals,
         })
 
-        self._attach_media_safe(
-            handoff,
-            media=media,
-        )
+        if remote_vals.get("remote_provider") == "rustdesk" and media:
+            # La vinculación debe completarse antes de activar modo humano.
+            handoff.write({"media_ids": [(4, item.id) for item in media]})
+        else:
+            self._attach_media_safe(handoff, media=media)
 
         return handoff
 
