@@ -216,12 +216,12 @@ class WhatsAppMachineMixin:
     ):
         return field_name in model._fields
 
-    def _get_machine_label(self, machine):
+    def _get_machine_label_parts(self, machine):
         """
-        Construye una etiqueta legible para WhatsApp.
+        Obtiene modelo, serie y área de instalación para WhatsApp.
 
         Se mantiene la misma prioridad funcional:
-        modelo -> nombre -> serie -> ubicación.
+        modelo -> nombre -> serie -> área de instalación.
         """
         name = (
             machine.display_name
@@ -266,50 +266,19 @@ class WhatsAppMachineMixin:
                 serie = machine[field]
                 break
 
-        ubicacion = ""
+        area = machine.ubicacion_instalacion if "ubicacion_instalacion" in machine._fields else False
+        clean = lambda value: " ".join(str(value or "").split())
+        return clean(model_name or name), clean(serie), clean(area)
 
-        for field in [
-            "ubicacion",
-            "location",
-            "direccion",
-            "address",
-            "oficina",
-            "area",
-        ]:
-            if (
-                field in machine._fields
-                and machine[field]
-            ):
-                value = machine[field]
-                ubicacion = (
-                    value.display_name
-                    if hasattr(value, "display_name")
-                    else str(value)
-                )
-                break
-
-        parts = []
-
-        if model_name:
-            parts.append(
-                str(model_name).strip()
-            )
-        else:
-            parts.append(
-                str(name).strip()
-            )
-
+    def _get_machine_label(self, machine):
+        """Etiqueta compacta sin dirección completa, también para confirmaciones."""
+        model_name, serie, area = self._get_machine_label_parts(machine)
+        label = model_name
         if serie:
-            parts.append(
-                "Serie: %s" % serie
-            )
-
-        if ubicacion:
-            parts.append(
-                "Ubicación: %s" % ubicacion
-            )
-
-        return " | ".join(parts)
+            label += " | Serie: %s" % serie
+        if area:
+            label += " | Área de instalación: %s" % area
+        return label
 
     def _record_matches_partner_company(
         self,
@@ -636,21 +605,16 @@ class WhatsAppMachineMixin:
             "",
         ]
 
-        index = 1
-
-        for machine in machines:
-            label = self._get_machine_label(
-                machine
-            )
-
-            lines.append(
-                "*%s* 🖨️ %s"
-                % (
-                    index,
-                    label,
-                )
-            )
-            index += 1
+        for index, machine in enumerate(machines, start=1):
+            model_name, serie, area = self._get_machine_label_parts(machine)
+            if index > 1:
+                lines.append("")
+            label = "*%s. %s*" % (index, model_name)
+            if serie:
+                label += " | Serie: %s" % serie
+            lines.append(label)
+            if area:
+                lines.append("📍 %s" % area)
 
         if include_link and link:
             lines.extend([
