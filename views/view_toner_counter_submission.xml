@@ -44,7 +44,7 @@
                     <header>
                         <button name="action_start_review" type="object" string="Iniciar Evaluación" class="btn-primary" invisible="state not in ['recibida', 'devuelta']" icon="fa-search"/>
                         <button name="action_send_to_management" type="object" string="Enviar a Gerencia" class="btn-primary" invisible="state != 'evaluacion'" icon="fa-paper-plane"/>
-                        <button name="action_management_approve" type="object" string="Aprobar" class="btn-success" invisible="state != 'pendiente_gerencia'" icon="fa-check"/>
+                        <button name="action_management_approve" groups="base.group_system" type="object" string="Aprobar" class="btn-success" invisible="state != 'pendiente_gerencia'" icon="fa-check"/>
                         <button name="action_return_for_correction" type="object" string="Devolver" class="btn-secondary" invisible="state != 'pendiente_gerencia'" icon="fa-reply"/>
                         <button name="action_management_reject" type="object" string="Rechazar" class="btn-danger" invisible="state != 'pendiente_gerencia'" icon="fa-times"/>
                         <button name="action_send_to_sales_confirmation" type="object" string="Enviar a Confirmación de Stock" class="btn-primary" invisible="state != 'aprobada_gerencia'" icon="fa-cubes"/>
@@ -127,12 +127,14 @@
                                 <group string="Resumen de Contadores" class="o_toner_panel">
                                     <group class="o_toner_inner_group">
                                         <field name="counter_bn" readonly="source != 'manual' or state not in ['recibida', 'devuelta']"/>
-                                        <field name="previous_counter_bn"/>
+                                        <field name="previous_counter_bn" readonly="state not in ['recibida', 'evaluacion', 'devuelta']" force_save="1"/>
+                                        <field name="manual_base_bn" readonly="state not in ['recibida', 'evaluacion', 'devuelta']"/>
                                         <field name="copies_bn_period" readonly="1"/>
                                     </group>
                                     <group invisible="tipo_maquina_id != 'color'" class="o_toner_inner_group">
                                         <field name="counter_color" readonly="source != 'manual' or state not in ['recibida', 'devuelta']"/>
-                                        <field name="previous_counter_color" readonly="1" force_save="1" string="Base color de referencia (ver tarjetas)"/>
+                                        <field name="previous_counter_color" readonly="state not in ['recibida', 'evaluacion', 'devuelta']" force_save="1" string="Contador color anterior"/>
+                                        <field name="manual_base_color" readonly="state not in ['recibida', 'evaluacion', 'devuelta']"/>
                                         <field name="copies_color_period" readonly="1" string="Copias color de referencia"/>
                                     </group>
                                 </group>
@@ -176,9 +178,9 @@
                                                 <field name="toner_brand_black_id" options="{'no_create': True}" readonly="state not in ['recibida', 'devuelta', 'evaluacion', 'pendiente_gerencia', 'aprobada_gerencia', 'confirmacion_ventas', 'lista_despacho']"/>
                                             </div>
                                             <field name="history_available_black" invisible="1"/>
-                                            <div class="alert alert-info mt-3 mb-0" invisible="history_available_black">Sin historial verificable para este color.</div>
-                                            <div class="o_toner_history mt-3" invisible="not history_available_black">
-                                                <div class="o_toner_section_heading">Consumo desde la última entrega</div>
+                                            <div class="alert alert-info mt-3 mb-0" invisible="history_available_black or base_counter_black">Sin historial verificable para este color.</div>
+                                            <div class="o_toner_history mt-3" invisible="not history_available_black and not base_counter_black and not requiere_toner_black">
+                                                <div class="o_toner_section_heading">Consumo desde el contador de referencia</div>
                                                 <div class="o_toner_field_row">
                                                     <label for="last_delivery_date_black" string="Última entrega"/>
                                                     <field name="last_delivery_date_black" readonly="1"/>
@@ -244,9 +246,9 @@
                                                 <field name="toner_brand_cyan_id" options="{'no_create': True}" readonly="state not in ['recibida', 'devuelta', 'evaluacion', 'pendiente_gerencia', 'aprobada_gerencia', 'confirmacion_ventas', 'lista_despacho']"/>
                                             </div>
                                             <field name="history_available_cyan" invisible="1"/>
-                                            <div class="alert alert-info mt-3 mb-0" invisible="history_available_cyan">Sin historial verificable para este color.</div>
-                                            <div class="o_toner_history mt-3" invisible="not history_available_cyan">
-                                                <div class="o_toner_section_heading">Consumo desde la última entrega</div>
+                                            <div class="alert alert-info mt-3 mb-0" invisible="history_available_cyan or base_counter_cyan">Sin historial verificable para este color.</div>
+                                            <div class="o_toner_history mt-3" invisible="not history_available_cyan and not base_counter_cyan and not requiere_toner_cyan">
+                                                <div class="o_toner_section_heading">Consumo desde el contador de referencia</div>
                                                 <div class="o_toner_field_row">
                                                     <label for="last_delivery_date_cyan" string="Última entrega"/>
                                                     <field name="last_delivery_date_cyan" readonly="1"/>
@@ -312,9 +314,9 @@
                                                 <field name="toner_brand_magenta_id" options="{'no_create': True}" readonly="state not in ['recibida', 'devuelta', 'evaluacion', 'pendiente_gerencia', 'aprobada_gerencia', 'confirmacion_ventas', 'lista_despacho']"/>
                                             </div>
                                             <field name="history_available_magenta" invisible="1"/>
-                                            <div class="alert alert-info mt-3 mb-0" invisible="history_available_magenta">Sin historial verificable para este color.</div>
-                                            <div class="o_toner_history mt-3" invisible="not history_available_magenta">
-                                                <div class="o_toner_section_heading">Consumo desde la última entrega</div>
+                                            <div class="alert alert-info mt-3 mb-0" invisible="history_available_magenta or base_counter_magenta">Sin historial verificable para este color.</div>
+                                            <div class="o_toner_history mt-3" invisible="not history_available_magenta and not base_counter_magenta and not requiere_toner_magenta">
+                                                <div class="o_toner_section_heading">Consumo desde el contador de referencia</div>
                                                 <div class="o_toner_field_row">
                                                     <label for="last_delivery_date_magenta" string="Última entrega"/>
                                                     <field name="last_delivery_date_magenta" readonly="1"/>
@@ -380,9 +382,9 @@
                                                 <field name="toner_brand_yellow_id" options="{'no_create': True}" readonly="state not in ['recibida', 'devuelta', 'evaluacion', 'pendiente_gerencia', 'aprobada_gerencia', 'confirmacion_ventas', 'lista_despacho']"/>
                                             </div>
                                             <field name="history_available_yellow" invisible="1"/>
-                                            <div class="alert alert-info mt-3 mb-0" invisible="history_available_yellow">Sin historial verificable para este color.</div>
-                                            <div class="o_toner_history mt-3" invisible="not history_available_yellow">
-                                                <div class="o_toner_section_heading">Consumo desde la última entrega</div>
+                                            <div class="alert alert-info mt-3 mb-0" invisible="history_available_yellow or base_counter_yellow">Sin historial verificable para este color.</div>
+                                            <div class="o_toner_history mt-3" invisible="not history_available_yellow and not base_counter_yellow and not requiere_toner_yellow">
+                                                <div class="o_toner_section_heading">Consumo desde el contador de referencia</div>
                                                 <div class="o_toner_field_row">
                                                     <label for="last_delivery_date_yellow" string="Última entrega"/>
                                                     <field name="last_delivery_date_yellow" readonly="1"/>

@@ -12,7 +12,7 @@ from datetime import timedelta
 import requests
 
 from odoo import api, fields, models, _
-from odoo.exceptions import UserError, ValidationError
+from odoo.exceptions import AccessError, UserError, ValidationError
 
 _logger = logging.getLogger(__name__)
 
@@ -275,6 +275,15 @@ class TonerCounterSubmission(models.Model):
             "Referencia automática de la última entrega confirmada. "
             "Consultar las bases individuales en cada tarjeta de color."
         ),
+    )
+
+    manual_base_bn = fields.Boolean(
+        string="Corregir base B/N manualmente", tracking=True, copy=False,
+        help="Usa el contador anterior ingresado en lugar de la entrega histórica.",
+    )
+    manual_base_color = fields.Boolean(
+        string="Corregir base color manualmente", tracking=True, copy=False,
+        help="Aplica la base manual a todos los tóneres C/M/Y solicitados en esta solicitud.",
     )
 
     copies_bn_period = fields.Integer(
@@ -761,7 +770,7 @@ class TonerCounterSubmission(models.Model):
             color_results = [
                 r for r in results
                 if r.get("color") in ("cyan", "magenta", "yellow")
-                and r.get("history_available")
+                and (r.get("history_available") or r.get("base_source") in ("history", "manual"))
             ]
             if not color_results:
                 color_copies = 0
@@ -1094,8 +1103,8 @@ class TonerCounterSubmission(models.Model):
         Analiza el consumo de un color.
 
         Regla de contador base:
-        - Si existe una entrega anterior, SIEMPRE usa el contador actual de esa
-          solicitud entregada como contador anterior del nuevo pedido.
+        - Si existe una entrega anterior, usa su contador salvo corrección
+          manual explícita de la base.
         - Si no existe ninguna entrega anterior, permite usar el contador
           anterior ingresado manualmente en el formulario.
         """
@@ -1155,9 +1164,12 @@ class TonerCounterSubmission(models.Model):
         if base_counters:
             manual_base = int(base_counters.get(counter_key, 0) or 0)
 
-        # La entrega anterior tiene prioridad absoluta. Solo si no existe
-        # historial se acepta el contador anterior escrito manualmente.
-        if history.get("history_available"):
+        # La entrega anterior tiene prioridad salvo corrección manual explícita.
+        manual_override = bool((base_counters or {}).get("override_" + counter_key))
+        if manual_override and manual_base >= 0:
+            base = manual_base
+            base_source = "manual"
+        elif history.get("history_available"):
             base = int(history.get("base_counter", 0) or 0)
             base_source = "history"
         elif manual_base > 0:
@@ -2046,7 +2058,7 @@ class TonerCounterSubmission(models.Model):
         # solicitud entregada se convierte en el contador anterior.
         # Si no existe historial, se conserva exactamente el valor manual.
         black_result = by_color.get("black", {})
-        if black_result.get("history_available"):
+        if black_result.get("base_source") == "history" and not self.manual_base_bn:
             automatic_previous_bn = int(
                 black_result.get("base_counter", 0) or 0
             )
@@ -2076,10 +2088,11 @@ class TonerCounterSubmission(models.Model):
             int(item.get("base_counter", 0) or 0)
             for item in historical_chromatic
         }
-        if len(color_bases) == 1:
-            self.previous_counter_color = next(iter(color_bases))
-        elif len(color_bases) > 1:
-            self.previous_counter_color = 0
+        if not self.manual_base_color and requested_chromatic:
+            # Una base histórica no debe reemplazar una base manual de un
+            # color sin historial dentro de la misma solicitud.
+            if all(item.get("base_source") == "history" for item in requested_chromatic):
+                self.previous_counter_color = next(iter(color_bases)) if len(color_bases) == 1 else 0
 
         for color in self.COLOR_LABELS:
             requested_field = self._requested_quantity_field(color)
@@ -2145,6 +2158,8 @@ class TonerCounterSubmission(models.Model):
         base_counters = {
             "bn": int(self.previous_counter_bn or 0),
             "color": int(self.previous_counter_color or 0),
+            "override_bn": bool(self.manual_base_bn),
+            "override_color": bool(self.manual_base_color),
         }
 
         validation = self.validate_web_toner_request(
@@ -2169,7 +2184,12 @@ class TonerCounterSubmission(models.Model):
     def _onchange_equipment_id_manual(self):
         """Carga equipo, contadores y usuario sin alterar el flujo."""
         for record in self:
+            record.previous_counter_bn = 0
+            record.previous_counter_color = 0
+            record.manual_base_bn = False
+            record.manual_base_color = False
             if not record.equipment_id:
+                record.history_snapshot_json = False
                 record.counter_bn = 0
                 record.counter_color = 0
                 continue
@@ -2270,6 +2290,8 @@ class TonerCounterSubmission(models.Model):
         "counter_color",
         "previous_counter_bn",
         "previous_counter_color",
+        "manual_base_bn",
+        "manual_base_color",
         "requiere_toner_black",
         "requiere_toner_cyan",
         "requiere_toner_magenta",
@@ -2296,6 +2318,8 @@ class TonerCounterSubmission(models.Model):
             base_counters = {
                 "bn": int(record.previous_counter_bn or 0),
                 "color": int(record.previous_counter_color or 0),
+                "override_bn": bool(record.manual_base_bn),
+                "override_color": bool(record.manual_base_color),
             }
 
             validation = record.validate_web_toner_request(
@@ -2484,6 +2508,8 @@ class TonerCounterSubmission(models.Model):
             "counter_color",
             "previous_counter_bn",
             "previous_counter_color",
+            "manual_base_bn",
+            "manual_base_color",
         }
         triggers.update("requiere_toner_" + c for c in self.COLOR_LABELS)
         triggers.update("cantidad_solicitada_" + c for c in self.COLOR_LABELS)
@@ -2492,6 +2518,10 @@ class TonerCounterSubmission(models.Model):
                 if vals["equipment_id"] != record.equipment_id.id:
                     if "counter_bn" not in vals or "counter_color" not in vals:
                         raise ValidationError(_("Al cambiar de equipo, registre sus contadores actuales."))
+                    vals.setdefault("previous_counter_bn", 0)
+                    vals.setdefault("previous_counter_color", 0)
+                    vals.setdefault("manual_base_bn", False)
+                    vals.setdefault("manual_base_color", False)
         result = super().write(vals)
         if triggers.intersection(vals):
             for record in self:
@@ -2830,6 +2860,8 @@ class TonerCounterSubmission(models.Model):
         base_counters = {
             "bn": int(self.previous_counter_bn or 0),
             "color": int(self.previous_counter_color or 0),
+            "override_bn": bool(self.manual_base_bn),
+            "override_color": bool(self.manual_base_color),
         }
 
         lines = []
@@ -3240,6 +3272,8 @@ class TonerCounterSubmission(models.Model):
             [
                 ("equipment_id", "!=", False),
                 ("counter_bn", ">", 0),
+                ("manual_base_bn", "=", False),
+                ("manual_base_color", "=", False),
             ],
             order="submission_date asc, id asc",
         )
@@ -3611,6 +3645,8 @@ class TonerCounterSubmission(models.Model):
             record._notify_management()
 
     def action_management_approve(self):
+        if not self.env.user.has_group("base.group_system"):
+            raise AccessError(_("Solo los usuarios del grupo Administración / Ajustes pueden aprobar desde Odoo."))
         for record in self:
             if record.state != "pendiente_gerencia":
                 raise UserError(
