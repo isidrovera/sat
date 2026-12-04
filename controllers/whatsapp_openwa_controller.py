@@ -77,11 +77,9 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         # Serializar solicitudes WhatsApp por equipo, incluso desde distintos contactos.
         request.env.cr.execute('SELECT pg_advisory_xact_lock(%s, %s)', (193577, machine.id))
         Toner = request.env['toner.counter.submission'].sudo()
-        stock = Toner._get_stock_replenishment_context(machine, colors)
-        if any(stock.get(c, {}).get('stock_known') is not True for c in colors):
-            return 'No tenemos un saldo de tóner confirmado para ese equipo. No se registró una reposición. El equipo de atención debe verificar el stock.'
-        if any(int(stock[c].get('stock_reserve') or 0) > 0 for c in colors):
-            return 'Todavía existe tóner de respaldo registrado para uno o más colores solicitados. No se creó una reposición; utiliza primero el stock disponible o solicita una revisión de tu caso.'
+        # WhatsApp es una solicitud expresa del cliente, no un evento de monitoreo.
+        # El modelo conserva el stock real/desconocido en el análisis y aplica
+        # las mismas reglas que al portal. No duplicar el bloqueo del motor automático.
         result = Toner.validate_web_toner_request(machine.id, {c: c in colors for c in ('black','cyan','magenta','yellow')}, current_counters={'bn': int(context.get('counter_bn') or 0), 'color': int(context.get('counter_color') or 0)})
         if not result.get('can_create'):
             return str(result.get('message') or 'La solicitud no supera las validaciones de Odoo.')[:1200]
@@ -875,8 +873,8 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             if current.conversation_state=='awaiting_toner_confirmation' and self._is_yes(event.message or ''):
                 error=self._toner_guard(partner,context)
                 if error:
-                    current.reset_conversation(reason='abandoned')
-                    return self._ready(event,error)
+                    current.touch(intent='toner')
+                    return self._ready(event, error + '\n\nEscribe *ATRÁS* para corregir los datos o *CANCELAR* para salir.')
         elif intent in ('equipment','counters','status'):
             return self._ready(event,self._query(partner,intent))
         elif intent in ('toner','onsite_service') and not partner.whatsapp_can_create_ticket_effective:
