@@ -11,6 +11,7 @@ import base64
 import binascii
 import re
 import secrets
+import unicodedata
 import time
 from datetime import timedelta
 from odoo import fields, http
@@ -331,23 +332,105 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                 fallback='Recibimos tu solicitud de registro. Falta verificar la asociación con tu empresa antes de habilitar los servicios.'))
 
     def _registration_finish(self, event, partner, session, ruc=False):
-        # Solo se reutilizan relaciones que ya estaban autorizadas en Odoo.
         companies = self._ai_authorized_companies(partner)
-        selected = companies.filtered(
-            lambda c: self._only_digits(c.vat or '') == ruc
-        ) if ruc else companies
-        if len(selected) == 1:
-            partner.write({'whatsapp_registration_state': 'registered',
-                           'whatsapp_active_company_id': selected.id})
-            session.write({'active_company_id': selected.id})
-            session.complete_flow(close_reason='completed_registration')
-            return self._registration_reply(
-                event, self._render_template(
-                    'registration_completed', partner=partner, session=session,
-                    company=selected, fallback='Registro completado. Escribe MENU para continuar.'))
-        requested = self._registration_document_matches(ruc, company=True) if ruc else False
-        company = requested if requested and len(requested) == 1 and requested.active else False
-        return self._registration_review(event, partner, session, ruc, company)
+        selected = self._registration_document_matches(ruc, company=True) if ruc else companies
+        if len(selected) != 1 or not selected.active:
+            session.start_flow('registration', 'awaiting_ruc')
+            partner.write({'whatsapp_registration_state': 'waiting_ruc'})
+            return self._registration_reply(event,
+                'No encontramos una empresa activa y única con ese RUC. Verifica el número e inténtalo nuevamente.')
+        # Política de registro automático solicitada: asociar una empresa existente.
+        # No modificar los identificadores ni permisos de otros contactos.
+        partner.write({'whatsapp_company_ids': [(4, selected.id)],
+                       'whatsapp_registration_state': 'registered',
+                       'whatsapp_active_company_id': selected.id})
+        session.write({'active_company_id': selected.id})
+        session.complete_flow(close_reason='completed_registration')
+        # Retirar exclusivamente revisiones de registro pendientes del flujo anterior.
+        pending = request.env['whatsapp.handoff'].sudo().search([
+            ('partner_id', '=', partner.id), ('company_id', '=', selected.id),
+            ('handoff_type', '=', 'manual'), ('state', '=', 'pending'),
+            ('reason', '=', 'Validación de registro WhatsApp y empresa'),
+        ])
+        if pending:
+            pending.action_cancel(reason='Registro automático completado')
+        return self._registration_reply(event,
+            self._render_template('registration_completed', partner=partner,
+                session=session, company=selected,
+                fallback='Registro completado. La empresa quedó asociada. Escribe MENU para continuar.'))
+
+    def _registration_without_dni(self, event, partner, identity, session, text):
+        """Captura el nombre declarado cuando no hay DNI peruano; continúa con RUC y correo."""
+        chat = event.chat_id
+        phone, jid, lid = identity
+        ask_name = ('Entiendo, no hay problema. Podemos registrarte sin DNI peruano.\n\n'
+                    'Por favor, indícame tus *nombres y apellidos completos*.')
+        retry_name = ('Para completar tu registro, necesito tus *nombres y apellidos completos*. '
+                      'Escríbelos tal como aparecen en tu documento.')
+        # Compatibilidad con las preguntas enviadas antes de esta actualización.
+        legacy_name_prompts = (
+            'Entiendo, no hay problema. Podemos realizar tu registro manualmente.\n\n'
+            'Por favor, indícame tus *nombres y apellidos completos*.',
+            'Para ayudarte con el registro manual, necesito tus *nombres y apellidos completos*. '
+            'Escríbelos tal como aparecen en tu documento.',
+        )
+        previous = request.env['sat.openwa.event'].sudo().search([
+            ('chat_id', '=', chat.id), ('direction', '=', 'in'), ('id', '<', event.id),
+            ('identity_status', '=', 'registration_reply'), ('status', '=', 'sent'),
+        ], order='id desc', limit=1)
+        recent = bool(previous and previous.write_date and
+                      previous.write_date >= fields.Datetime.now() - timedelta(minutes=15))
+        normalized = ''.join(c for c in unicodedata.normalize('NFKD', text.casefold())
+                             if not unicodedata.combining(c))
+        normalized = re.sub(r'[^a-z0-9 ]+', ' ', normalized)
+        normalized = ' '.join(normalized.split())
+        manual = bool(session and session.current_flow == 'registration' and
+                      session.get_context().get('registration_without_dni'))
+        # Un número válido siempre puede retomar el registro ordinario antes de crear el contacto.
+        if re.fullmatch(r'[0-9]{8}', text) and text != '00000000':
+            if manual:
+                session.reset_conversation(reason='registration_dni_provided')
+            return None
+        no_dni = bool(re.search(
+            r'\b(?:no tengo(?: (?:el |un |mi )?dni)?|no cuento con(?: (?:el |un |mi )?dni)?|'
+            r'no poseo(?: (?:el |un |mi )?dni)?|sin dni|no tengo documento|'
+            r'soy (?:extranjero|extranjera|venezolano|venezolana|colombiano|colombiana|'
+            r'ecuatoriano|ecuatoriana|chileno|chilena|argentino|argentina|boliviano|boliviana)|'
+            r'carnet de extranjeria|carne de extranjeria|pasaporte)\b', normalized))
+        if no_dni:
+            return self._registration_reply(event, ask_name)
+        if not (recent and previous.response in (ask_name, retry_name) + legacy_name_prompts):
+            return None
+        name = ' '.join(text.split())
+        words = name.split()
+        if (not 2 <= len(words) <= 12 or not 5 <= len(name) <= 120
+                or not all(c.isalpha() or c in " -'’" for c in name)
+                or sum(c.isalpha() for c in name) < 5
+                or normalized in ('buenos dias', 'buenas tardes', 'buenas noches', 'no se', 'no quiero', 'muchas gracias')):
+            return self._registration_reply(event, retry_name)
+        identifiers = {'phone': phone or chat.phone or '', 'jid': jid or '',
+                       'lid': lid or chat.lid or '', 'raw_jid': event.address}
+        if not partner:
+            vals = self._prepare_partner_whatsapp_values(identifiers)
+            vals.update({'name': name, 'whatsapp_registration_state': 'waiting_ruc'})
+            partner = request.env['res.partner'].sudo().create(vals)
+            chat.write({'partner_id': partner.id})
+            found, status = self._strict_partner(chat, identity)
+            if status != 'ok' or found != partner:
+                raise ValueError('registration_identity_conflict')
+        # No sobrescribir nombres de contactos que ya existían.
+        else:
+            note = 'Registro manual WhatsApp: nombre declarado: ' + name
+            existing = partner.whatsapp_notes or ''
+            if note not in existing.splitlines():
+                partner.write({'whatsapp_notes': (existing + '\n' + note).strip()})
+        # El nombre declarado sustituye únicamente la captura del DNI.
+        # El RUC y el correo se procesan mediante el registro automático existente.
+        partner.write({'whatsapp_registration_state': 'waiting_ruc'})
+        session = self._get_or_create_session(partner, identifiers, intent='registration')
+        session.start_flow('registration', 'awaiting_ruc', context={'registration_without_dni': True})
+        return self._registration_reply(event,
+            'Gracias. Ahora envíame el *RUC de 11 dígitos* de la empresa donde trabajas.')
 
     def _registration_input(self, event, partner, identity):
         chat = event.chat_id
@@ -368,8 +451,20 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             event.write({'status': 'ignored'})
             return {'ok': True, 'route': 'stop'}
         if partner and partner.whatsapp_registration_state == 'manual_review':
-            return prompt('registration_pending_review',
-                          'Tu solicitud de registro está pendiente de validación.')
+            # Recuperar solo registros de empresa del flujo anterior, no otras revisiones.
+            previous = re.findall(r'^Registro WhatsApp: RUC solicitado ([0-9]{11}) \(vinculación pendiente de validar\)\.$',
+                                  partner.whatsapp_notes or '', re.MULTILINE)
+            pending = request.env['whatsapp.handoff'].sudo().search([
+                ('partner_id', '=', partner.id), ('handoff_type', '=', 'manual'),
+                ('state', '=', 'pending'),
+                ('reason', '=', 'Validación de registro WhatsApp y empresa'),
+            ])
+            if (not previous or not pending or partner.whatsapp_human_mode
+                    or not re.fullmatch(r'[0-9]{8}', self._only_digits(partner.vat or ''))):
+                return prompt('registration_pending_review',
+                              'Tu solicitud de registro está pendiente de validación.')
+            # Solicitar nuevamente el RUC, sin borrar el DNI o correo guardados.
+            partner.write({'whatsapp_registration_state': 'waiting_ruc'})
 
         # No crear contactos al recibir un saludo. Primero obtener un DNI.
         companies = self._ai_authorized_companies(partner) if partner else False
@@ -383,21 +478,44 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             event.write({'status': 'ignored'})
             return {'ok': True, 'route': 'stop'}
 
-        if not has_dni and not companies:
+        # Recuperar un registro sin DNI iniciado con la versión anterior,
+        # siempre que no exista una intervención humana activa.
+        if (partner and not has_dni and not companies and session
+                and session.current_flow == 'registration'
+                and session.get_context().get('registration_without_dni')
+                and partner.whatsapp_registration_state == 'waiting_dni'):
+            partner.write({'whatsapp_registration_state': 'waiting_ruc'})
+            session.start_flow('registration', 'awaiting_ruc', context={'registration_without_dni': True})
+            return prompt('registration_ask_ruc', ask_ruc, session)
+
+        name_registered = bool(partner and not partner.vat
+                               and partner.whatsapp_registration_state == 'waiting_ruc')
+        if not has_dni and not companies and not name_registered:
+            manual_result = self._registration_without_dni(event, partner, identity, session, text)
+            if manual_result is not None:
+                return manual_result
             if not re.fullmatch(r'[0-9]{8}', text) or text == '00000000':
                 if partner and not partner.vat:
                     partner.write({'whatsapp_registration_state': 'waiting_dni'})
+                previous = request.env['sat.openwa.event'].sudo().search([
+                    ('chat_id', '=', chat.id), ('direction', '=', 'in'), ('id', '<', event.id),
+                    ('identity_status', '=', 'registration_reply'), ('status', '=', 'sent'),
+                ], order='id desc', limit=1)
+                if previous and previous.write_date and previous.write_date >= fields.Datetime.now() - timedelta(minutes=15):
+                    return self._registration_reply(event,
+                        'Para continuar con tu registro, necesito tu *DNI de 8 dígitos*. '
+                        '¿Podrías enviármelo, por favor?\n\n'
+                        'Si no tienes DNI peruano, indícame que no tienes DNI y podemos registrarte con tus nombres y apellidos.')
                 return prompt('ask_dni', ask_dni, session)
             matches = self._registration_document_matches(text)
             if (partner and partner.vat and self._only_digits(partner.vat) != text) or any(
                     not partner or rec.id != partner.id for rec in matches):
-                # No vincular un teléfono nuevo con un DNI ajeno o duplicado.
-                if partner:
-                    return self._registration_review(event, partner, session)
-                self._take(chat, False, 'Verificación de identidad pendiente')
-                event.write({'message': '[Mensaje de registro recibido]'})
-                return self._ready(event,
-                    'No pudimos completar la identificación automáticamente. Nuestro equipo deberá verificar el registro.', True)
+                # No transferir ni duplicar un DNI registrado en otro contacto.
+                return self._registration_reply(event,
+                    '⚠️ *DNI ya registrado o no disponible*\n\n'
+                    'Este DNI no puede asociarse a este número de WhatsApp. '
+                    'Verifica tu DNI e inténtalo nuevamente. Si cambiaste de número, '
+                    'comunícate con nuestro equipo para actualizarlo.')
 
             Partner = request.env['res.partner'].sudo()
             vals = {'vat': text, 'whatsapp_registration_state': 'waiting_ruc'}
@@ -458,6 +576,12 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                     return prompt('ruc_error', 'El RUC no es válido. Verifica los 11 dígitos.', session)
                 return prompt('registration_ask_ruc', ask_ruc, session)
             ruc = text
+            requested = self._registration_document_matches(ruc, company=True)
+            if len(requested) != 1 or not requested.active:
+                partner.write({'whatsapp_registration_state': 'waiting_ruc'})
+                session.start_flow('registration', 'awaiting_ruc')
+                return self._registration_reply(event,
+                    'No encontramos una empresa activa y única con ese RUC. Verifica el número e inténtalo nuevamente.')
 
         if partner.email:
             return self._registration_finish(event, partner, session, ruc)
