@@ -475,7 +475,7 @@ class UnidadAlquiler(models.Model):
         return True
 
     def confirmar_mantenimiento_completado(self):
-        """Cerrar manualmente el ciclo si su ticket vinculado está finalizado."""
+        """Cerrar el ciclo si su ticket identificado está finalizado."""
         self.ensure_one()
         self.env.cr.execute('SELECT id FROM alquiler WHERE id = %s FOR UPDATE', (self.id,))
         self.invalidate_recordset()
@@ -483,16 +483,9 @@ class UnidadAlquiler(models.Model):
         if not self.fecha_recurrente:
             raise UserError(_("No hay fecha de mantenimiento programada."))
         ciclo = self.fecha_recurrente
-        lineas = self._lineas_ciclo_mantenimiento()
-        finalizadas = lineas.filtered(lambda l: l.ticket_id and
-            l.ticket_id.estado == 'finalizado' and
-            l.ticket_id.product_alquiler == self and
-            l.ticket_id.tipo_servicio_id == 'mantenimiento_preventivo' and
-            l.ticket_id.partner_id == self.cliente_id)
-        if len(finalizadas) != 1:
-            raise UserError(_("Debe existir exactamente un ticket finalizado vinculado a este ciclo. Revise la planificación."))
-        if lineas.filtered(lambda l: l.ticket_id and l.ticket_id.estado != 'finalizado'):
-            raise UserError(_("Existen tickets pendientes en este ciclo."))
+        ticket = self._ticket_ciclo_mantenimiento()
+        if not ticket or ticket.estado != 'finalizado':
+            raise UserError(_("Debe existir exactamente un ticket finalizado vinculado a este ciclo. Revise el mantenimiento."))
         # No se conoce un campo de fecha real de ejecución en ticket.alquiler.
         # La fecha registrada corresponde a la confirmación manual del cierre.
         fecha_cierre = fields.Date.context_today(self)
@@ -503,7 +496,7 @@ class UnidadAlquiler(models.Model):
             'fecha_confirmacion': False,
         })
         self.message_post(body=_("Ciclo %(ciclo)s cerrado mediante ticket %(ticket)s. Fecha de confirmación del cierre: %(fecha)s. Próximo ciclo: %(proximo)s.") % {
-            'ciclo': ciclo, 'ticket': finalizadas.ticket_id.name,
+            'ciclo': ciclo, 'ticket': ticket.name,
             'fecha': fecha_cierre, 'proximo': self.fecha_recurrente,
         }, message_type='notification')
         return {'type': 'ir.actions.client', 'tag': 'display_notification',
@@ -792,12 +785,85 @@ class UnidadAlquiler(models.Model):
             ('estado_alquiler_id', '=', 'alquilada'),
         ], order='id')
 
+    def _ticket_ciclo_mantenimiento(self):
+        """Localizar el ticket por ciclo explícito o vínculo histórico inequívoco."""
+        self.ensure_one()
+        Ticket = self.env['ticket.alquiler'].sudo()
+        lineas = self._lineas_ciclo_mantenimiento().sudo()
+        if len(lineas) > 1:
+            raise UserError(_("Hay más de una línea activa para el mismo ciclo."))
+        tickets = Ticket.search([
+            ('product_alquiler', '=', self.id),
+            ('tipo_servicio_id', '=', 'mantenimiento_preventivo'),
+            ('mantenimiento_ciclo', '=', self.fecha_recurrente),
+        ]) | lineas.mapped('ticket_id')
+        if len(tickets) > 1:
+            raise UserError(_("Hay más de un ticket vinculado al ciclo de mantenimiento."))
+        if tickets and (tickets.product_alquiler.id != self.id or
+                        tickets.partner_id.id != self.cliente_id.id or
+                        tickets.tipo_servicio_id != 'mantenimiento_preventivo' or
+                        (tickets.mantenimiento_ciclo and
+                         tickets.mantenimiento_ciclo != self.fecha_recurrente)):
+            raise UserError(_("El ticket vinculado no corresponde al cliente, equipo o ciclo vigente."))
+        return tickets
+
+    def _asegurar_ticket_ciclo_mantenimiento(self):
+        """Crear el compromiso confirmado sin reservar técnico ni horario.
+
+        El llamador conserva el bloqueo de la máquina durante la transacción.
+        No se adopta un ticket histórico abierto si no tiene vínculo inequívoco.
+        """
+        self.ensure_one()
+        self.env.cr.execute('SELECT id FROM alquiler WHERE id=%s FOR UPDATE', (self.id,))
+        self.invalidate_recordset()
+        self._validar_equipo_mantenimiento()
+        if self.estado_programacion != 'confirmado' or not self.fecha_recurrente:
+            raise UserError(_('El mantenimiento debe estar confirmado.'))
+        Ticket = self.env['ticket.alquiler'].sudo()
+        ticket = self._ticket_ciclo_mantenimiento()
+        if ticket:
+            if not ticket.mantenimiento_ciclo:
+                ticket.write({'mantenimiento_ciclo': self.fecha_recurrente})
+        else:
+            abiertos = Ticket.search([
+                ('product_alquiler', '=', self.id),
+                ('tipo_servicio_id', '=', 'mantenimiento_preventivo'),
+                ('estado', '!=', 'finalizado'),
+            ])
+            if abiertos:
+                raise UserError(_("Ya existe un mantenimiento abierto para la máquina %s sin vínculo inequívoco con este ciclo. Revise el ticket antes de crear otro.") % self.serie)
+            valores = {
+                'partner_id': self.cliente_id.id,
+                'product_alquiler': self.id,
+                'tipo_servicio_id': 'mantenimiento_preventivo',
+                'mantenimiento_ciclo': self.fecha_recurrente,
+                'estado': 'nuevo',
+                'responsable': False,
+                'agenda': False,
+                'description': _('Mantenimiento preventivo confirmado para el %s.') % self.fecha_recurrente.strftime('%d/%m/%Y'),
+                'direccion_id_r': self.direccion,
+                'contacto_id_r': self.contacto_id,
+                'celular_id_r': self.celular,
+                'corre_id_r': self.correo_,
+            }
+            duracion = self.duracion_mantenimiento_horas or 2.0
+            if 'duracion_programada_horas' in Ticket._fields:
+                valores['duracion_programada_horas'] = duracion
+            ticket = Ticket.with_context(mantenimiento_duracion_horas=duracion).create(valores)
+            _logger.info('[MANT] Ticket %s creado para equipo=%s ciclo=%s',
+                         ticket.id, self.id, self.fecha_recurrente)
+        # La extensión del ticket centraliza la relación en ambos sentidos.
+        ticket._sync_linea_planificador_desde_ticket()
+        return ticket
+
     def _create_maintenance_tickets(self):
-        """Nombre histórico conservado: confirmar sin crear tickets paralelos."""
-        equipos = self._equipos_ciclo_cliente()
-        ciclo = self.fecha_recurrente
-        cliente = self.cliente_id
+        """Confirmar y crear un ticket por máquina y ciclo, sin autoasignar."""
+        self.ensure_one()
         with self.env.cr.savepoint():
+            self.env['mantenimiento.planificador'].sudo()._bloquear_planificacion_mantenimiento(esperar=True)
+            equipos = self._equipos_ciclo_cliente()
+            ciclo = self.fecha_recurrente
+            cliente = self.cliente_id
             for equipo in equipos:
                 self.env.cr.execute('SELECT id FROM alquiler WHERE id = %s FOR UPDATE', (equipo.id,))
             equipos.invalidate_recordset()
@@ -808,20 +874,18 @@ class UnidadAlquiler(models.Model):
             if any(e.estado_programacion == 'reprogramado' for e in equipos):
                 raise UserError(_('Existe una reprogramación pendiente de coordinación.'))
             pendientes = equipos.filtered(lambda e: e.estado_programacion != 'confirmado')
-            if not pendientes:
-                return True
-            if ciclo < self._mantenimiento_ahora_local().date() or not self.env['whatsapp.calendar.event'].sudo().get_working_intervals(ciclo).get('intervalos'):
+            # Una confirmación nueva conserva las validaciones de fecha originales.
+            # Una confirmación ya registrada puede recuperar su ticket aunque haya vencido.
+            if pendientes and (ciclo < self._mantenimiento_ahora_local().date() or not self.env['whatsapp.calendar.event'].sudo().get_working_intervals(ciclo).get('intervalos')):
                 raise UserError(_('La fecha propuesta ya venció o no tiene horario laboral. Solicite reprogramación.'))
             for equipo in pendientes:
-                if equipo.estado_programacion == 'reprogramado':
-                    continue
                 lineas = equipo._lineas_ciclo_mantenimiento()
                 if len(lineas) > 1:
                     raise UserError(_("Hay más de una línea activa para el mismo ciclo."))
                 if lineas:
                     if lineas.fecha_confirmada and lineas.fecha_confirmada != ciclo:
                         raise UserError(_("La línea ya tiene otra fecha confirmada."))
-                    if lineas.ticket_id and lineas.fecha_programada != ciclo:
+                    if lineas.ticket_id and lineas.fecha_programada and lineas.fecha_programada != ciclo:
                         raise UserError(_("Existe un ticket con otra fecha; revise la planificación."))
                     if lineas.fecha_programada and lineas.fecha_programada != ciclo:
                         lineas.write({'fecha_confirmada': ciclo, 'estado': 'reasignar',
@@ -835,9 +899,13 @@ class UnidadAlquiler(models.Model):
                         lineas.write(vals)
                 equipo.write({'estado_programacion': 'confirmado',
                               'fecha_confirmacion': fields.Datetime.now()})
-            self.env.ref('sat.mail_template_maintenance_confirmation').send_mail(self.id, force_send=True)
-            self.message_post(body=_("Mantenimiento confirmado para %s. La creación de tickets corresponde al planificador.") % ciclo,
-                              message_type='notification')
+            tickets = self.env['ticket.alquiler'].sudo()
+            for equipo in equipos:
+                tickets |= equipo._asegurar_ticket_ciclo_mantenimiento()
+            if pendientes:
+                self.env.ref('sat.mail_template_maintenance_confirmation').send_mail(self.id, force_send=True)
+                self.message_post(body=_("Mantenimiento confirmado para %s. Tickets registrados: %s.") % (ciclo, ', '.join(tickets.mapped('name'))),
+                                  message_type='notification')
         return True
 
     def _send_reschedule_request(self):
@@ -871,9 +939,7 @@ class UnidadAlquiler(models.Model):
         """Procesa la respuesta del cliente desde el correo"""
         self.ensure_one()
         self._validar_equipo_mantenimiento()
-        # Validaciones
-        if self.estado_programacion == 'confirmado' and response_type == 'confirm':
-            raise ValidationError(_("Este mantenimiento ya está confirmado"))
+        # Las confirmaciones repetidas permiten recuperar tickets faltantes.
         if self.estado_programacion == 'reprogramado' and response_type == 'confirm':
             raise ValidationError(
                 _("Este mantenimiento está pendiente de reprogramación"))

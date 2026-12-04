@@ -177,26 +177,28 @@ class CopierPartsRequest(models.Model):
         return phone
 
     def _get_phone_solicitante(self):
-        """
-        Obtiene el móvil del solicitante desde res.partner.
-        El campo correcto en res.partner es 'mobile' (no mobile_phone,
-        que pertenece a hr.employee).
-        Fallback a 'phone' si 'mobile' está vacío.
-        """
+        """Obtiene el teléfono del solicitante desde res.partner en Odoo 19."""
         self.ensure_one()
+
         if not self.solicitante_id:
-            _logger.warning("Solicitud %s sin solicitante asignado.", self.name)
+            _logger.warning(
+                "Solicitud %s sin solicitante asignado.",
+                self.name,
+            )
             return ''
+
         partner = self.solicitante_id.partner_id
-        raw = partner.mobile or partner.phone or False
-        _logger.debug(
-            "Teléfono solicitante %s — mobile: %s | phone: %s | raw usado: %s",
-            self.solicitante_id.name,
-            partner.mobile,
-            partner.phone,
-            raw,
-        )
-        return self._limpiar_telefono(raw) if raw else ''
+        phone = partner.phone or False
+
+        if not phone:
+            _logger.warning(
+                "Solicitud %s: técnico %s sin teléfono registrado.",
+                self.name,
+                self.solicitante_id.name,
+            )
+            return ''
+
+        return self._limpiar_telefono(phone)
 
     def _get_base_url(self):
         return self.env['ir.config_parameter'].sudo().get_param('web.base.url')

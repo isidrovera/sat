@@ -362,6 +362,24 @@ class TicketAlquiler(models.Model):
         ("alquiler", "Preparar para alquiler")
     ], string="Tipo de servicio", default="revision", tracking=True)
 
+    # Identidad contractual del mantenimiento recurrente. Los tickets
+    # históricos y los servicios fuera de este flujo conservan el valor vacío.
+    mantenimiento_ciclo = fields.Date(
+        string='Ciclo de mantenimiento', readonly=True, copy=False,
+        index=True, tracking=True,
+        help='Fecha recurrente confirmada; no se modifica al reprogramar la visita.',
+    )
+    _mantenimiento_ciclo_unico = models.Constraint(
+        'UNIQUE(product_alquiler, mantenimiento_ciclo)',
+        'Ya existe un ticket para esta máquina y ciclo de mantenimiento.',
+    )
+    _mantenimiento_ciclo_valido = models.Constraint(
+        "CHECK (mantenimiento_ciclo IS NULL OR (product_alquiler IS NOT NULL "
+        "AND partner_id IS NOT NULL AND tipo_servicio_id IS NOT NULL "
+        "AND tipo_servicio_id = 'mantenimiento_preventivo'))",
+        'El ciclo requiere una máquina, un cliente y un mantenimiento preventivo.',
+    )
+
     retorno_id = fields.Selection([("si", "Si"), ("no", "No")], string="Retorno", default="si", tracking=True)
     asistencia_id = fields.Selection([("no", "No"), ("si", "Si")], string="Asistencia Directa", default="no", tracking=True)
     calidad_id = fields.Selection([("buena", "Buena"), ("regular", "Regular"), ("mala", "Mala")], string="Calidad", tracking=True)
@@ -847,6 +865,8 @@ class TicketAlquiler(models.Model):
                     duracion_horas = vals.get('duracion_programada_horas')
                 elif 'duracion_programada_horas' in record._fields:
                     duracion_horas = record.duracion_programada_horas
+                    if not duracion_horas and record.mantenimiento_ciclo:
+                        duracion_horas = record._get_duracion_ticket_calendario()
                 else:
                     duracion_horas = record._get_duracion_ticket_calendario() if tipo_servicio == record.tipo_servicio_id else False
 
@@ -860,6 +880,19 @@ class TicketAlquiler(models.Model):
                             duracion_horas=duracion_horas,
                         )
 
+        # Un ciclo ya identificado no debe cambiar de máquina, cliente o fecha
+        # por una edición ordinaria del ticket. Se admite identificar históricos
+        # cuyo ciclo estaba vacío, previa comprobación en el modelo de alquiler.
+        identidad = {'mantenimiento_ciclo', 'product_alquiler', 'partner_id', 'tipo_servicio_id'}
+        if identidad.intersection(vals):
+            for record in self.filtered('mantenimiento_ciclo'):
+                if ('mantenimiento_ciclo' in vals and
+                        fields.Date.to_date(vals['mantenimiento_ciclo']) != record.mantenimiento_ciclo):
+                    raise UserError(_('No se puede modificar el ciclo de un mantenimiento recurrente.'))
+                if ('product_alquiler' in vals and vals['product_alquiler'] != record.product_alquiler.id
+                        or 'partner_id' in vals and vals['partner_id'] != record.partner_id.id
+                        or 'tipo_servicio_id' in vals and vals['tipo_servicio_id'] != record.tipo_servicio_id):
+                    raise UserError(_('No se puede cambiar la identidad de un mantenimiento recurrente.'))
         return super(TicketAlquiler, self).write(vals)
 
     # ============================================================
@@ -1940,9 +1973,10 @@ class TicketAlquiler(models.Model):
     
     
     def _sincronizar_cierre_mantenimiento_preventivo(self):
-        """Integra el cierre validado con el ciclo contractual del planificador.
+        """Cierra el ciclo explícito o el vínculo histórico inequívoco.
 
-        Los tickets manuales o históricos sin vínculo no avanzan el ciclo.
+        No depende de que exista una planificación para los nuevos tickets.
+        Los tickets históricos sin identificación no avanzan el ciclo.
         No se usa la fecha de agenda como evidencia de ejecución.
         """
         self.ensure_one()
@@ -1961,9 +1995,13 @@ class TicketAlquiler(models.Model):
                 or self.partner_id != equipo.cliente_id):
             _logger.warning('[MANTENIMIENTO] Ticket %s cerrado sin avanzar ciclo: equipo no elegible.', self.id)
             return False
-        lineas = equipo._lineas_ciclo_mantenimiento()
-        vinculadas = lineas.filtered(lambda linea: linea.ticket_id == self)
-        if len(vinculadas) != 1:
+        if self.mantenimiento_ciclo and self.mantenimiento_ciclo != equipo.fecha_recurrente:
+            _logger.warning('[MANTENIMIENTO] Ticket %s de ciclo histórico; no se avanza la fecha.', self.id)
+            return False
+        # Identificación explícita para el flujo nuevo y vínculo de línea para
+        # tickets históricos. El helper del alquiler detecta contradicciones.
+        vinculado = equipo._ticket_ciclo_mantenimiento()
+        if vinculado.id != self.id:
             _logger.warning('[MANTENIMIENTO] Ticket %s sin vínculo único al ciclo vigente; no se avanza la fecha.', self.id)
             return False
         # Reutilizar el método integrado: verifica otros tickets y conserva la periodicidad.
@@ -3195,6 +3233,11 @@ class TicketAlquiler(models.Model):
 
     def _get_duracion_ticket_calendario(self):
         self.ensure_one()
+        if self.tipo_servicio_id == 'mantenimiento_preventivo' and self.mantenimiento_ciclo:
+            if 'duracion_programada_horas' in self._fields and self.duracion_programada_horas > 0:
+                return self.duracion_programada_horas
+            if self.product_alquiler.duracion_mantenimiento_horas > 0:
+                return self.product_alquiler.duracion_mantenimiento_horas
         if self.tipo_servicio_id == 'mantenimiento_preventivo':
             linea = self.env['mantenimiento.planificador.linea'].sudo().search([
                 ('ticket_id', '=', self.id), ('estado', '!=', 'cancelado')], limit=1)
@@ -3639,7 +3682,11 @@ class TicketAlquiler(models.Model):
                 continue
 
             tipo_servicio = ticket_data.get('tipo_servicio_id') or ticket.tipo_servicio_id or 'revision'
-            duracion_horas = self._get_duracion_servicio_masivo(tipo_servicio)
+            duracion_horas = (
+                ticket._get_duracion_ticket_calendario()
+                if tipo_servicio == 'mantenimiento_preventivo' and ticket.mantenimiento_ciclo
+                else self._get_duracion_servicio_masivo(tipo_servicio)
+            )
 
             _logger.warning(
                 "🟣 [ASIGNACION MASIVA][CALCULO][%s] ticket=%s tipo=%s duracion=%s fecha_cursor=%s responsable_actual=%s agenda_actual=%s estado_actual=%s",

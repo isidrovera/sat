@@ -2,7 +2,10 @@
 
 from odoo import models, fields, api, _
 from datetime import timedelta
+import logging
 from odoo.exceptions import UserError
+
+_logger = logging.getLogger(__name__)
 
 
 class AlquilerMantenimientoPlanificador(models.Model):
@@ -76,6 +79,7 @@ class AlquilerMantenimientoPlanificador(models.Model):
     ultima_linea_planificador_id = fields.Many2one(
         'mantenimiento.planificador.linea',
         string='Última planificación',
+        help='Última línea no cancelada del cliente y ciclo vigente. El historial se conserva en Planificaciones.',
         compute='_compute_ultima_linea_planificador',
         store=True
     )
@@ -108,10 +112,21 @@ class AlquilerMantenimientoPlanificador(models.Model):
         for rec in self:
             rec.planificador_linea_count = len(rec.planificador_linea_ids)
 
-    @api.depends('planificador_linea_ids', 'planificador_linea_ids.create_date')
+    @api.depends(
+        'fecha_recurrente', 'cliente_id',
+        'planificador_linea_ids', 'planificador_linea_ids.create_date',
+        'planificador_linea_ids.fecha_ideal', 'planificador_linea_ids.cliente_id',
+        'planificador_linea_ids.estado', 'planificador_linea_ids.planificador_id.estado',
+    )
     def _compute_ultima_linea_planificador(self):
         for rec in self:
-            linea = rec.planificador_linea_ids.sorted(
+            lineas = rec.planificador_linea_ids.filtered(lambda l:
+                rec.fecha_recurrente and rec.cliente_id
+                and l.fecha_ideal == rec.fecha_recurrente
+                and l.cliente_id == rec.cliente_id
+                and l.estado != 'cancelado'
+                and l.planificador_id.estado != 'cancelado')
+            linea = lineas.sorted(
                 lambda l: l.create_date or fields.Datetime.now(),
                 reverse=True
             )[:1]
@@ -133,11 +148,10 @@ class AlquilerMantenimientoPlanificador(models.Model):
         'zona_mantenimiento_id',
         'duracion_mantenimiento_horas',
         'cantidad_tecnicos_mantenimiento',
-        'ignorar_zona_mantenimiento'
+        'ignorar_zona_mantenimiento', 'cliente_id', 'distrito',
+        'ultima_linea_planificador_id', 'ultima_linea_planificador_id.planificador_id.estado',
     )
     def _compute_dias_disponibles_mantenimiento(self):
-        Planificador = self.env['mantenimiento.planificador']
-
         for rec in self:
             if not rec.fecha_recurrente:
                 rec.dias_disponibles_mantenimiento = """
@@ -147,12 +161,8 @@ class AlquilerMantenimientoPlanificador(models.Model):
                 """
                 continue
 
-            # Buscar planificador activo que contenga la fecha recurrente
-            plan = Planificador.search([
-                ('fecha_inicio', '<=', rec.fecha_recurrente),
-                ('fecha_fin', '>=', rec.fecha_recurrente),
-                ('estado', 'in', ['borrador', 'generado', 'en_proceso']),
-            ], order='fecha_inicio desc, id desc', limit=1)
+            # Utilizar la planificación del ciclo o una compatible con su zona.
+            plan = rec._buscar_planificador_ciclo_activo()
 
             if not plan:
                 rec.dias_disponibles_mantenimiento = """
@@ -164,9 +174,17 @@ class AlquilerMantenimientoPlanificador(models.Model):
                 """
                 continue
 
-            zona = rec.zona_mantenimiento_id
-            if not zona and rec.distrito:
-                zona = plan._get_zona_por_distrito(rec.distrito)
+            zona, _clave = self.env['mantenimiento.zona']._resolver_ubicacion_equipo(rec)
+            # Una preferencia explícita se conserva para sugerir horarios si no
+            # contradice las zonas incluidas en el plan.
+            if not zona and rec.zona_mantenimiento_id and (
+                    not plan.zona_ids or rec.zona_mantenimiento_id in plan.zona_ids):
+                zona = rec.zona_mantenimiento_id
+            if not zona and not rec.ignorar_zona_mantenimiento:
+                rec.dias_disponibles_mantenimiento = """
+                    <div style="color:#92400e;">No se identificó una zona operativa.
+                    Revise el distrito o habilite Ignorar zona.</div>"""
+                continue
 
             sugerencias = []
             fecha_base = rec.fecha_recurrente
@@ -285,13 +303,47 @@ class AlquilerMantenimientoPlanificador(models.Model):
 
         return False
 
+    def _buscar_planificador_ciclo_activo(self):
+        """No seleccionar un plan de otra zona solo por coincidencia de fecha."""
+        self.ensure_one()
+        Planificador = self.env['mantenimiento.planificador']
+        if not self.fecha_recurrente:
+            return Planificador.browse()
+        linea = self.ultima_linea_planificador_id
+        if linea and linea.planificador_id.estado in ('borrador', 'generado', 'en_proceso'):
+            return linea.planificador_id
+        zona, _clave = self.env['mantenimiento.zona']._resolver_ubicacion_equipo(self)
+        planes = Planificador.search([
+            ('fecha_inicio', '<=', self.fecha_recurrente),
+            ('fecha_fin', '>=', self.fecha_recurrente),
+            ('estado', 'in', ['borrador', 'generado', 'en_proceso']),
+        ], order='fecha_inicio desc, id desc')
+        compatibles = planes.filtered(lambda p: not p.zona_ids or (zona and zona in p.zona_ids))
+        # Preferir planes específicos de la zona; conservar el orden original
+        # entre planes igualmente compatibles.
+        return compatibles.filtered('zona_ids')[:1] or compatibles[:1]
+
     def _preparar_valores_linea_planificador(self, planificador):
         self.ensure_one()
 
-        zona = self.zona_mantenimiento_id
-        if not zona and self.distrito:
-            zona = planificador._get_zona_por_distrito(self.distrito)
-
+        zona, _clave = self.env['mantenimiento.zona']._resolver_ubicacion_equipo(self)
+        if planificador.zona_ids and (not zona or zona not in planificador.zona_ids):
+            raise UserError(_('La máquina no corresponde a las zonas incluidas en la planificación.'))
+        confirmada = self.estado_programacion == 'confirmado'
+        ticket = self._ticket_ciclo_mantenimiento()
+        estado = 'confirmado' if confirmada else 'pendiente'
+        nota = False
+        if self.estado_programacion == 'reprogramado':
+            estado = 'reasignar'
+            nota = _('Pendiente de coordinar una nueva fecha con el cliente.')
+        elif self.fecha_recurrente < self._mantenimiento_ahora_local().date():
+            estado = 'reasignar'
+            nota = _('Ciclo vencido: coordinar una nueva fecha sin modificar el ciclo contractual.')
+        elif not self.env['whatsapp.calendar.event'].sudo().get_working_intervals(self.fecha_recurrente).get('intervalos'):
+            estado = 'reasignar'
+            nota = _('Fecha contractual no laborable: coordinar fecha de atención con el cliente.')
+        if ticket and ticket.estado != 'nuevo':
+            estado = 'ticket_creado'
         return {
             'planificador_id': planificador.id,
             'equipo_id': self.id,
@@ -299,11 +351,23 @@ class AlquilerMantenimientoPlanificador(models.Model):
             'distrito': self.distrito,
             'zona_id': zona.id if zona else False,
             'fecha_ideal': self.fecha_recurrente,
-            'estado': 'pendiente',
+            'fecha_confirmada': self.fecha_recurrente if confirmada else False,
+            'estado': estado,
+            'nota': nota,
+            'ticket_id': ticket.id if ticket else False,
             'cantidad_tecnicos': self.cantidad_tecnicos_mantenimiento or 1,
             'duracion_horas': self.duracion_mantenimiento_horas or 2.0,
             'ignorar_zona': self.ignorar_zona_mantenimiento,
         }
+
+    def _sincronizar_asignacion_mantenimiento_ticket(self, ticket, cambio_asignacion=True):
+        """Delegar en la extensión original del ticket, sin duplicar su write."""
+        self.ensure_one()
+        ticket.ensure_one()
+        if ticket.product_alquiler != self:
+            raise UserError(_('El ticket no pertenece a esta máquina.'))
+        ticket._sync_linea_planificador_desde_ticket(cambio_asignacion=cambio_asignacion)
+        return True
 
     # ============================================================
     # ACCIONES
@@ -340,52 +404,43 @@ class AlquilerMantenimientoPlanificador(models.Model):
 
     def action_crear_linea_planificador_activo(self):
         Planificador = self.env['mantenimiento.planificador']
-        Linea = self.env['mantenimiento.planificador.linea']
+        Planificador._bloquear_planificacion_mantenimiento(esperar=True)
 
-        for rec in self:
-            if not rec.control_mantenimiento:
-                raise UserError(
-                    _("La máquina %s no tiene mantenimiento mensual activo.")
-                    % (rec.serie or rec.display_name)
-                )
-
+        for rec in self.sorted('id'):
+            self.env.cr.execute('SELECT id FROM alquiler WHERE id=%s FOR UPDATE', (rec.id,))
+            rec.invalidate_recordset()
+            rec._validar_equipo_mantenimiento()
             if not rec.fecha_recurrente:
                 raise UserError(
                     _("La máquina %s no tiene fecha recurrente calculada.")
                     % (rec.serie or rec.display_name)
                 )
 
-            plan = Planificador.search([
-                ('fecha_inicio', '<=', rec.fecha_recurrente),
-                ('fecha_fin', '>=', rec.fecha_recurrente),
-                ('estado', 'in', ['borrador', 'generado', 'en_proceso']),
-            ], order='fecha_inicio desc, id desc', limit=1)
-
-            if not plan:
-                raise UserError(
-                    _("No existe un planificador activo para la fecha %s.")
-                    % rec.fecha_recurrente.strftime('%d/%m/%Y')
-                )
-
-            existente = Linea.search([
-                ('planificador_id', '=', plan.id),
-                ('equipo_id', '=', rec.id),
-                ('estado', '!=', 'cancelado'),
-            ], limit=1)
-
+            existente = rec._lineas_ciclo_mantenimiento()
+            if len(existente) > 1:
+                raise UserError(_('Hay más de una línea activa para el mismo ciclo.'))
             if existente:
-                return {
-                    'type': 'ir.actions.act_window',
-                    'name': _('Línea de planificación'),
-                    'res_model': 'mantenimiento.planificador.linea',
-                    'res_id': existente.id,
-                    'view_mode': 'form',
-                    'target': 'current',
-                }
+                if existente.planificador_id.estado == 'finalizado':
+                    raise UserError(_('La línea del ciclo pertenece a una planificación cerrada. Revise el registro existente.'))
+                linea = existente
+            else:
+                plan = rec._buscar_planificador_ciclo_activo()
+                if not plan:
+                    raise UserError(
+                        _("No existe un planificador activo compatible con la fecha %s y la zona de la máquina.")
+                        % rec.fecha_recurrente.strftime('%d/%m/%Y')
+                    )
+                # Reutilizar las reglas centrales de incorporación: fechas,
+                # zona, ciclo, cliente y comprobación de duplicados.
+                plan._incorporar_equipos_mantenimiento(rec)
+                linea = rec._lineas_ciclo_mantenimiento()
+                if len(linea) != 1:
+                    raise UserError(_('No se pudo incorporar la máquina de forma inequívoca al ciclo. Revise la planificación.'))
 
-            linea = Linea.create(
-                rec._preparar_valores_linea_planificador(plan)
-            )
+            if rec.estado_programacion == 'confirmado':
+                ticket = rec._asegurar_ticket_ciclo_mantenimiento()
+                if ticket.estado != 'finalizado' and ticket.responsable and ticket.agenda and ticket.estado != 'nuevo':
+                    rec._sincronizar_asignacion_mantenimiento_ticket(ticket)
 
             return {
                 'type': 'ir.actions.act_window',
@@ -431,3 +486,4 @@ class AlquilerMantenimientoPlanificador(models.Model):
                 'default_zona_id': self.zona_mantenimiento_id.id if self.zona_mantenimiento_id else False,
             }
         }
+

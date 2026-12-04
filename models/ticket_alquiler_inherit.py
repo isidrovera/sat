@@ -118,11 +118,11 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
         if not agenda_value:
             return False
 
-        user_tz = self.env.user.tz or 'America/Lima'
+        user_tz = 'America/Lima'
         local_tz = timezone(user_tz)
 
         agenda_utc = fields.Datetime.to_datetime(agenda_value)
-        agenda_local = UTC.localize(agenda_utc).astimezone(local_tz).replace(tzinfo=None)
+        agenda_local = (agenda_utc if agenda_utc.tzinfo else UTC.localize(agenda_utc)).astimezone(local_tz).replace(tzinfo=None)
 
         return agenda_local
 
@@ -130,12 +130,12 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
     # COMPUTES
     # ============================================================
 
-    @api.depends('tipo_servicio_id', 'planificador_linea_id')
+    @api.depends('tipo_servicio_id', 'planificador_linea_id', 'mantenimiento_ciclo')
     def _compute_es_mantenimiento_programado(self):
         for rec in self:
             rec.es_mantenimiento_programado = bool(
                 rec.tipo_servicio_id == 'mantenimiento_preventivo'
-                and rec.planificador_linea_id
+                and (rec.planificador_linea_id or rec.mantenimiento_ciclo)
             )
 
     @api.depends('agenda')
@@ -217,7 +217,8 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
     def _onchange_tipo_servicio_duracion_planificador(self):
         for rec in self:
             if rec.tipo_servicio_id == 'mantenimiento_preventivo':
-                rec.duracion_programada_horas = 1.0
+                rec.duracion_programada_horas = (rec.product_alquiler.duracion_mantenimiento_horas
+                    if rec.mantenimiento_ciclo and rec.product_alquiler else 1.0) or 1.0
             elif rec.tipo_servicio_id == 'remoto':
                 rec.duracion_programada_horas = 1.0
             elif not rec.duracion_programada_horas:
@@ -496,7 +497,9 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
         for vals in vals_list:
             prepared_vals = vals.copy()
             if prepared_vals.get('tipo_servicio_id') == 'mantenimiento_preventivo':
-                prepared_vals.setdefault('duracion_programada_horas', 1.0)
+                equipo = self.env['alquiler'].browse(prepared_vals.get('product_alquiler') or [])
+                duracion = equipo.duracion_mantenimiento_horas if equipo and prepared_vals.get('mantenimiento_ciclo') else 1.0
+                prepared_vals.setdefault('duracion_programada_horas', duracion or 1.0)
             prepared_vals_list.append(prepared_vals)
 
         _logger.info(
@@ -509,7 +512,7 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
         tickets._check_tecnicos_disponibles_planificador()
 
         for ticket in tickets:
-            if ticket.planificador_linea_id:
+            if ticket.planificador_linea_id or ticket.mantenimiento_ciclo:
                 ticket._sync_linea_planificador_desde_ticket()
 
         _logger.info('[PLANIFICADOR][CREATE] Finalizado cantidad=%s', len(tickets))
@@ -517,6 +520,16 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
 
     def write(self, vals):
         vals = vals.copy()
+        # Serializar cambios del ciclo con la planificación.
+        campos_bloqueo = {'agenda', 'responsable', 'estado', 'tecnico_apoyo_ids',
+                          'duracion_programada_horas', 'planificador_linea_id',
+                          'mantenimiento_ciclo', 'requiere_reasignacion'}
+        if campos_bloqueo.intersection(vals) and not self.env.context.get('skip_ticket_sync'):
+            equipos = self.filtered(lambda t: t.mantenimiento_ciclo or t.planificador_linea_id).mapped('product_alquiler')
+            if equipos:
+                self.env.cr.execute('SELECT id FROM alquiler WHERE id IN %s ORDER BY id FOR UPDATE', (tuple(sorted(equipos.ids)),))
+                equipos.invalidate_recordset()
+                self.invalidate_recordset()
         # Comparar valores efectivos, no solo las claves recibidas.
         anteriores = {
             rec.id: (rec._snapshot_programacion_planificador(), rec.estado)
@@ -557,13 +570,15 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
             'tecnico_apoyo_ids',
             'estado',
             'duracion_programada_horas',
-            'requiere_reasignacion',
+            'requiere_reasignacion', 'planificador_linea_id', 'mantenimiento_ciclo',
         }
 
-        if campos_sync.intersection(vals.keys()):
+        if campos_sync.intersection(vals.keys()) and not self.env.context.get('skip_ticket_sync'):
             for rec in self:
-                if rec.planificador_linea_id:
-                    rec._sync_linea_planificador_desde_ticket()
+                if rec.planificador_linea_id or rec.mantenimiento_ciclo:
+                    cambio = (rec._snapshot_programacion_planificador() != anteriores[rec.id][0]
+                              or (rec.estado == 'nuevo') != (anteriores[rec.id][1] == 'nuevo'))
+                    rec._sync_linea_planificador_desde_ticket(cambio_asignacion=cambio)
 
         return res
 
@@ -571,52 +586,77 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
     # HELPERS
     # ============================================================
 
-    def _sync_linea_planificador_desde_ticket(self):
+    def _sync_linea_planificador_desde_ticket(self, cambio_asignacion=False):
+        """Único punto de sincronización ticket -> línea; no crea tickets ni planes."""
         for rec in self:
-            linea = rec.planificador_linea_id
-            if not linea:
+            if rec.tipo_servicio_id != 'mantenimiento_preventivo' or not rec.product_alquiler:
                 continue
-
-            vals = {}
-
-            if rec.agenda:
-                agenda_dt = rec._agenda_to_local(rec.agenda)
-                hora_inicio = agenda_dt.hour + agenda_dt.minute / 60.0
+            equipo = rec.product_alquiler.sudo()
+            linea = rec.planificador_linea_id.sudo()
+            if rec.mantenimiento_ciclo:
+                if rec.mantenimiento_ciclo != equipo.fecha_recurrente or rec.partner_id != equipo.cliente_id:
+                    continue
+                lineas = equipo._lineas_ciclo_mantenimiento()
+                if len(lineas) > 1 or (linea and linea not in lineas):
+                    raise UserError(_('Conflicto de líneas para el ciclo del ticket.'))
+                linea = lineas
+            if linea:
+                if (linea.equipo_id != equipo or linea.cliente_id != rec.partner_id
+                        or (rec.mantenimiento_ciclo and linea.fecha_ideal != rec.mantenimiento_ciclo)
+                        or (linea.ticket_id and linea.ticket_id != rec)):
+                    raise UserError(_('La línea no corresponde al equipo, cliente o ticket.'))
+                if linea.estado == 'cancelado' or linea.planificador_id.estado in ('cancelado', 'finalizado'):
+                    continue
+                if not linea.ticket_id:
+                    linea.with_context(skip_ticket_sync=True).write({'ticket_id': rec.id})
+                if rec.planificador_linea_id != linea:
+                    rec.with_context(skip_ticket_sync=True).write({'planificador_linea_id': linea.id})
+            if rec.estado == 'finalizado':
+                if linea:
+                    linea.with_context(skip_ticket_sync=True).write({'estado': 'ticket_creado', 'notificacion_automatica_pendiente': False})
+                continue
+            asignado = bool(rec.agenda and rec.responsable and rec.estado != 'nuevo')
+            if asignado:
+                local = rec._agenda_to_local(rec.agenda)
+                hora = local.hour + local.minute / 60.0 + local.second / 3600.0
                 duracion = rec._get_duracion_planificador_ticket()
-
-                vals.update({
-                    'fecha_programada': agenda_dt.date(),
-                    'hora_inicio': hora_inicio,
-                    'hora_fin': hora_inicio + duracion,
-                    'duracion_horas': duracion,
-                })
-
-            if rec.responsable:
-                vals['tecnico_id'] = rec.responsable.id
-
-            vals['tecnico_apoyo_ids'] = [(6, 0, rec.tecnico_apoyo_ids.ids)]
-
-            if rec.requiere_reasignacion:
-                vals['estado'] = 'reasignar'
-            elif rec.estado == 'finalizado':
-                vals['estado'] = 'ticket_creado'
-            elif rec.agenda and rec.responsable and linea.estado not in ('ticket_creado',):
-                vals['estado'] = 'programado'
-
-            if vals:
-                linea.with_context(skip_ticket_sync=True).write(vals)
-
-            if rec.product_alquiler and rec.agenda:
-                agenda_dt = rec._agenda_to_local(rec.agenda)
-                rec.product_alquiler.write({
-                    'fecha_programada_mantenimiento': agenda_dt.date(),
-                    'hora_programada_mantenimiento': agenda_dt.hour + agenda_dt.minute / 60.0,
-                    'tecnico_mantenimiento_id': rec.responsable.id if rec.responsable else False,
-                    'zona_mantenimiento_id': rec.zona_mantenimiento_id.id if rec.zona_mantenimiento_id else False,
-                })
+                if linea:
+                    vals = {'fecha_programada': local.date(), 'hora_inicio': hora,
+                            'hora_fin': hora + duracion, 'duracion_horas': duracion,
+                            'tecnico_id': rec.responsable.id,
+                            'tecnico_apoyo_ids': [(6, 0, rec.tecnico_apoyo_ids.ids)],
+                            'estado': 'reasignar' if rec.requiere_reasignacion else 'ticket_creado'}
+                    if cambio_asignacion and not self.env.context.get('mantenimiento_asignacion_automatica'):
+                        vals.update(notificacion_automatica_pendiente=False,
+                                    aviso_whatsapp_at=False, aviso_correo_at=False)
+                    if linea.fecha_confirmada and linea.fecha_confirmada != local.date():
+                        vals['nota'] = _('Visita asignada a una fecha distinta de la confirmada; revisar coordinación.')
+                    linea.with_context(skip_ticket_sync=True).write(vals)
+                if rec.mantenimiento_ciclo or linea:
+                    equipo.write({'fecha_programada_mantenimiento': local.date(),
+                                  'hora_programada_mantenimiento': hora,
+                                  'tecnico_mantenimiento_id': rec.responsable.id,
+                                  'zona_mantenimiento_id': rec.zona_mantenimiento_id.id or False})
+            elif cambio_asignacion:
+                if linea:
+                    estado = 'confirmado' if (equipo.estado_programacion == 'confirmado' and linea.fecha_confirmada
+                        and linea.fecha_confirmada >= equipo._mantenimiento_ahora_local().date()) else 'reasignar'
+                    linea.with_context(skip_ticket_sync=True).write({'estado': estado,
+                        'fecha_programada': False, 'hora_inicio': 0.0, 'hora_fin': 0.0,
+                        'tecnico_id': False, 'tecnico_apoyo_ids': [(5, 0, 0)],
+                        'notificacion_automatica_pendiente': False, 'aviso_whatsapp_at': False, 'aviso_correo_at': False})
+                if rec.mantenimiento_ciclo or linea:
+                    equipo.write({'fecha_programada_mantenimiento': False, 'hora_programada_mantenimiento': 0.0,
+                                  'tecnico_mantenimiento_id': False})
+            _logger.info('[PLANIFICADOR][SYNC] ticket=%s ciclo=%s linea=%s', rec.id, rec.mantenimiento_ciclo, linea.id if linea else False)
 
     def _buscar_planificador_activo_para_ticket(self):
         self.ensure_one()
+
+        if self.mantenimiento_ciclo:
+            if self.mantenimiento_ciclo != self.product_alquiler.fecha_recurrente:
+                return self.env['mantenimiento.planificador'].browse()
+            return self.product_alquiler._buscar_planificador_ciclo_activo()
 
         fecha_base = False
 
@@ -646,6 +686,19 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
         if not self.product_alquiler:
             raise UserError(_("El ticket no tiene máquina asignada."))
 
+        self.env['mantenimiento.planificador']._bloquear_planificacion_mantenimiento(esperar=True)
+        equipo = self.product_alquiler
+        self.env.cr.execute('SELECT id FROM alquiler WHERE id=%s FOR UPDATE', (equipo.id,))
+        equipo.invalidate_recordset(); self.invalidate_recordset()
+        if self.mantenimiento_ciclo and self.mantenimiento_ciclo != equipo.fecha_recurrente:
+            raise UserError(_('El ticket pertenece a un ciclo anterior.'))
+        existentes = equipo._lineas_ciclo_mantenimiento()
+        if existentes:
+            if len(existentes) != 1 or (existentes.ticket_id and existentes.ticket_id != self):
+                raise UserError(_('Existe otra vinculación para este ciclo.'))
+            existentes._validar_equipo_elegible()
+            self.write({'planificador_linea_id': existentes.id})
+            return existentes
         plan = self._buscar_planificador_activo_para_ticket()
 
         if not plan:
@@ -657,7 +710,7 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
         if not zona and equipo.distrito:
             zona = plan._get_zona_por_distrito(equipo.distrito)
 
-        fecha_ideal = equipo.fecha_recurrente
+        fecha_ideal = self.mantenimiento_ciclo or equipo.fecha_recurrente
         fecha_programada = False
         hora_inicio = 0.0
 
@@ -675,14 +728,15 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
             'distrito': equipo.distrito,
             'zona_id': zona.id if zona else False,
             'fecha_ideal': fecha_ideal,
+            'fecha_confirmada': fecha_ideal if equipo.estado_programacion == 'confirmado' else False,
             'fecha_programada': fecha_programada,
             'hora_inicio': hora_inicio,
-            'hora_fin': hora_inicio + duracion,
+            'hora_fin': hora_inicio + duracion if fecha_programada else 0.0,
             'tecnico_id': self.responsable.id if self.responsable else False,
             'tecnico_apoyo_ids': [(6, 0, self.tecnico_apoyo_ids.ids)],
             'cantidad_tecnicos': 1 + len(self.tecnico_apoyo_ids),
             'duracion_horas': duracion,
-            'estado': 'programado' if self.agenda and self.responsable else 'pendiente',
+            'estado': 'ticket_creado' if self.agenda and self.responsable and self.estado != 'nuevo' else ('confirmado' if equipo.estado_programacion == 'confirmado' else 'pendiente'),
             'ticket_id': self.id,
         })
 
@@ -716,7 +770,7 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
                 )
             })
 
-            if rec.planificador_linea_id:
+            if rec.planificador_linea_id and rec.planificador_linea_id._ticket_pendiente_asignacion():
                 rec.planificador_linea_id.action_marcar_reasignar()
 
             rec.message_post(
@@ -725,11 +779,16 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
             )
 
     def action_reasignar_automaticamente(self):
+        self.env['mantenimiento.planificador']._bloquear_planificacion_mantenimiento(esperar=True)
         for rec in self:
+            if rec.estado not in ('nuevo', 'proceso'):
+                raise UserError(_('Solo se puede reasignar un ticket nuevo o asignado.'))
+            self.env.cr.execute('SELECT id FROM alquiler WHERE id=%s FOR UPDATE', (rec.product_alquiler.id,))
+            rec.invalidate_recordset()
             linea = rec.planificador_linea_id or rec._crear_linea_planificador_desde_ticket()
 
             linea.estado = 'reasignar'
-            linea.action_buscar_y_asignar_slot()
+            linea.with_context(mantenimiento_reasignacion_ticket_id=rec.id).action_buscar_y_asignar_slot()
 
             if not linea.tecnico_id or not linea.fecha_programada:
                 raise UserError(_("No se pudo reasignar automáticamente."))
@@ -743,6 +802,7 @@ class TicketAlquilerMantenimientoPlanificador(models.Model):
                 'duracion_programada_horas': linea.duracion_horas or 1.0,
                 'requiere_reasignacion': False,
                 'motivo_reasignacion': False,
+                'estado': 'proceso',
             })
 
             if hasattr(rec, 'crear_evento_calendario'):
