@@ -634,6 +634,68 @@ class WhatsAppFlowMixin:
     # ==========================================================
     # Continuar flujo activo
     # ==========================================================
+    def _openwa_preserve_active_flow(self, partner, session):
+        """Solo el gateway autenticado puede conservar el flujo al navegar."""
+        gateway = getattr(self, "_gateway_context", None)
+        return bool(partner and session and session.current_flow != "none"
+                    and request.env.context.get("sat_openwa_conversation")
+                    and callable(gateway) and gateway() == partner.id)
+
+    def _flow_pending_step_reply(self, partner, session):
+        """Reconstruye la pregunta actual sin avanzar ni reiniciar el flujo.
+
+        El gateway debe validar identidad y empresa antes de invocarlo.
+        Las listas de equipos se recuperan en el gateway para conservar sus
+        índices originales. Nunca se devuelve el contexto JSON completo.
+        """
+        if not partner or not session or session.current_flow == "none":
+            return False
+        if session.is_conversation_expired():
+            return False
+        if not self._openwa_preserve_active_flow(partner, session):
+            return False
+        ctx = self._get_flow_context_safe(session)
+        step = session.conversation_state
+        flow = session.current_flow
+        if flow in ("toner", "onsite") and ctx.get("machine_id"):
+            machine = self._get_context_machine(ctx)
+            if not self._machine_allowed(partner, machine):
+                return "El equipo seleccionado ya no está autorizado. Escribe CANCELAR para iniciar otra solicitud."
+        if flow == "remote" and step == "awaiting_anydesk_code":
+            # No reproducir identificadores ni contraseñas almacenadas.
+            return self._remote_prompt()
+        if flow == "toner" and step == "awaiting_toner_confirmation":
+            if not ctx.get("machine_id") or not ctx.get("toner_colors") or not ctx.get("toner_quantity"):
+                return False
+            return self._toner_build_confirmation_summary(ctx)
+        if flow == "toner" and step == "awaiting_toner_color":
+            # Reutilizar las opciones guardadas sin cambiar su numeración.
+            options = ctx.get("toner_color_options") or []
+            lines = ["🎨 *¿Qué color de tóner necesitas?*", ""]
+            for option in options if isinstance(options, list) else []:
+                if not isinstance(option, dict):
+                    continue
+                position, label = option.get("position"), option.get("label")
+                if type(position) is int and position > 0 and isinstance(label, str) and label.strip():
+                    lines.append("*%s.* %s" % (position, label))
+            if len(lines) == 2:
+                return "Escribe ATRÁS para recuperar las opciones de color del equipo."
+            lines.extend(["", "Puedes indicar varios colores separados por coma.",
+                          self._flow_navigation_footer(include_back=True)])
+            return "\n".join(lines)
+        prompts = {
+            ("toner", "awaiting_toner_quantity"): "🔢 Indica cuántos tóner necesitas.",
+            ("toner", "awaiting_toner_counter_bn"): "🧮 Envía el contador B/N actual del equipo.",
+            ("toner", "awaiting_toner_counter_color"): "🎨 Envía el contador color actual del equipo.",
+            ("toner", "awaiting_toner_observations"): "📝 Indica tus observaciones o escribe *NO* si no tienes ninguna.",
+            ("onsite", "awaiting_service_description"): "🛠️ Describe brevemente el problema que presenta el equipo.",
+            ("onsite", "awaiting_service_photo"): "📷 Envía una foto del problema o escribe *NO* si no tienes una foto.",
+        }
+        prompt = prompts.get((flow, step))
+        if not prompt:
+            return False
+        return prompt + "\n\n" + self._flow_navigation_footer(include_back=True)
+
     def _continue_active_flow(
         self,
         partner,
@@ -705,6 +767,12 @@ class WhatsAppFlowMixin:
                 flow,
                 step,
             )
+
+            if self._openwa_preserve_active_flow(partner, session):
+                return (
+                    "Tienes una solicitud pendiente. Puedes continuarla, "
+                    "escribir CANCELAR o preguntar directamente por otro tema."
+                )
 
             session.reset_conversation(reason="menu_requested")
 

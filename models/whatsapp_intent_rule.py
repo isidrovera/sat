@@ -851,14 +851,29 @@ class WhatsappIntentRule(models.Model):
             return dict(result, route="social", intent="thanks")
         if text in {"hasta luego", "hasta pronto", "adios", "chau", "chao"}:
             return dict(result, route="social", intent="goodbye")
-        if re.fullmatch(r"[0-9]+(?:[ ,]+[0-9]+)*", text):
-            if active or pending_confirmation:
-                return dict(result, route="flow_input", intent=False)
-            if menu_active and text in {"1", "2", "3", "4", "5"}:
+        # Solo un número íntegro puede saltar la interpretación de Gemini,
+        # y únicamente en pasos que esperan un dato numérico inequívoco.
+        # No normalizar signos ni concatenar listas: 3, 10 no equivale a 310.
+        raw = str(message or "").strip()
+        numeric_steps = {
+            "awaiting_company_selection",
+            "awaiting_machine_selection_toner",
+            "awaiting_machine_selection_onsite",
+            "awaiting_toner_color",
+            "awaiting_toner_quantity",
+            "awaiting_toner_counter_bn",
+            "awaiting_toner_counter_color",
+        }
+        if re.fullmatch(r"[0-9]+", raw):
+            if active and not pending_confirmation and step in numeric_steps:
+                return dict(result, route="flow_input", intent=False, value=raw)
+            if not active and not pending_confirmation and menu_active and raw in {"1", "2", "3", "4", "5"}:
                 return dict(result, route="menu_option", intent={
                     "1": "toner", "2": "onsite_service", "3": "remote_service",
                     "4": "human", "5": "select_company",
-                }[text])
+                }[raw])
+        # El resto (listas, referencias, fechas, códigos y texto libre)
+        # debe interpretarse con el contexto conversacional, no como índice.
         return result
 
     # ==========================================================

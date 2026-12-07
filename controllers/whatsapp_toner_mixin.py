@@ -980,10 +980,38 @@ class WhatsAppTonerMixin:
     # ==========================================================
     # Flujo tóner: continuación
     # ==========================================================
+    def _toner_gateway_verified(self, partner):
+        gateway = getattr(self, "_gateway_context", None)
+        return bool(partner and callable(gateway) and gateway() == partner.id)
+
+    def _toner_repeat_machine_options(self, partner, options):
+        """Recupera la lista autorizada conservando los índices originales."""
+        lines = []
+        for position, option in enumerate(options, start=1):
+            if not isinstance(option, dict) or type(option.get("id")) is not int:
+                continue
+            machine = request.env["alquiler"].sudo().browse(option["id"]).exists()
+            if not machine or not self._machine_allowed(partner, machine):
+                continue
+            lines.append("*%s.* %s" % (position, self._get_machine_label(machine)))
+        if not lines:
+            return ("No hay equipos autorizados en esta lista. Escribe *CANCELAR* "
+                    "y vuelve a solicitar tóner para actualizarla.")
+        return ("🖨️ *Equipos disponibles para solicitar tóner*\n\n"
+                + "\n\n".join(lines)
+                + "\n\nIndica el número del equipo para el que necesitas tóner.\n\n"
+                + self._toner_navigation_footer(include_back=True))
+
     def _continue_toner_flow(self, partner, session, identifiers, text, payload=False):
         context = session.get_context()
         text_clean = (text or "").strip()
         state = session.conversation_state
+        verified_gateway = self._toner_gateway_verified(partner)
+        if verified_gateway and state != "awaiting_machine_selection_toner":
+            machine = self._toner_get_selected_machine_from_context(context)
+            if not self._machine_allowed(partner, machine):
+                return ("El equipo seleccionado ya no está autorizado. "
+                        "Escribe *CANCELAR* para iniciar otra solicitud.")
 
         _logger.info(
             "[WA-TONER] Continuando flujo partner=%s session=%s state=%s text=%r context=%s",
@@ -1045,6 +1073,19 @@ class WhatsAppTonerMixin:
         if state == "awaiting_machine_selection_toner":
             index = int(text_clean) if text_clean.isascii() and text_clean.isdigit() and len(text_clean) <= 5 else False
             options = context.get("machine_options") or []
+            if verified_gateway:
+                indices = self._parse_menu_indices(text_clean, option_count=len(options))
+                if len(indices) > 1:
+                    return ("Entiendo que necesitas tóner para varios equipos. "
+                            "Por ahora registraremos una solicitud por equipo. "
+                            "Indica cuál deseas atender primero.\n\n"
+                            + self._toner_repeat_machine_options(partner, options))
+                if not indices:
+                    return self._toner_repeat_machine_options(partner, options)
+                index = indices[0]
+                option = options[index - 1]
+                if not isinstance(option, dict) or type(option.get("id")) is not int:
+                    return self._toner_repeat_machine_options(partner, options)
 
             if not index or index < 1 or index > len(options):
                 _logger.info(
@@ -1063,6 +1104,9 @@ class WhatsAppTonerMixin:
             selected = options[index - 1]
             machine = request.env["alquiler"].sudo().browse(int(selected.get("id"))).exists()
 
+            if verified_gateway and not self._machine_allowed(partner, machine):
+                return self._toner_repeat_machine_options(partner, options)
+
             if not machine:
                 _logger.warning(
                     "[WA-TONER] Máquina seleccionada no existe selected=%s session=%s",
@@ -1077,6 +1121,8 @@ class WhatsAppTonerMixin:
 
             # Revalidar antes de mostrar datos de un equipo de una lista antigua.
             if machine not in self._get_partner_machines(partner, limit=20) or machine.estado_alquiler_id != "alquilada":
+                if verified_gateway:
+                    return self._toner_repeat_machine_options(partner, options)
                 return self._start_toner_flow(partner, session, identifiers, payload=payload)
             machine_label = self._get_machine_label(machine)
             is_color = self._toner_is_color_machine(machine)

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import logging
+import re
 
 from odoo.http import request
 
@@ -672,18 +673,41 @@ class WhatsAppMachineMixin:
     # ==========================================================
     # Conversación: lectura básica
     # ==========================================================
-    def _parse_menu_index(self, text):
-        digits = self._only_digits(
-            text
+    def _parse_menu_indices(self, text, option_count=None):
+        """Interpretar opciones explícitas, no números de serie ni errores.
+
+        Los índices corresponden al menú mostrado, no a IDs de registros.
+        El llamador debe comprobar empresa, permisos y opciones vigentes.
+        """
+        if not isinstance(text, str):
+            return []
+        value = text.strip().lower()
+        if not value or len(value) > 200:
+            return []
+        value = re.sub(
+            r"^(?:(?:el|la|los|las)\s+)?(?:equipos?|m[aá]quinas?|"
+            r"opci[oó]n|opciones|impresoras?)\s+(?:n[°º]\s*)?",
+            "", value, count=1,
         )
+        if not re.fullmatch(r"[0-9]{1,5}(?:(?:\s*[,;]\s*|\s+y\s+|\s+e\s+|\s+)[0-9]{1,5})*", value):
+            return []
+        indices = list(dict.fromkeys(int(x) for x in re.findall(r"[0-9]+", value)))
+        if any(x < 1 for x in indices):
+            return []
+        if option_count is not None:
+            if isinstance(option_count, bool) or not isinstance(option_count, int) or option_count < 1:
+                return []
+            if any(x > option_count for x in indices):
+                return []
+        return indices
 
-        if not digits:
-            return False
+    def _parse_menu_index(self, text):
+        """Compatibilidad con flujos de una sola opción.
 
-        try:
-            return int(digits)
-        except Exception:
-            return False
+        No concatenar opciones ni seleccionar silenciosamente la primera.
+        """
+        indices = self._parse_menu_indices(text)
+        return indices[0] if len(indices) == 1 else False
 
     def _is_yes(self, text):
         text = (

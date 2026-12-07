@@ -628,6 +628,27 @@ class WhatsAppOnsiteMixin:
             link=False,
         )
 
+    def _onsite_gateway_verified(self, partner):
+        gateway = getattr(self, "_gateway_context", None)
+        return bool(partner and callable(gateway) and gateway() == partner.id)
+
+    def _onsite_repeat_machine_options(self, partner, options):
+        """Repite únicamente opciones autorizadas, sin renumerarlas."""
+        lines = []
+        for position, option in enumerate(options, start=1):
+            if not isinstance(option, dict) or type(option.get("id")) is not int:
+                continue
+            machine = request.env["alquiler"].sudo().browse(option["id"]).exists()
+            if not machine or not self._machine_allowed(partner, machine):
+                continue
+            lines.append("*%s.* %s" % (position, self._onsite_machine_display(machine)))
+        if not lines:
+            return ("No hay equipos autorizados en esta lista. Escribe *CANCELAR* "
+                    "y vuelve a solicitar servicio técnico para actualizarla.")
+        return ("🛠️ *Equipos disponibles*\n\n" + "\n\n".join(lines)
+                + "\n\nIndica el número del equipo que deseas atender primero.\n\n"
+                + self._onsite_navigation_footer(include_back=True))
+
     # ==========================================================
     # Flujo servicio presencial: continuación
     # ==========================================================
@@ -726,6 +747,19 @@ class WhatsAppOnsiteMixin:
                 or []
             )
 
+            if self._onsite_gateway_verified(partner):
+                indices = self._parse_menu_indices(text_clean, option_count=len(options))
+                if len(indices) > 1:
+                    return (
+                        "Entiendo que necesitas atención para varios equipos. "
+                        "Por ahora registraremos un servicio por equipo. "
+                        "Indica cuál deseas atender primero.\n\n"
+                        + self._onsite_repeat_machine_options(partner, options)
+                    )
+                if not indices:
+                    return self._onsite_repeat_machine_options(partner, options)
+                index = indices[0]
+
             if (
                 not index
                 or index < 1
@@ -763,6 +797,9 @@ class WhatsAppOnsiteMixin:
                     "Escribe *ATRÁS* para volver a la selección de "
                     "equipos o *MENU* para iniciar nuevamente."
                 )
+
+            if self._onsite_gateway_verified(partner) and not self._machine_allowed(partner, machine):
+                return self._onsite_repeat_machine_options(partner, options)
 
             link = (
                 selected.get("form_url")
@@ -817,6 +854,11 @@ class WhatsAppOnsiteMixin:
         # PASO 2: DESCRIPCIÓN DEL PROBLEMA
         # ======================================================
         if state == "awaiting_service_description":
+            if self._onsite_gateway_verified(partner) and not self._machine_allowed(
+                partner, self._get_context_machine(context)
+            ):
+                return ("El equipo seleccionado ya no está autorizado. "
+                        "Escribe *CANCELAR* para iniciar otra solicitud.")
             if len(text_clean) < 4:
                 return (
                     "⚠️ *Necesito un poco más de información*\n\n"
@@ -859,6 +901,15 @@ class WhatsAppOnsiteMixin:
         # PASO 3: FOTO OPCIONAL + CREACIÓN DEL TICKET
         # ======================================================
         if state == "awaiting_service_photo":
+            if self._onsite_gateway_verified(partner):
+                if not self._machine_allowed(partner, self._get_context_machine(context)):
+                    return ("El equipo seleccionado ya no está autorizado. "
+                            "Escribe *CANCELAR* para iniciar otra solicitud.")
+                media_type = (payload or {}).get("media_type") or (payload or {}).get("message_type")
+                if not self._is_no(text_clean) and media_type != "image":
+                    return ("📷 Envíanos una foto del problema o escribe *NO* "
+                            "si no tienes una foto.\n\n"
+                            + self._onsite_navigation_footer(include_back=True))
             media = self._create_media_from_payload(
                 session=session,
                 partner=partner,
@@ -896,6 +947,9 @@ class WhatsAppOnsiteMixin:
                 )
 
             elif not self._is_no(text_clean):
+                if self._onsite_gateway_verified(partner):
+                    return ("No pude recuperar la foto. Por favor vuelve a enviarla "
+                            "o escribe *NO* para continuar sin foto.")
                 # Mantiene el comportamiento funcional: el ticket puede
                 # registrarse sin foto. Solo informamos cuando el mensaje
                 # no contiene una evidencia reconocible.

@@ -627,6 +627,38 @@ class WhatsAppProcessMixin:
             partner=partner, session=session, **kwargs,
         )
 
+    def _openwa_active_flow_conflict(self, partner, session, payload, message_text):
+        """Defensa adicional: una intención nueva no es un dato del flujo.
+
+        Solo aplica a peticiones verificadas del gateway OpenWA. El motor
+        histórico conserva su comportamiento en todos los demás canales.
+        El gateway sigue siendo responsable de decidir si una consulta es
+        independiente y de conservar el contexto conversacional.
+        """
+        if not partner or not session or session.current_flow in ("none", "registration"):
+            return False
+        if session.conversation_state == "idle":
+            return False
+        if not request.env.context.get("sat_openwa_conversation"):
+            return False
+        gateway_context = getattr(self, "_gateway_context", None)
+        if not callable(gateway_context) or gateway_context() != partner.id:
+            return False
+        if (payload.get("message_type") or "text") != "text":
+            return False
+        if self._is_navigation_command_safe(message_text):
+            return False
+        if self._is_yes(message_text) or self._is_no(message_text):
+            return False
+        # El gateway actual omite ai_intent en flow_input. No deducir una
+        # nueva intención de las palabras que componen un dato operativo.
+        intent = payload.get("ai_intent")
+        return isinstance(intent, str) and intent in {
+            "toner", "onsite_service", "remote_service", "business_hours",
+            "billing", "sales", "equipment", "counters", "status",
+            "select_company", "chat", "resume", "human", "thanks", "goodbye",
+        }
+
     def _process_whatsapp_conversation(self, endpoint, payload, identifiers, start_ts=False):
         payload = payload or {}
         identifiers = identifiers or {}
@@ -1480,6 +1512,35 @@ class WhatsAppProcessMixin:
         # ======================================================
         if session.current_flow != "none" and session.conversation_state != "idle":
             navigation_command = self._is_navigation_command_safe(message_text)
+
+            # No consumir una intención independiente como selección de equipo,
+            # contador, descripción u observación. La consulta normalmente se
+            # resuelve en el gateway; aquí se evita alterar el flujo si llega
+            # al motor interno por una ruta inesperada.
+            if self._openwa_active_flow_conflict(partner, session, payload, message_text):
+                reply = (
+                    "Tu solicitud anterior sigue pendiente. No he modificado sus datos. "
+                    "Puedes escribir CONTINUAR para retomarla o indicar qué deseas consultar."
+                )
+                emitted = self._emit_bot_reply(
+                    session=session, partner=partner, identifiers=identifiers,
+                    content=reply, intent=False, payload=payload,
+                )
+                response = {
+                    "ok": True, "found": True, "flow_preserved": True,
+                    "continued_flow": False, "flow": session.current_flow,
+                    "step": session.conversation_state, "human_mode": False,
+                    "bot_reply": True, "stop_bot": False,
+                    "partner_id": partner.id, "session_id": session.id,
+                    "message": reply, "outbox_id": emitted.get("outbox_id"),
+                    "business": business_status,
+                    "profile": partner.get_whatsapp_profile_payload(),
+                }
+                self._process_log_api_private(
+                    endpoint, payload, response, identifiers,
+                    partner=partner, session=session, start_ts=start_ts,
+                )
+                return response
 
             if (
                 session.current_flow == "remote"

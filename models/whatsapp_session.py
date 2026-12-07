@@ -189,6 +189,14 @@ class WhatsappSession(models.Model):
         help="Datos del flujo en curso: intent, machine_id, color, opciones del menú, etc.",
     )
 
+    # Memoria de cierre independiente del contexto operativo. No conserva
+    # contenido de mensajes, credenciales, datos de registro ni adjuntos.
+    last_operation_snapshot = fields.Text(
+        string="Última operación conversacional (JSON)",
+        default="{}", readonly=True, copy=False,
+        groups="base.group_system",
+    )
+
     conversation_state_expires_at = fields.Datetime(
         string="Expira flujo en",
         index=True,
@@ -414,7 +422,8 @@ class WhatsappSession(models.Model):
         if not self.conversation_context:
             return {}
         try:
-            return json.loads(self.conversation_context)
+            data = json.loads(self.conversation_context)
+            return data if isinstance(data, dict) else {}
         except Exception:
             _logger.error(
                 "[WA-SESSION] Error parseando contexto sesión id=%s",
@@ -611,6 +620,50 @@ class WhatsappSession(models.Model):
         )
         return True
 
+    def _last_operation_values(self, reason, now):
+        """Snapshot informativo, nunca una autorización ni una confirmación."""
+        self.ensure_one()
+        # Solo operaciones de negocio no sensibles y con empresa explícita.
+        if self.current_flow not in ("toner", "onsite") or not self.active_company_id:
+            return {}
+        return {"last_operation_snapshot": json.dumps({
+            "flow": self.current_flow,
+            "step": self.conversation_state,
+            "reason": reason,
+            "company_id": self.active_company_id.id,
+            "closed_at": fields.Datetime.to_string(now),
+        }, ensure_ascii=False)}
+
+    def _agent_last_operation(self, partner, company):
+        """Proyección mínima para el gateway, tras verificar la autorización.
+
+        No expone identificadores internos ni el contexto de la operación.
+        El gateway debe validar la empresa contra sus permisos vigentes.
+        """
+        self.ensure_one()
+        if (not self.env.su or not partner or not company
+                or self.partner_id != partner
+                or self.active_company_id != company
+                or partner.whatsapp_active_company_id != company):
+            return {}
+        try:
+            data = json.loads(self.last_operation_snapshot or "{}")
+            if (not isinstance(data, dict)
+                    or data.get("company_id") != company.id
+                    or data.get("flow") not in ("toner", "onsite")):
+                return {}
+            closed_at = fields.Datetime.to_datetime(data.get("closed_at"))
+            now = fields.Datetime.now()
+            if not closed_at or closed_at > now or closed_at < now - timedelta(days=7):
+                return {}
+            reason = data.get("reason")
+            if reason not in dict(self._fields["close_reason"].selection):
+                return {}
+            return {"flow": data["flow"], "step": data.get("step") or "idle",
+                    "reason": reason, "closedAt": fields.Datetime.to_string(closed_at)}
+        except (ValueError, TypeError, AttributeError):
+            return {}
+
     def complete_flow(self, close_reason="completed_other", final_context_update=None):
         """
         Marca el flujo como completado exitosamente y vuelve a idle.
@@ -640,10 +693,10 @@ class WhatsappSession(models.Model):
             close_reason,
         )
 
-        self.write({
-            "flow_completed_at": fields.Datetime.now(),
-            "close_reason": close_reason,
-        })
+        now = fields.Datetime.now()
+        vals = {"flow_completed_at": now, "close_reason": close_reason}
+        vals.update(self._last_operation_values(close_reason, now))
+        self.write(vals)
 
         self._clear_conversation_internal()
         return True
@@ -665,9 +718,12 @@ class WhatsappSession(models.Model):
             reason,
             self.conversation_state_expires_at,
         )
-        self.write({
+        vals = {
             "close_reason": reason if reason in dict(self._fields["close_reason"].selection) else False,
-        })
+        }
+        if reason in ("abandoned", "expired", "manual_close", "escalated_human"):
+            vals.update(self._last_operation_values(reason, fields.Datetime.now()))
+        self.write(vals)
         self._clear_conversation_internal()
         return True
 

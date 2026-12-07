@@ -91,6 +91,70 @@ class OpenWAEvent(models.Model):
     outbound_key = fields.Char(index=True)
     identity_status = fields.Char()
 
+    # Memoria conversacional independiente de whatsapp.session. Los snapshots
+    # se escriben exclusivamente desde el gateway, tras verificar identidad.
+    # Los eventos anteriores a esta actualización no se exponen a Gemini por
+    # defecto: podrían contener datos de registro o conexión remota.
+    context_partner_id = fields.Many2one('res.partner', index=True, readonly=True,
+                                         ondelete='set null', copy=False)
+    context_company_id = fields.Many2one('res.partner', index=True, readonly=True,
+                                         ondelete='set null', copy=False)
+    flow_before = fields.Char(readonly=True, copy=False)
+    step_before = fields.Char(readonly=True, copy=False)
+    flow_after = fields.Char(readonly=True, copy=False)
+    step_after = fields.Char(readonly=True, copy=False)
+    ai_intent = fields.Char(readonly=True, copy=False)
+    media_summary = fields.Text(readonly=True, copy=False, groups='base.group_system')
+    history_safe = fields.Boolean(default=False, readonly=True, copy=False,
+                                  groups='base.group_system')
+
+    @api.model
+    def _agent_history(self, chat, partner, company, before_id, limit=16):
+        """Historial confirmado, limitado al chat y a la empresa vigente.
+
+        El gateway debe comprobar nuevamente que la empresa está autorizada
+        y marcar history_safe solo después de excluir secretos y registro.
+        No devolver tokens, payloads originales, adjuntos ni IDs internos.
+        Un estado sent confirma el registro del ID de salida, no su lectura.
+        """
+        if not self.env.su:
+            raise AccessError(_('Historial reservado al gateway autorizado.'))
+        if (not chat or not partner or not company or not before_id
+                or chat.partner_id != partner
+                or partner.whatsapp_active_company_id != company):
+            return []
+        limit = max(1, min(int(limit), 24))
+        records = self.search([
+            ('chat_id', '=', chat.id),
+            ('session_key', '=', chat.session_key),
+            ('direction', '=', 'in'),
+            ('id', '<', before_id),
+            ('status', '=', 'sent'),
+            ('outbound_key', '!=', False),
+            ('identity_status', '=', 'registered'),
+            ('context_partner_id', '=', partner.id),
+            ('context_company_id', '=', company.id),
+            ('history_safe', '=', True),
+        ], order='id desc', limit=limit)
+        history = []
+        for event in reversed(records):
+            if (event.flow_before in ('registration', 'remote')
+                    or event.flow_after in ('registration', 'remote')
+                    or event.ai_intent == 'remote_service'):
+                continue
+            history.append({
+                'message': (event.message or '')[:2000],
+                'messageType': event.message_type or 'text',
+                'mediaSummary': (event.media_summary or '')[:650],
+                'response': (event.response or '')[:12000],
+                'intent': event.ai_intent or '',
+                'flowBefore': event.flow_before or 'none',
+                'stepBefore': event.step_before or 'idle',
+                'flowAfter': event.flow_after or 'none',
+                'stepAfter': event.step_after or 'idle',
+            })
+        return history
+
     # Odoo 19 usa Constraint; conservar compatibilidad con Odoo 18.
     if hasattr(models, 'Constraint'):
         _event_unique = models.Constraint('UNIQUE(session_key, direction, message_key)', 'Evento duplicado.')
