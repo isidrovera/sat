@@ -9,7 +9,7 @@ import logging
 import secrets
 from datetime import timedelta
 
-import requests
+import re
 
 from odoo import api, fields, models, _
 from odoo.exceptions import AccessError, UserError, ValidationError
@@ -827,11 +827,35 @@ class TonerCounterSubmission(models.Model):
 
     @api.model
     def _clean_phone(self, phone):
-        phone = (phone or "").replace("@c.us", "")
-        phone = "".join(character for character in phone if character.isdigit())
-        if phone and not phone.startswith("51") and len(phone) == 9:
-            phone = "51" + phone
-        return phone
+        """Normaliza teléfonos sin fijar el prefijo del país en el código."""
+        phone = str(phone or "").strip()
+        if not phone:
+            return ""
+        params = self.env["ir.config_parameter"].sudo()
+        country = str(params.get_param("sat.openwa_country_code", "51") or "").strip().lstrip("+")
+        suffix = str(params.get_param("sat.openwa_contact_suffix", "@c.us") or "").strip()
+        if suffix and phone.endswith(suffix):
+            phone = phone[:-len(suffix)]
+            international = True
+        elif phone.endswith("@s.whatsapp.net"):
+            phone = phone[:-len("@s.whatsapp.net")]
+            international = True
+        else:
+            international = phone.startswith("+") or phone.startswith("00")
+
+        if not re.fullmatch(r"\+?[0-9\s().-]+", phone):
+            return ""
+        number = re.sub(r"[^0-9]", "", phone)
+        if number.startswith("00"):
+            number = number[2:]
+        if len(number) == 9 and not international:
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", country):
+                return ""
+            number = country + number
+        if not re.fullmatch(r"[1-9][0-9]{6,14}", number):
+            return ""
+        return number
+
 
     @api.model
     def _requested_colors_from_values(self, values):
@@ -4119,7 +4143,7 @@ class TonerCounterSubmission(models.Model):
                     "toners": toner_detail,
                     "url": record.get_customer_tracking_url(),
                 }
-                if record.send_whatsapp_message(record.client_phone_clean, message):
+                if record.send_whatsapp_message(record.client_phone or record.client_phone_clean, message):
                     record.with_context(toner_analysis_write=True).write({
                         "tracking_message_sent_at": fields.Datetime.now(),
                     })
@@ -4141,7 +4165,7 @@ class TonerCounterSubmission(models.Model):
                 else "Sin modelo",
                 record.equipment_id.serie or "Sin serie",
             )
-            record.send_whatsapp_message(record.client_phone_clean, message)
+            record.send_whatsapp_message(record.client_phone or record.client_phone_clean, message)
 
     def send_whatsapp_management_approved(self):
         for record in self:
@@ -4155,7 +4179,7 @@ class TonerCounterSubmission(models.Model):
                 "Su solicitud *%s* fue aprobada y regresó al área comercial "
                 "para coordinar el despacho.\n"
             ) % record.secuencia
-            record.send_whatsapp_message(record.client_phone_clean, message)
+            record.send_whatsapp_message(record.client_phone or record.client_phone_clean, message)
 
     def send_whatsapp_management_rejected(self):
         for record in self:
@@ -4172,7 +4196,7 @@ class TonerCounterSubmission(models.Model):
                 record.secuencia,
                 record.management_notes or "No especificado",
             )
-            record.send_whatsapp_message(record.client_phone_clean, message)
+            record.send_whatsapp_message(record.client_phone or record.client_phone_clean, message)
 
     def send_whatsapp_ready_for_dispatch(self):
         for record in self:
@@ -4185,58 +4209,42 @@ class TonerCounterSubmission(models.Model):
                 "📦 *Pedido confirmado para preparación*\n\n"
                 "La solicitud *%s* tiene stock confirmado y pasará al proceso de despacho.\n"
             ) % record.secuencia
-            record.send_whatsapp_message(record.client_phone_clean, message)
+            record.send_whatsapp_message(record.client_phone or record.client_phone_clean, message)
 
     def send_whatsapp_message(self, phone, message):
+        """Reutiliza el transporte OpenWA de SAT y conserva el resultado booleano."""
         self.ensure_one()
         if not phone:
             _logger.warning(
-                "[TONER] Sin teléfono para WhatsApp solicitud=%s",
-                self.id,
-            )
-            return False
-
-        parameters = self.env["ir.config_parameter"].sudo()
-        base_url = parameters.get_param("sat.whatsapp_gateway_base_url")
-        api_key = parameters.get_param("sat.whatsapp_gateway_api_key")
-
-        if not base_url or not api_key:
-            _logger.error(
-                "[TONER] Configuración WhatsApp incompleta solicitud=%s",
-                self.id,
+                "[TONER] Sin teléfono para WhatsApp solicitud=%s", self.id
             )
             return False
 
         try:
-            response = requests.post(
-                "%s/api/send-message" % base_url.rstrip("/"),
-                headers={
-                    "Content-Type": "application/json",
-                    "x-api-key": api_key,
-                },
-                json={"to": phone, "message": message},
-                timeout=30,
-            )
-            data = response.json()
-            if response.status_code == 200 and data.get("success"):
+            # El método central de ticket.alquiler no requiere un ticket:
+            # usa los parámetros del sistema para resolver y enviar a un JID.
+            # No crear tickets ficticios ni duplicar credenciales o endpoints.
+            result = self.env["ticket.alquiler"].send_whatsapp_message(phone, message)
+            if isinstance(result, dict) and result.get("success"):
                 _logger.info(
-                    "[TONER] WhatsApp enviado solicitud=%s teléfono=%s",
-                    self.id,
-                    phone,
+                    "[TONER] WhatsApp aceptado por OpenWA solicitud=%s", self.id
                 )
                 return True
 
-            _logger.error(
-                "[TONER] Error WhatsApp solicitud=%s status=%s response=%s",
+            result = result if isinstance(result, dict) else {}
+            _logger.warning(
+                "[TONER] WhatsApp no confirmado solicitud=%s HTTP=%s resultado_incierto=%s",
                 self.id,
-                response.status_code,
-                response.text[:500],
+                result.get("status_code"),
+                bool(result.get("outcome_unknown")),
             )
+            # No marcar tracking_message_sent_at ni reintentar a ciegas.
             return False
         except Exception:
-            _logger.exception(
-                "[TONER] Excepción WhatsApp solicitud=%s",
-                self.id,
+            # Mantener el comportamiento original: un error de WhatsApp
+            # no impide que continúe el flujo de la solicitud de tóner.
+            _logger.error(
+                "[TONER] Error inesperado al enviar por OpenWA solicitud=%s", self.id
             )
             return False
 

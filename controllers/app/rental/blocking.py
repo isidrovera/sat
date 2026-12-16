@@ -52,8 +52,9 @@ Solo informa a Flutter qué equipos pueden quedar afectados y luego llama
 la acción real del modelo.
 
 No se expone:
-- sat.whatsapp_gateway_api_key
-- sat.whatsapp_gateway_base_url
+- sat.openwa_api_key
+- sat.openwa_base_url
+- sat.openwa_session_id
 
 No se permite ejecutar métodos arbitrarios enviados por Flutter.
 """
@@ -412,72 +413,48 @@ class RentalBlockingController(RentalBaseController):
     # WHATSAPP GROUP OPTIONS
     # ============================================================
 
-    def _whatsapp_groups(
-        self,
-        rental,
-    ):
-        """
-        Usa el método existente del modelo.
-        El resultado contiene únicamente id + etiqueta.
-        Nunca devuelve configuración/API key.
-        """
-        method = getattr(
-            rental,
-            "_get_grupos_whatsapp",
-            None,
-        )
+    def _whatsapp_groups(self, rental, *, strict=False):
+        """Lee los grupos desde el modelo de alquiler, sin exponer credenciales.
 
-        if not callable(
-            method
-        ):
+        Las vistas generales conservan su tolerancia a fallas de OpenWA.
+        Las consultas explícitas reportan el error en vez de simular éxito.
+        """
+        method_name = '_consultar_grupos_whatsapp' if strict else '_get_grupos_whatsapp'
+        method = getattr(rental, method_name, None)
+
+        if not callable(method):
+            if strict:
+                raise UserError("La consulta de grupos OpenWA no está disponible.")
             return []
 
         try:
             raw = method()
+        except UserError:
+            if strict:
+                # El modelo OpenWA ya transforma los errores en mensajes seguros.
+                raise
+            return []
         except Exception:
-            _logger.exception(
-                "Error cargando grupos WhatsApp para alquiler %s.",
-                rental.id,
+            _logger.warning(
+                "Error cargando grupos OpenWA para alquiler %s.", rental.id
             )
+            if strict:
+                raise UserError("No fue posible consultar los grupos de OpenWA.") from None
+            return []
+
+        if not isinstance(raw, (list, tuple)):
+            if strict:
+                raise UserError("Respuesta inválida al consultar grupos de OpenWA.")
             return []
 
         result = []
-
-        if not isinstance(
-            raw,
-            (list, tuple),
-        ):
-            return result
-
         for item in raw:
-            if not isinstance(
-                item,
-                (list, tuple),
-            ):
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
                 continue
-
-            if len(
-                item
-            ) < 2:
-                continue
-
-            value = item[0]
-            label = item[1]
-
+            value, label = item[:2]
             if not value:
                 continue
-
-            result.append(
-                {
-                    "value": str(
-                        value
-                    ),
-                    "label": str(
-                        label
-                        or value
-                    ),
-                }
-            )
+            result.append({"value": str(value), "label": str(label or value)})
 
         return result
 
@@ -500,7 +477,7 @@ class RentalBlockingController(RentalBaseController):
             for item in groups
         }
 
-        # Si el gateway está temporalmente caído, no bloquear el
+        # Si OpenWA está temporalmente caído, no bloquear el
         # autoguardado de un valor ya configurado en el registro.
         if not valid:
             return str(
@@ -1843,7 +1820,7 @@ class RentalBlockingController(RentalBaseController):
                 {
                     "success": True,
                     "groups": self._whatsapp_groups(
-                        rental
+                        rental, strict=True
                     ),
                     "selected": {
                         "notifications": self._safe_string(
@@ -1857,6 +1834,16 @@ class RentalBlockingController(RentalBaseController):
                     },
                     "gateway_secrets_exposed": False,
                 }
+            )
+
+        except (UserError, ValidationError) as exc:
+            return self._json_response(
+                {
+                    "success": False,
+                    "code": "RENTAL_BLOCKING_GROUPS_ERROR",
+                    "message": str(exc),
+                },
+                status=400,
             )
 
         except Exception as exc:
@@ -1907,34 +1894,18 @@ class RentalBlockingController(RentalBaseController):
             if write_error:
                 return write_error
 
-            method = getattr(
-                rental,
-                "action_refresh_grupos",
-                None,
-            )
-
-            if callable(
-                method
-            ):
-                try:
-                    method()
-                except Exception:
-                    # El método solo refresca selection metadata.
-                    # Aunque falle, intentamos obtener la lista real.
-                    _logger.exception(
-                        "action_refresh_grupos falló para alquiler %s.",
-                        rental.id,
-                    )
-
-            groups = self._whatsapp_groups(
-                rental
-            )
+            # El botón del modelo solo consulta y retorna una acción de recarga
+            # para la interfaz web de Odoo. Flutter necesita la lista real.
+            # Consultarla una sola vez evita duplicar peticiones a OpenWA.
+            groups = self._whatsapp_groups(rental, strict=True)
 
             return self._json_response(
                 {
                     "success": True,
                     "message": (
                         "Lista de grupos actualizada."
+                        if groups else
+                        "La sesión de OpenWA no devolvió ningún grupo."
                     ),
                     "groups": groups,
                     "count": len(

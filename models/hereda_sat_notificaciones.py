@@ -18,7 +18,6 @@ import os
 import io
 import pytz
 import qrcode
-import requests
 
 class HeredaSatNotificaciones(models.Model):
     _inherit = 'sat.sat'
@@ -26,79 +25,22 @@ class HeredaSatNotificaciones(models.Model):
     
 
     def _send_whatsapp_message_boot(self, phone, message):
-        """Envía WhatsApp usando la API BOOT configurada en parámetros del sistema."""
+        """Envía mediante OpenWA; conserva el nombre histórico por compatibilidad."""
         try:
-            ICP = self.env["ir.config_parameter"].sudo()
-
-            base_url = ICP.get_param("sat.whatsapp_gateway_base_url")
-            api_key = ICP.get_param("sat.whatsapp_gateway_api_key")
-
-            if not base_url:
-                _logger.error("[WA BOOT] Falta configurar sat.whatsapp_gateway_base_url")
-                return False
-
-            if not api_key:
-                _logger.error("[WA BOOT] Falta configurar sat.whatsapp_gateway_api_key")
-                return False
-
-            base_url = base_url.rstrip("/")
-            url = f"{base_url}/api/send-message"
-
-            data = {
-                "to": phone,
-                "message": message,
-            }
-
-            headers = {
-                "Content-Type": "application/json",
-                "x-api-key": api_key,
-            }
-
-            resp = requests.post(
-                url,
-                headers=headers,
-                json=data,
-                timeout=30,
-            )
-
-            _logger.info(
-                "[WA BOOT] status=%s body=%s",
-                resp.status_code,
-                resp.text,
-            )
-
-            try:
-                js = resp.json()
-            except ValueError:
-                _logger.warning(
-                    "[WA BOOT] Respuesta no JSON. phone=%s status=%s body=%s",
-                    phone,
-                    resp.status_code,
-                    resp.text[:500],
-                )
-                return False
-
-            if resp.status_code == 200 and js.get("success"):
+            result = self.env['ticket.alquiler'].send_whatsapp_message(phone, message)
+            if isinstance(result, dict) and result.get('success'):
+                _logger.info("[SAT OPENWA] Mensaje aceptado por OpenWA.")
                 return True
 
+            result = result if isinstance(result, dict) else {}
             _logger.warning(
-                "[WA BOOT] No success. phone=%s status=%s resp=%s",
-                phone,
-                resp.status_code,
-                js,
+                "[SAT OPENWA] Envío no confirmado (HTTP %s, resultado incierto=%s)",
+                result.get('status_code'),
+                bool(result.get('outcome_unknown')),
             )
             return False
-
-        except requests.exceptions.Timeout:
-            _logger.error("[WA BOOT] Timeout enviando a %s", phone)
-            return False
-
-        except requests.exceptions.RequestException as e:
-            _logger.error("[WA BOOT] Error de red enviando a %s: %s", phone, e)
-            return False
-
-        except Exception as e:
-            _logger.exception("[WA BOOT] Error inesperado: %s", e)
+        except Exception:
+            _logger.error("[SAT OPENWA] Error inesperado enviando WhatsApp.")
             return False
 
     def _notify_tecnico_guardar_hoja_contometro_snmp(self, old_val, new_val):
@@ -123,9 +65,12 @@ class HeredaSatNotificaciones(models.Model):
             _logger.debug("[SNMP->WA] No hay reparación activa en_revision para sat.sat ID=%s", self.id)
             return False
 
-        phone = (rep.responsable_mobile_clean or '').strip()
+        if hasattr(rep, '_get_responsable_phone_raw'):
+            phone = (rep._get_responsable_phone_raw() or '').strip()
+        else:
+            phone = (rep.responsable_mobile_clean or '').strip()
         if not phone:
-            _logger.warning("[SNMP->WA] Reparación %s sin responsable_mobile_clean", rep.id)
+            _logger.warning("[SNMP->WA] Reparación %s sin teléfono de responsable", rep.id)
             return False
 
         # URL del equipo (si tienes generate_record_url en sat.sat)
@@ -185,7 +130,7 @@ class HeredaSatNotificaciones(models.Model):
     Para ver más detalles, ingrese al siguiente enlace:
     {url}"""
 
-        # 🔥 CAMBIO CRÍTICO: Usar la API BOOT funcional
+        # Envío mediante OpenWA a través del método central.
         if self.cliente_id and self.asesora_mobile_clean:
             try:
                 
@@ -197,14 +142,14 @@ class HeredaSatNotificaciones(models.Model):
                         message_type='notification',
                         subtype_xmlid='mail.mt_note'
                     )
-                    _logger.info(f"WhatsApp enviado exitosamente a {self.asesora_mobile_clean} para ID {self.id}")
+                    _logger.info(f"WhatsApp a asesora aceptado por OpenWA para ID {self.id}")
                 else:
                     self.message_post(
                         body=f"⚠️ No se pudo enviar WhatsApp a la asesora {self.cliente_id.asesora_id.name}",
                         message_type='notification',
                         subtype_xmlid='mail.mt_note'
                     )
-                    _logger.warning(f"Fallo al enviar WhatsApp a {self.asesora_mobile_clean} para ID {self.id}")
+                    _logger.warning(f"WhatsApp a asesora no confirmado para ID {self.id}")
                     
             except Exception as e:
                 _logger.error(f"Error al enviar WhatsApp para ID {self.id}: {str(e)}", exc_info=True)
@@ -255,7 +200,7 @@ class HeredaSatNotificaciones(models.Model):
     Para ver más detalles, ingrese al siguiente enlace:
     {url}"""
 
-        # 🔥 CAMBIO: Enviar mensaje por WhatsApp usando API BOOT
+        # Envío mediante OpenWA a través del método central.
         if self.cliente_id and self.asesora_mobile_clean:
             try:
                 resultado = self._send_whatsapp_message_boot(self.asesora_mobile_clean, mensaje)
@@ -266,14 +211,14 @@ class HeredaSatNotificaciones(models.Model):
                         message_type='notification',
                         subtype_xmlid='mail.mt_note'
                     )
-                    _logger.info(f"WhatsApp de disponibilidad enviado exitosamente a {self.asesora_mobile_clean} para ID {self.id}")
+                    _logger.info(f"WhatsApp de disponibilidad aceptado por OpenWA para ID {self.id}")
                 else:
                     self.message_post(
                         body=f"⚠️ No se pudo enviar WhatsApp a la asesora {self.cliente_id.asesora_id.name}",
                         message_type='notification',
                         subtype_xmlid='mail.mt_note'
                     )
-                    _logger.warning(f"Fallo al enviar WhatsApp de disponibilidad a {self.asesora_mobile_clean} para ID {self.id}")
+                    _logger.warning(f"WhatsApp de disponibilidad no confirmado para ID {self.id}")
                     
             except Exception as e:
                 _logger.error(f"Error al enviar WhatsApp de disponibilidad para ID {self.id}: {str(e)}", exc_info=True)
@@ -314,16 +259,42 @@ class HeredaSatNotificaciones(models.Model):
         """Envía notificación a transportistas para traer la máquina."""
         # Ambos transportistas reciben el enlace. Los números se pueden
         # administrar sin modificar código desde Parámetros del sistema.
-        configurados = self.env['ir.config_parameter'].sudo().get_param(
-            'sat.transportista_whatsapp_numeros', '51924894872,51926061582'
-        )
-        transportista_numeros = list(dict.fromkeys(
-            re.sub(r'\D', '', numero)
-            for numero in configurados.split(',')
-            if re.sub(r'\D', '', numero)
-        ))
+        ICP = self.env['ir.config_parameter'].sudo()
+        configurados = str(ICP.get_param('sat.transportista_whatsapp_numeros') or '')
+        country = str(ICP.get_param('sat.openwa_country_code', '51') or '').strip().lstrip('+')
+        transportista_numeros = []
+        vistos = set()
+        invalidos = set()
+        # Mantener teléfonos individuales y evitar duplicar un destinatario
+        # por diferencias de formato (+51, espacios, 00, o número nacional).
+        # El método central valida el destinatario antes de transmitirlo.
+        for numero in configurados.split(','):
+            numero = numero.strip()
+            if not numero:
+                continue
+            if not re.fullmatch(r'\+?[0-9\s().-]+', numero):
+                invalidos.add(numero)
+                _logger.warning('[TRANSPORTE] Destinatario de transporte con formato inválido; omitido.')
+                continue
+            clave = re.sub(r'[^0-9]', '', numero)
+            international = numero.startswith('+') or clave.startswith('00')
+            if clave.startswith('00'):
+                clave = clave[2:]
+            if not international and len(clave) == 9:
+                if not re.fullmatch(r'[1-9][0-9]{0,2}', country):
+                    invalidos.add(numero)
+                    _logger.warning('[TRANSPORTE] Código de país inválido.')
+                    continue
+                clave = country + clave
+            if not re.fullmatch(r'[1-9][0-9]{6,14}', clave):
+                invalidos.add(numero)
+                _logger.warning('[TRANSPORTE] Número inválido; omitido.')
+                continue
+            if clave not in vistos:
+                vistos.add(clave)
+                transportista_numeros.append(numero)
         if not transportista_numeros:
-            _logger.error('[TRANSPORTE] No hay teléfonos configurados')
+            _logger.error('[TRANSPORTE] Configure sat.transportista_whatsapp_numeros con teléfonos válidos.')
             return False
         
         # Obtener el display name de la ubicación
@@ -344,22 +315,23 @@ class HeredaSatNotificaciones(models.Model):
 
         _logger.info(f"Enviando mensaje a transportistas para máquina {self.serie_id}")
 
-        exito_total = True
+        exito_total = not invalidos
+        total_destinatarios = len(transportista_numeros) + len(invalidos)
         exitos = 0
         for numero in transportista_numeros:
             try:
-                # 🔥 CAMBIO: Usar API BOOT
+                # Enviar mediante OpenWA.
                 resultado = self._send_whatsapp_message_boot(numero, mensaje)
                 
                 if resultado:
                     exitos += 1
-                    _logger.info(f"✅ Mensaje enviado exitosamente a transportista {numero} para máquina {self.serie_id}")
+                    _logger.info(f"✅ Mensaje a transportista aceptado por OpenWA para máquina {self.serie_id}")
                 else:
-                    _logger.warning(f"⚠️ Fallo al enviar mensaje a transportista {numero} para máquina {self.serie_id}")
+                    _logger.warning(f"⚠️ Mensaje a transportista no confirmado para máquina {self.serie_id}")
                     exito_total = False
                     
             except Exception as e:
-                _logger.error(f"❌ Error al enviar mensaje a transportista {numero} para máquina {self.serie_id}: {e}", exc_info=True)
+                _logger.error(f"❌ Error al enviar mensaje a transportista para máquina {self.serie_id}")
                 exito_total = False
         
         # Registrar en el chatter
@@ -371,7 +343,7 @@ class HeredaSatNotificaciones(models.Model):
             )
         else:
             self.message_post(
-                body=f"⚠️ Notificación de transporte: {exitos} de {len(transportista_numeros)} envíos aceptados. Revisar logs.",
+                body=f"⚠️ Notificación de transporte: {exitos} de {total_destinatarios} envíos aceptados. Revisar logs.",
                 message_type='notification',
                 subtype_xmlid='mail.mt_note'
             )

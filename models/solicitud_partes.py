@@ -1,16 +1,11 @@
 import uuid
-import json
-import requests
+import re
 from datetime import timedelta
 from odoo import _, models, fields, api
 from odoo.exceptions import UserError
 import logging
 
 _logger = logging.getLogger(__name__)
-
-# Número de gerencia fijo
-GERENCIA_PHONE = '51922541085'
-
 
 class SolicitudPartes(models.Model):
     _name = 'solicitud.partes'
@@ -263,15 +258,35 @@ class SolicitudPartes(models.Model):
     # Helpers
     # -------------------------------------------------------------------------
 
-    @staticmethod
-    def _limpiar_telefono(phone):
-        """Normaliza teléfono peruano a formato internacional sin '+'."""
+    @api.model
+    def _limpiar_telefono(self, phone):
+        """Normaliza el número con el prefijo de país configurado en OpenWA."""
+        phone = str(phone or '').strip()
         if not phone:
             return ''
-        phone = phone.replace('+', '').replace(' ', '').strip()
-        if not phone.startswith('51'):
-            phone = '51' + phone
-        return phone
+        ICP = self.env['ir.config_parameter'].sudo()
+        country = str(ICP.get_param('sat.openwa_country_code', '51') or '').strip().lstrip('+')
+        suffix = str(ICP.get_param('sat.openwa_contact_suffix', '@c.us') or '').strip()
+        if suffix and phone.endswith(suffix):
+            phone = phone[:-len(suffix)]
+            international = True
+        elif phone.endswith('@s.whatsapp.net'):
+            phone = phone[:-len('@s.whatsapp.net')]
+            international = True
+        else:
+            international = phone.startswith('+') or phone.startswith('00')
+        if not re.fullmatch(r'\+?[0-9\s().-]+', phone):
+            return ''
+        digits = re.sub(r'[^0-9]', '', phone)
+        if digits.startswith('00'):
+            digits = digits[2:]
+        if len(digits) == 9 and not international:
+            if not re.fullmatch(r'[1-9][0-9]{0,2}', country):
+                return ''
+            digits = country + digits
+        if not re.fullmatch(r'[1-9][0-9]{6,14}', digits):
+            return ''
+        return digits
 
     def _get_base_url(self):
         return self.env['ir.config_parameter'].sudo().get_param('web.base.url')
@@ -778,8 +793,25 @@ class SolicitudPartes(models.Model):
             f"⚠️ Cada link es de uso único."
         )
 
-        self.send_whatsapp_message(GERENCIA_PHONE, msg)
-        _logger.info("WhatsApp enviado a Gerencia para solicitud %s.", self.name)
+        # El destinatario de aprobación de partes es independiente de la
+        # gerencia de visitas SAT: no reutilizar el número de otro proceso.
+        phone = self._limpiar_telefono(
+            self.env['ir.config_parameter'].sudo().get_param(
+                'sat.openwa_parts_manager_phone'
+            )
+        )
+        if not phone:
+            _logger.warning(
+                "Solicitud %s: configure sat.openwa_parts_manager_phone con el número autorizado de gerencia.",
+                self.name,
+            )
+            return
+
+        result = self.send_whatsapp_message(phone, msg)
+        if result.get('success'):
+            _logger.info("WhatsApp de gerencia aceptado por OpenWA para solicitud %s.", self.name)
+        else:
+            _logger.warning("WhatsApp de gerencia no confirmado para solicitud %s.", self.name)
 
     def _enviar_whatsapp_solicitante_aprobado(self):
         """Notifica al solicitante que su solicitud fue aprobada."""
@@ -801,7 +833,9 @@ class SolicitudPartes(models.Model):
             f"*Responsable de reposición:* {self.responsable_reposicion_id.name}\n\n"
             f"Se procederá con el retiro de las partes."
         )
-        self.send_whatsapp_message(phone, msg)
+        result = self.send_whatsapp_message(phone, msg)
+        if not result.get('success'):
+            _logger.warning("WhatsApp al solicitante no confirmado para solicitud %s.", self.name)
 
     def _enviar_whatsapp_tecnico_retiro(self, url_retiro):
         """
@@ -810,7 +844,10 @@ class SolicitudPartes(models.Model):
         """
         self.ensure_one()
 
-        if not self.tecnico_asignado_mobile_clean:
+        phone = self._limpiar_telefono(
+            self.tecnico_asignado_id.mobile_phone if self.tecnico_asignado_id else False
+        )
+        if not phone:
             _logger.warning(
                 "Técnico de retiro %s sin teléfono móvil.", self.tecnico_asignado_id.name
             )
@@ -831,11 +868,11 @@ class SolicitudPartes(models.Model):
             f"👉 *CONFIRMAR RETIRO:*\n{url_retiro}\n"
             f"━━━━━━━━━━━━━━━━━━"
         )
-        self.send_whatsapp_message(self.tecnico_asignado_mobile_clean, msg)
-        _logger.info(
-            "WhatsApp de retiro enviado a %s para solicitud %s.",
-            self.tecnico_asignado_id.name, self.name
-        )
+        result = self.send_whatsapp_message(phone, msg)
+        if result.get('success'):
+            _logger.info("WhatsApp de retiro aceptado por OpenWA para solicitud %s.", self.name)
+        else:
+            _logger.warning("WhatsApp de retiro no confirmado para solicitud %s.", self.name)
 
     def _enviar_whatsapp_responsable_reposicion(self, url_reponer):
         """
@@ -844,7 +881,10 @@ class SolicitudPartes(models.Model):
         """
         self.ensure_one()
 
-        if not self.responsable_reposicion_mobile_clean:
+        phone = self._limpiar_telefono(
+            self.responsable_reposicion_id.mobile_phone if self.responsable_reposicion_id else False
+        )
+        if not phone:
             _logger.warning(
                 "Responsable reposición %s sin teléfono móvil.",
                 self.responsable_reposicion_id.name
@@ -866,11 +906,11 @@ class SolicitudPartes(models.Model):
             f"👉 *REPONER PARTES:*\n{url_reponer}\n"
             f"━━━━━━━━━━━━━━━━━━"
         )
-        self.send_whatsapp_message(self.responsable_reposicion_mobile_clean, msg)
-        _logger.info(
-            "WhatsApp de reposición enviado a %s para solicitud %s.",
-            self.responsable_reposicion_id.name, self.name
-        )
+        result = self.send_whatsapp_message(phone, msg)
+        if result.get('success'):
+            _logger.info("WhatsApp de reposición aceptado por OpenWA para solicitud %s.", self.name)
+        else:
+            _logger.warning("WhatsApp de reposición no confirmado para solicitud %s.", self.name)
 
     def _enviar_whatsapp_reposicion_forzada(self):
         """
@@ -879,7 +919,10 @@ class SolicitudPartes(models.Model):
         """
         self.ensure_one()
 
-        if not self.responsable_reposicion_mobile_clean:
+        phone = self._limpiar_telefono(
+            self.responsable_reposicion_id.mobile_phone if self.responsable_reposicion_id else False
+        )
+        if not phone:
             _logger.warning(
                 "Responsable reposición %s sin teléfono (notif. forzada).",
                 self.responsable_reposicion_id.name
@@ -897,11 +940,11 @@ class SolicitudPartes(models.Model):
             f"*Partes involucradas:*\n{partes_lista}\n\n"
             f"⚠️ Verifica con tu supervisor el estado real de las partes."
         )
-        self.send_whatsapp_message(self.responsable_reposicion_mobile_clean, msg)
-        _logger.info(
-            "WhatsApp de reposición forzada enviado a %s para solicitud %s.",
-            self.responsable_reposicion_id.name, self.name
-        )
+        result = self.send_whatsapp_message(phone, msg)
+        if result.get('success'):
+            _logger.info("WhatsApp de reposición forzada aceptado por OpenWA para solicitud %s.", self.name)
+        else:
+            _logger.warning("WhatsApp de reposición forzada no confirmado para solicitud %s.", self.name)
 
     # -------------------------------------------------------------------------
     # Cron: recordatorio de reposiciones pendientes
@@ -952,105 +995,22 @@ class SolicitudPartes(models.Model):
     # -------------------------------------------------------------------------
 
     def send_whatsapp_message(self, phone, message):
-        """Envía mensaje WhatsApp vía API externa configurada en parámetros del sistema."""
+        """Reutiliza el envío central OpenWA de SAT conservando success/error."""
         try:
-            ICP = self.env["ir.config_parameter"].sudo()
-
-            base_url = ICP.get_param("sat.whatsapp_gateway_base_url")
-            api_key = ICP.get_param("sat.whatsapp_gateway_api_key")
-
-            if not base_url:
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_base_url"
-                _logger.error("❌ %s", error_msg)
+            result = self.env['ticket.alquiler'].send_whatsapp_message(phone, message)
+            if not isinstance(result, dict):
                 return {
-                    "error": error_msg,
-                    "success": False,
+                    'success': False,
+                    'error': 'OpenWA no confirmó el resultado del envío.',
+                    'outcome_unknown': True,
                 }
-
-            if not api_key:
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_api_key"
-                _logger.error("❌ %s", error_msg)
-                return {
-                    "error": error_msg,
-                    "success": False,
-                }
-
-            base_url = base_url.rstrip("/")
-            url = f"{base_url}/api/send-message"
-
-            headers = {
-                "Content-Type": "application/json",
-                "x-api-key": api_key,
-            }
-
-            data = {
-                "to": phone,
-                "message": message,
-            }
-
-            response = requests.post(
-                url,
-                headers=headers,
-                json=data,
-                timeout=30,
-            )
-
-            try:
-                response_json = response.json()
-            except json.JSONDecodeError as e:
-                error_msg = f"La respuesta no contiene un JSON válido: {str(e)}"
-                _logger.error("❌ %s", error_msg)
-                _logger.error("Respuesta raw WhatsApp API: %s", response.text)
-
-                return {
-                    "error": error_msg,
-                    "success": False,
-                    "status_code": response.status_code,
-                }
-
-            if response.status_code == 200 and response_json.get("success"):
-                _logger.info("✅ WhatsApp enviado a %s", phone)
-                return response_json
-
-            error_msg = response_json.get("error", "Error desconocido")
-            _logger.error(
-                "❌ Error API WhatsApp [%s] Status [%s]: %s",
-                phone,
-                response.status_code,
-                error_msg,
-            )
-
+            return result
+        except Exception:
+            # No incluir enlaces de aprobación, tokens ni datos del mensaje
+            # en el registro de errores. El envío externo puede ser incierto.
+            _logger.error("Error inesperado al enviar WhatsApp de solicitud de partes por OpenWA.")
             return {
-                "error": error_msg,
-                "success": False,
-                "status_code": response.status_code,
-            }
-
-        except requests.exceptions.Timeout:
-            _logger.error("❌ Timeout WhatsApp a %s", phone)
-
-            return {
-                "error": "Timeout",
-                "success": False,
-            }
-
-        except requests.exceptions.RequestException as e:
-            error_msg = f"Error de red WhatsApp API: {str(e)}"
-            _logger.exception("❌ %s", error_msg)
-
-            return {
-                "error": error_msg,
-                "success": False,
-            }
-
-        except Exception as e:
-            _logger.exception(
-                "❌ Excepción WhatsApp a %s: %s",
-                phone,
-                str(e),
-            )
-
-            return {
-                "error": str(e),
-                "success": False,
+                'success': False,
+                'error': 'Error inesperado al enviar WhatsApp por OpenWA.',
+                'outcome_unknown': True,
             }

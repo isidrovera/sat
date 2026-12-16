@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 
-import json
 import logging
-
-import requests
+import mimetypes
+import re
 
 from odoo import api, fields, models, _
 from odoo.exceptions import UserError
@@ -31,24 +30,31 @@ class ReparacionesWhatsapp(models.Model):
     # -------------------------------------------------------------------------
 
     def _whatsapp_clean_phone(self, phone):
-        """
-        Limpia un número telefónico para enviarlo al gateway WhatsApp.
-
-        Mantiene la lógica actual:
-        - elimina '+'
-        - elimina espacios
-        - agrega prefijo 51 si no lo tiene
-        """
+        """Normaliza teléfonos usando el país configurado para OpenWA."""
+        phone = str(phone or '').strip()
         if not phone:
             return ''
-
-        phone = str(phone).replace('+', '')
-        phone = ''.join(phone.split())
-
-        if phone and not phone.startswith('51'):
-            phone = '51' + phone
-
-        return phone
+        ICP = self.env['ir.config_parameter'].sudo()
+        country = str(ICP.get_param('sat.openwa_country_code', '51') or '').strip().lstrip('+')
+        suffix = str(ICP.get_param('sat.openwa_contact_suffix', '@c.us') or '').strip()
+        if suffix and phone.endswith(suffix):
+            phone = phone[:-len(suffix)]
+            international = True
+        elif phone.endswith('@s.whatsapp.net'):
+            phone = phone[:-len('@s.whatsapp.net')]
+            international = True
+        else:
+            international = phone.startswith('+') or phone.startswith('00')
+        if not re.fullmatch(r'\+?[0-9\s().-]+', phone):
+            return ''
+        digits = re.sub(r'[^0-9]', '', phone)
+        if digits.startswith('00'):
+            digits = digits[2:]
+        if not international and len(digits) == 9:
+            if not re.fullmatch(r'[1-9][0-9]{0,2}', country):
+                return ''
+            digits = country + digits
+        return digits if re.fullmatch(r'[1-9][0-9]{6,14}', digits) else ''
 
     def _get_responsable_phone_raw(self):
         """
@@ -182,235 +188,70 @@ class ReparacionesWhatsapp(models.Model):
                 record.asesora_mobile_clean = ''
 
     # -------------------------------------------------------------------------
-    # GATEWAY WHATSAPP
+    # OPENWA - ENVÍO CENTRALIZADO
     # -------------------------------------------------------------------------
 
+    def _normalize_openwa_result(self, result):
+        """Mantiene el contrato success/error y advierte resultados inciertos."""
+        if not isinstance(result, dict):
+            return {
+                'success': False,
+                'error': 'OpenWA no confirmó el resultado del envío.',
+                'outcome_unknown': True,
+            }
+        if result.get('success'):
+            return result
+        result = dict(result, success=False)
+        error = result.get('error') or 'OpenWA no confirmó el envío.'
+        if result.get('outcome_unknown'):
+            error += ' Resultado incierto: compruebe el chat antes de reenviar.'
+        result['error'] = error
+        return result
+
     def send_whatsapp_message(self, phone, message):
-        """
-        Envía un mensaje de WhatsApp utilizando la API externa configurada
-        en parámetros del sistema.
-
-        Parámetros usados:
-        - sat.whatsapp_gateway_base_url
-        - sat.whatsapp_gateway_api_key
-
-        Mantiene el endpoint actual:
-        /api/send-message
-        """
+        """Envía texto por el transporte central de OpenWA del SAT."""
         try:
-            ICP = self.env['ir.config_parameter'].sudo()
-
-            base_url = ICP.get_param('sat.whatsapp_gateway_base_url')
-            api_key = ICP.get_param('sat.whatsapp_gateway_api_key')
-
-            if not base_url:
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_base_url"
-                _logger.error("❌ %s", error_msg)
-                return {
-                    'success': False,
-                    'error': error_msg,
-                }
-
-            if not api_key:
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_api_key"
-                _logger.error("❌ %s", error_msg)
-                return {
-                    'success': False,
-                    'error': error_msg,
-                }
-
-            base_url = base_url.rstrip('/')
-            url = f"{base_url}/api/send-message"
-
-            data = {
-                'to': phone,
-                'message': message,
-            }
-
-            headers = {
-                'Content-Type': 'application/json',
-                'x-api-key': api_key,
-            }
-
-            response = requests.post(
-                url,
-                headers=headers,
-                json=data,
-                timeout=30,
-            )
-
-            _logger.info(
-                "[WHATSAPP REPARACIONES] Código de estado API: %s",
-                response.status_code,
-            )
-            _logger.info(
-                "[WHATSAPP REPARACIONES] Respuesta API: %s",
-                response.text,
-            )
-
-            try:
-                response_json = response.json()
-            except json.JSONDecodeError as e:
-                error_msg = f"La respuesta no contiene un JSON válido: {str(e)}"
-                _logger.error("❌ %s", error_msg)
-                _logger.error(
-                    "[WHATSAPP REPARACIONES] Respuesta raw API: %s",
-                    response.text,
-                )
-                return {
-                    'success': False,
-                    'error': error_msg,
-                    'status_code': response.status_code,
-                    'raw_response': response.text,
-                }
-
-            _logger.info(
-                "[WHATSAPP REPARACIONES] Respuesta JSON API: %s",
-                response_json,
-            )
-
-            if response.status_code == 200 and response_json.get('success'):
-                _logger.info(
-                    "✅ [WHATSAPP REPARACIONES] Mensaje enviado exitosamente a %s",
-                    phone,
-                )
-                return response_json
-
-            error_msg = response_json.get('error', 'Error desconocido')
-            _logger.error(
-                "❌ [WHATSAPP REPARACIONES] Error en API WhatsApp: %s",
-                error_msg,
-            )
-
-            return {
+            result = self.env['ticket.alquiler'].send_whatsapp_message(phone, message)
+            return self._normalize_openwa_result(result)
+        except Exception:
+            _logger.error("[WHATSAPP REPARACIONES] Error enviando texto mediante OpenWA")
+            return self._normalize_openwa_result({
                 'success': False,
-                'error': error_msg,
-                'status_code': response.status_code,
-                'response': response_json,
-            }
+                'error': 'Error inesperado enviando WhatsApp mediante OpenWA.',
+                'outcome_unknown': True,
+            })
 
-        except requests.exceptions.Timeout:
-            error_msg = f"Timeout al enviar mensaje a {phone}"
-            _logger.error("❌ %s", error_msg)
-            return {
-                'success': False,
-                'error': error_msg,
-            }
-
-        except requests.exceptions.RequestException as e:
-            error_msg = f"Error de red al enviar mensaje: {str(e)}"
-            _logger.exception("❌ %s", error_msg)
-            return {
-                'success': False,
-                'error': error_msg,
-            }
-
-        except Exception as e:
-            error_msg = f"Error inesperado al enviar WhatsApp: {str(e)}"
-            _logger.exception("❌ %s", error_msg)
-            return {
-                'success': False,
-                'error': error_msg,
-            }
     def send_whatsapp_media_message(self, phone, attachment, caption=False):
-        """
-        Envía una imagen/documento por WhatsApp usando el gateway.
-
-        Requiere que el gateway soporte envío media en base64.
-
-        Parámetros:
-        - sat.whatsapp_gateway_base_url
-        - sat.whatsapp_gateway_api_key
-        - sat.whatsapp_gateway_media_endpoint opcional
-        Por defecto: /api/send-media
-        """
+        """Envía un adjunto privado de Odoo por Base64 mediante OpenWA."""
         try:
-            ICP = self.env['ir.config_parameter'].sudo()
+            if not attachment:
+                return {'success': False, 'error': 'Adjunto vacío o sin datos'}
+            attachment = attachment.with_context(bin_size=False)
+            datas = attachment.datas
+            if not datas:
+                return {'success': False, 'error': 'Adjunto vacío o sin datos'}
 
-            base_url = ICP.get_param('sat.whatsapp_gateway_base_url')
-            api_key = ICP.get_param('sat.whatsapp_gateway_api_key')
-            media_endpoint = ICP.get_param(
-                'sat.whatsapp_gateway_media_endpoint',
-                '/api/send-media'
+            filename = attachment.name or 'foto_avance.jpg'
+            mimetype = (
+                attachment.mimetype
+                or mimetypes.guess_type(filename)[0]
+                or 'application/octet-stream'
             )
-
-            if not base_url:
-                return {
-                    'success': False,
-                    'error': 'Falta configurar sat.whatsapp_gateway_base_url',
-                }
-
-            if not api_key:
-                return {
-                    'success': False,
-                    'error': 'Falta configurar sat.whatsapp_gateway_api_key',
-                }
-
-            if not attachment or not attachment.datas:
-                return {
-                    'success': False,
-                    'error': 'Adjunto vacío o sin datos',
-                }
-
-            base_url = base_url.rstrip('/')
-            media_endpoint = media_endpoint if media_endpoint.startswith('/') else '/' + media_endpoint
-            url = f"{base_url}{media_endpoint}"
-
-            payload = {
-                'to': phone,
-                'caption': caption or '',
-                'filename': attachment.name or 'foto_avance.jpg',
-                'mimetype': attachment.mimetype or 'image/jpeg',
-                'mediaBase64': attachment.datas.decode() if isinstance(attachment.datas, bytes) else attachment.datas,
-            }
-
-            headers = {
-                'Content-Type': 'application/json',
-                'x-api-key': api_key,
-            }
-
-            response = requests.post(
-                url,
-                headers=headers,
-                json=payload,
-                timeout=60,
+            result = self.env['ticket.alquiler'].send_whatsapp_message(
+                phone, caption or '',
+                media_base64=datas,
+                media_mimetype=mimetype,
+                media_filename=filename,
             )
-
-            _logger.info(
-                "[WHATSAPP MEDIA] Código de estado API: %s",
-                response.status_code,
-            )
-            _logger.info(
-                "[WHATSAPP MEDIA] Respuesta API: %s",
-                response.text,
-            )
-
-            try:
-                response_json = response.json()
-            except Exception:
-                return {
-                    'success': False,
-                    'error': 'La respuesta media no contiene JSON válido',
-                    'status_code': response.status_code,
-                    'raw_response': response.text,
-                }
-
-            if response.status_code == 200 and response_json.get('success'):
-                return response_json
-
-            return {
+            return self._normalize_openwa_result(result)
+        except Exception:
+            _logger.error("[WHATSAPP REPARACIONES] Error enviando adjunto mediante OpenWA")
+            return self._normalize_openwa_result({
                 'success': False,
-                'error': response_json.get('error', 'Error desconocido enviando media'),
-                'status_code': response.status_code,
-                'response': response_json,
-            }
+                'error': 'Error inesperado enviando adjunto mediante OpenWA.',
+                'outcome_unknown': True,
+            })
 
-        except Exception as e:
-            _logger.exception("[WHATSAPP MEDIA] Error enviando media: %s", e)
-            return {
-                'success': False,
-                'error': str(e),
-            }
     # -------------------------------------------------------------------------
     # SELECTION LABELS
     # -------------------------------------------------------------------------
@@ -524,8 +365,8 @@ Se te ha asignado la inspección y elaboración del informe de la máquina que s
 
         msg = self._build_whatsapp_msg_reparacion_asignada(selection_labels)
 
-        if self.responsable_id and self.responsable_mobile_clean:
-            phone_number = self.responsable_mobile_clean
+        phone_number = self._get_responsable_phone_raw()
+        if self.responsable_id and self._whatsapp_clean_phone(phone_number):
             result = self.send_whatsapp_message(phone_number, msg)
 
             if not result.get('success'):
@@ -608,14 +449,14 @@ Fotos: {gallery_url}
     def enviar_mensaje_finalizacion_asesora(self):
         """
         Envía WhatsApp final a asesora.
-        Mantiene la lógica original: solo envía si existe asesora_mobile_clean.
+        Mantiene la lógica original: solo envía si la asesora tiene un teléfono válido.
         """
         self.ensure_one()
 
         msg = self._build_whatsapp_msg_finalizacion_asesora()
 
-        if self.asesora_mobile_clean:
-            phone_number = self.asesora_mobile_clean
+        phone_number = self._get_asesora_phone_raw()
+        if self._whatsapp_clean_phone(phone_number):
             result = self.send_whatsapp_message(phone_number, msg)
 
             if not result.get('success'):

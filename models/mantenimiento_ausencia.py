@@ -5,7 +5,6 @@ from odoo.exceptions import ValidationError, UserError
 from datetime import datetime, timedelta
 from pytz import timezone, UTC
 import logging
-import requests
 import re
 
 _logger = logging.getLogger(__name__)
@@ -1193,53 +1192,70 @@ class MantenimientoTecnicoAusencia(models.Model):
     # ============================================================
 
     def _whatsapp_clean_phone(self, phone):
-        if not phone:
-            return False
-
-        phone = str(phone).strip()
-
+        """Normaliza un teléfono o JID de grupo usando la configuración OpenWA."""
+        phone = str(phone or '').strip()
         if not phone or phone.upper() == 'NA':
             return False
 
-        if '@g.us' in phone:
-            return phone
+        ICP = self.env['ir.config_parameter'].sudo()
+        country = str(ICP.get_param('sat.openwa_country_code', '51') or '').strip().lstrip('+')
+        contact_suffix = str(ICP.get_param('sat.openwa_contact_suffix', '@c.us') or '').strip()
+        group_suffix = str(ICP.get_param('sat.openwa_group_suffix', '@g.us') or '').strip()
 
-        phone = re.sub(r'[^0-9]', '', phone)
-
-        if not phone:
+        if '@' in phone:
+            local, _, domain = phone.rpartition('@')
+            suffix = '@' + domain
+            if suffix == group_suffix and re.fullmatch(r'[0-9]+(?:-[0-9]+)?', local):
+                return phone
+            if suffix in (contact_suffix, '@lid') and re.fullmatch(r'[0-9]+', local):
+                return phone
+            if suffix == '@s.whatsapp.net' and re.fullmatch(r'[0-9]+', local):
+                return local + contact_suffix
             return False
 
-        if len(phone) == 9:
-            phone = '51%s' % phone
+        if not re.fullmatch(r'\+?[0-9\s().-]+', phone):
+            return False
+        digits = re.sub(r'[^0-9]', '', phone)
+        international = phone.startswith('+') or digits.startswith('00')
+        if digits.startswith('00'):
+            digits = digits[2:]
+        if not international and len(digits) == 9:
+            if not re.fullmatch(r'[1-9][0-9]{0,2}', country):
+                return False
+            digits = country + digits
+        if not re.fullmatch(r'[1-9][0-9]{6,14}', digits):
+            return False
 
-        return phone
+        # Conservar la indicación internacional en números de nueve dígitos
+        # para evitar que el transporte vuelva a añadir el código de país.
+        if international and len(digits) == 9:
+            return '+' + digits
+        return digits
 
     def _whatsapp_get_user_phone(self, user):
-        """Obtiene un teléfono sin asumir que mobile existe en res.users/res.partner.
-
-        Compatible con Odoo 19 y bases donde los campos móviles opcionales
-        no están registrados. Se prioriza móvil sobre teléfono fijo.
-        """
+        """Prioriza el móvil del usuario, sin asumir campos opcionales en Odoo."""
         if not user:
             return False
-
         partner = user.partner_id
-        possible_numbers = []
-
-        for record in (user, partner):
-            if not record:
-                continue
-            for field_name in ('mobile', 'phone'):
-                if field_name in record._fields:
-                    possible_numbers.append(record[field_name])
-
-        for phone in possible_numbers:
-            phone_clean = self._whatsapp_clean_phone(phone)
-            if phone_clean:
-                return phone_clean
+        group_suffix = str(self.env['ir.config_parameter'].sudo().get_param(
+            'sat.openwa_group_suffix', '@g.us'
+        ) or '').strip()
+        # Primero teléfonos móviles de usuario/contacto; después teléfono fijo.
+        # Un grupo solo puede ser configurado como destinatario de nuevas
+        # solicitudes, no como el teléfono personal de un solicitante.
+        for field_names in (('mobile_phone', 'mobile'), ('phone',)):
+            for record in (user, partner):
+                if not record:
+                    continue
+                for field_name in field_names:
+                    if field_name not in record._fields:
+                        continue
+                    phone = self._whatsapp_clean_phone(record[field_name])
+                    if phone and not (group_suffix and phone.endswith(group_suffix)):
+                        return phone
 
         _logger.warning(
-            "[Ausencias][WhatsApp] No se encontró teléfono para el usuario ID=%s",
+            "[Ausencias][WhatsApp] No se encontró teléfono válido para el usuario ID=%s",
             user.id,
         )
         return False
@@ -1252,7 +1268,7 @@ class MantenimientoTecnicoAusencia(models.Model):
             sat.permission_whatsapp_new_request_phone
 
         Puede contener un número individual o un identificador de grupo
-        compatible con el gateway. El cambio de responsable no requiere
+        compatible con OpenWA. El cambio de responsable no requiere
         modificar código ni publicar nuevamente Flutter.
         """
         ICP = self.env['ir.config_parameter'].sudo()
@@ -1274,107 +1290,30 @@ class MantenimientoTecnicoAusencia(models.Model):
         return self._whatsapp_clean_phone(phone)
 
     def enviar_mensaje_whatsapp(self, phone, message):
-        """
-        Envía un mensaje de WhatsApp a un número o grupo.
-        Usa el Gateway configurado en parámetros del sistema.
-        """
+        """Envía mediante OpenWA centralizado. Conserva la respuesta booleana."""
         self.ensure_one()
-
         phone = self._whatsapp_clean_phone(phone)
-
         if not phone:
             _logger.warning("[Ausencias][WhatsApp] Teléfono vacío o inválido.")
             return False
 
         try:
-            ICP = self.env["ir.config_parameter"].sudo()
-
-            base_url = ICP.get_param("sat.whatsapp_gateway_base_url")
-            api_key = ICP.get_param("sat.whatsapp_gateway_api_key")
-
-            if not base_url:
-                _logger.error(
-                    "❌ [Ausencias][WhatsApp] Falta configurar sat.whatsapp_gateway_base_url"
-                )
-                return False
-
-            if not api_key:
-                _logger.error(
-                    "❌ [Ausencias][WhatsApp] Falta configurar sat.whatsapp_gateway_api_key"
-                )
-                return False
-
-            base_url = base_url.rstrip("/")
-            url = f"{base_url}/api/send-message"
-
-            data = {
-                "to": phone,
-                "message": message,
-            }
-
-            headers = {
-                "Content-Type": "application/json",
-                "x-api-key": api_key,
-            }
-
-            _logger.info("[Ausencias][WhatsApp] Enviando mensaje a %s", phone)
-
-            response = requests.post(
-                url,
-                headers=headers,
-                json=data,
-                timeout=30,
-            )
-
-            response_data = {}
-
-            try:
-                response_data = response.json()
-            except ValueError:
-                _logger.error(
-                    "❌ [Ausencias][WhatsApp] Respuesta no JSON. Status: %s | Body: %s",
-                    response.status_code,
-                    response.text[:500],
-                )
-                return False
-
-            if response.status_code == 200 and response_data.get("success"):
-                _logger.info(
-                    "✅ [Ausencias][WhatsApp] Mensaje enviado exitosamente a %s",
-                    phone,
-                )
+            result = self.env['ticket.alquiler'].send_whatsapp_message(phone, message)
+            if isinstance(result, dict) and result.get('success'):
+                _logger.info("[Ausencias][WhatsApp] Mensaje aceptado por OpenWA.")
                 return True
 
-            error_msg = response_data.get("error", "Error desconocido")
-            _logger.error(
-                "❌ [Ausencias][WhatsApp] Error API al enviar a %s | Status: %s | Error: %s",
-                phone,
-                response.status_code,
-                error_msg,
+            result = result if isinstance(result, dict) else {}
+            _logger.warning(
+                "[Ausencias][WhatsApp] Envío no confirmado (HTTP %s, resultado incierto=%s).",
+                result.get('status_code'),
+                bool(result.get('outcome_unknown')),
             )
             return False
-
-        except requests.exceptions.Timeout:
-            _logger.error(
-                "❌ [Ausencias][WhatsApp] Timeout al enviar mensaje de WhatsApp a %s",
-                phone,
-            )
-            return False
-
-        except requests.exceptions.RequestException as e:
-            _logger.error(
-                "❌ [Ausencias][WhatsApp] Error al enviar mensaje de WhatsApp a %s: %s",
-                phone,
-                e,
-            )
-            return False
-
-        except Exception as e:
-            _logger.exception(
-                "❌ [Ausencias][WhatsApp] Error inesperado al enviar WhatsApp a %s: %s",
-                phone,
-                e,
-            )
+        except Exception:
+            # El fallo de WhatsApp no debe impedir la solicitud o aprobación.
+            # No incluir información personal, enlaces ni contenido en los logs.
+            _logger.error("[Ausencias][WhatsApp] Error inesperado al enviar por OpenWA.")
             return False
 
     # ============================================================

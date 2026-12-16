@@ -10,8 +10,6 @@ stock de toner.delivery.schedule.
 import logging
 from datetime import timedelta, datetime, date
 from odoo import models, fields, api
-import requests
-import json
 import pytz
 from odoo.exceptions import ValidationError, UserError
 
@@ -39,8 +37,8 @@ class TonerDeliverySchedule(models.Model):
 
     @api.model
     def _clean_delivery_phone(self, value):
-        value = ''.join(char for char in str(value or '') if char.isdigit())
-        return ('51' + value) if len(value) == 9 and not value.startswith('51') else value
+        """Reutiliza el normalizador de solicitudes de tóner y sus parámetros."""
+        return self.env['toner.counter.submission']._clean_phone(value)
 
 
     # ==========================================
@@ -789,112 +787,42 @@ class TonerDeliverySchedule(models.Model):
     # ==========================================
 
     def send_whatsapp_message(self, phone, message):
-        """Envía mensaje de WhatsApp usando la API corporativa desde parámetros del sistema."""
+        """Envía mediante OpenWA utilizando el transporte central de SAT.
+
+        Conserva la respuesta dict con success/error utilizada por los avisos
+        de despacho y recordatorio de entrega.
+        """
         try:
-            ICP = self.env["ir.config_parameter"].sudo()
+            result = self.env["ticket.alquiler"].send_whatsapp_message(phone, message)
 
-            base_url = ICP.get_param("sat.whatsapp_gateway_base_url")
-            api_key = ICP.get_param("sat.whatsapp_gateway_api_key")
-
-            if not base_url:
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_base_url"
-                _logger.error("❌ %s", error_msg)
+            if not isinstance(result, dict):
                 return {
-                    "error": error_msg,
                     "success": False,
+                    "error": "OpenWA no confirmó el resultado del envío.",
+                    "outcome_unknown": True,
                 }
 
-            if not api_key:
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_api_key"
-                _logger.error("❌ %s", error_msg)
-                return {
-                    "error": error_msg,
-                    "success": False,
-                }
+            if result.get("success") and not result.get("error"):
+                _logger.info("Entrega de tóner: mensaje aceptado por OpenWA")
+            else:
+                _logger.warning(
+                    "Entrega de tóner: mensaje no confirmado por OpenWA (HTTP %s, resultado incierto=%s)",
+                    result.get("status_code"),
+                    bool(result.get("outcome_unknown")),
+                )
 
-            base_url = base_url.rstrip("/")
-            url = f"{base_url}/api/send-message"
+            # Retorna la respuesta central completa, incluido el identificador
+            # del mensaje, estado HTTP e información de resultado incierto.
+            return result
 
-            data = {
-                "to": phone,
-                "message": message,
-            }
-
-            headers = {
-                "Content-Type": "application/json",
-                "x-api-key": api_key,
-            }
-
-            response = requests.post(
-                url,
-                headers=headers,
-                json=data,
-                timeout=30,
-            )
-
-            _logger.info(
-                "WhatsApp API - Código de estado: %s",
-                response.status_code,
-            )
-
-            try:
-                response_json = response.json()
-
-                if response.status_code == 200 and response_json.get("success"):
-                    _logger.info(
-                        "✅ Mensaje WhatsApp enviado exitosamente a %s",
-                        phone,
-                    )
-                    return response_json
-
-                error_msg = response_json.get("error", "Error desconocido")
-                _logger.error("❌ Error en API WhatsApp: %s", error_msg)
-
-                return {
-                    "error": error_msg,
-                    "success": False,
-                    "status_code": response.status_code,
-                }
-
-            except json.JSONDecodeError as e:
-                error_msg = f"La respuesta no contiene un JSON válido: {str(e)}"
-                _logger.error(error_msg)
-                _logger.error("Respuesta raw: %s", response.text)
-
-                return {
-                    "error": error_msg,
-                    "success": False,
-                    "status_code": response.status_code,
-                }
-
-        except requests.exceptions.Timeout:
-            error_msg = f"Timeout al enviar mensaje WhatsApp a {phone}"
-            _logger.error("❌ %s", error_msg)
-
+        except Exception:
+            _logger.error("Entrega de tóner: error inesperado al enviar por OpenWA")
             return {
-                "error": error_msg,
                 "success": False,
+                "error": "Error inesperado al enviar el mensaje mediante OpenWA.",
+                "outcome_unknown": True,
             }
 
-        except requests.exceptions.RequestException as e:
-            error_msg = f"Error de red en WhatsApp API: {str(e)}"
-            _logger.exception("❌ %s", error_msg)
-
-            return {
-                "error": error_msg,
-                "success": False,
-            }
-
-        except Exception as e:
-            _logger.exception(
-                "❌ Error inesperado enviando mensaje WhatsApp: %s",
-                str(e),
-            )
-
-            return {
-                "error": str(e),
-                "success": False,
-            }
     def _get_delivery_customer_recipient(self):
         """Nombre del destinatario para mensajes de logística (no el remitente).
 

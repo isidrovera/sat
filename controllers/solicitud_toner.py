@@ -6,8 +6,6 @@ import secrets
 from string import Template
 from markupsafe import escape
 
-import requests
-
 from odoo import http, _
 from odoo.http import request
 
@@ -21,11 +19,8 @@ class TonerRequestController(http.Controller):
     # -------------------------------------------------------------------------
 
     def clean_phone_number(self, phone):
-        phone = (phone or "").replace("@c.us", "")
-        phone = "".join(character for character in phone if character.isdigit())
-        if phone and not phone.startswith("51") and len(phone) == 9:
-            phone = "51" + phone
-        return phone
+        """Usa la misma normalización parametrizada que la solicitud de tóner."""
+        return request.env["toner.counter.submission"]._clean_phone(phone)
 
     def _safe_int(self, value, default=0):
         try:
@@ -953,55 +948,30 @@ $delivery_html
     # -------------------------------------------------------------------------
 
     def send_whatsapp_message_toner(self, phone, message):
-        phone = self.clean_phone_number(phone)
-        if not phone:
-            return False
-
+        """Envía por el servicio central de OpenWA conservando el retorno booleano."""
         try:
-            parameters = request.env[
-                "ir.config_parameter"
-            ].sudo()
-            base_url = parameters.get_param(
-                "sat.whatsapp_gateway_base_url"
-            )
-            api_key = parameters.get_param(
-                "sat.whatsapp_gateway_api_key"
-            )
-            if not base_url or not api_key:
-                _logger.error(
-                    "[TONER-PORTAL] Configuración WhatsApp incompleta"
-                )
+            phone = self.clean_phone_number(phone)
+            if not phone:
                 return False
 
-            response = requests.post(
-                "%s/api/send-message" % base_url.rstrip("/"),
-                headers={
-                    "Content-Type": "application/json",
-                    "x-api-key": api_key,
-                },
-                json={"to": phone, "message": message},
-                timeout=30,
-            )
-            data = response.json()
-            if response.status_code == 200 and data.get("success"):
-                _logger.info(
-                    "[TONER-PORTAL] WhatsApp enviado teléfono=%s",
-                    phone,
-                )
+            # No requiere un ticket real y no expone credenciales al portal.
+            result = request.env["ticket.alquiler"].send_whatsapp_message(phone, message)
+            if isinstance(result, dict) and result.get("success") is True:
+                _logger.info("[TONER-PORTAL] WhatsApp aceptado por OpenWA")
                 return True
 
-            _logger.error(
-                "[TONER-PORTAL] Error WhatsApp status=%s response=%s",
-                response.status_code,
-                response.text[:500],
+            result = result if isinstance(result, dict) else {}
+            _logger.warning(
+                "[TONER-PORTAL] WhatsApp no confirmado HTTP=%s resultado_incierto=%s",
+                result.get("status_code"),
+                bool(result.get("outcome_unknown")),
             )
             return False
         except Exception:
-            _logger.exception(
-                "[TONER-PORTAL] Excepción enviando WhatsApp"
-            )
+            # El fallo de WhatsApp no debe impedir la respuesta del portal.
+            # No registrar mensajes, enlaces de seguimiento ni credenciales.
+            _logger.error("[TONER-PORTAL] Error enviando WhatsApp por OpenWA")
             return False
-
 
     # -------------------------------------------------------------------------
     # Decisión segura de gerencia

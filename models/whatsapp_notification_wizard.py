@@ -8,7 +8,11 @@ import logging
 
 import requests
 
-import json
+import math
+import re
+from urllib.parse import quote, urlsplit
+from uuid import UUID
+from markupsafe import escape
 
 from odoo import models, fields, api, _
 
@@ -24,9 +28,9 @@ class WhatsappNotificationWizard(models.TransientModel):
 
     Este flujo es independiente del bot conversacional y de whatsapp.outbox:
 
-    utiliza directamente el gateway configurado para consultar grupos y
+    utiliza OpenWA para consultar grupos y
 
-    enviar mensajes a un grupo específico.
+    el método central de ticket.alquiler para enviar a un grupo específico.
 
     Se conserva esa arquitectura para no mezclar destinatarios de grupos con
 
@@ -119,170 +123,166 @@ class WhatsappNotificationWizard(models.TransientModel):
     )
 
     def _get_gateway_config(self):
+        """Obtiene la configuración de OpenWA desde los parámetros de SAT.
 
+        Se conserva el nombre del método por compatibilidad con otros módulos.
+        """
         ICP = self.env["ir.config_parameter"].sudo()
 
-        base_url = (
+        def param(key, default=""):
+            return str(ICP.get_param("sat.openwa_" + key, default) or "").strip()
 
-            ICP.get_param(
+        def as_bool(value):
+            return str(value).strip().lower() in ("true", "1", "yes", "on", "si", "sí")
 
-                "sat.whatsapp_gateway_base_url"
+        if not as_bool(param("enabled", "True")):
+            raise UserError("El envío por OpenWA está deshabilitado.")
 
+        base_url = param("base_url").rstrip("/")
+        api_key = param("api_key")
+        session_id = param("session_id")
+        if (not base_url or "TU-DOMINIO-OPENWA" in base_url.upper()
+                or not api_key or api_key == "TU_API_KEY_REAL"
+                or not session_id or session_id == "TU_SESSION_ID_COMPLETO"):
+            raise UserError(
+                "Configure sat.openwa_base_url, sat.openwa_api_key "
+                "y sat.openwa_session_id en los parámetros del sistema."
             )
 
-            or ""
+        base = urlsplit(base_url)
+        if (base.scheme not in ("http", "https") or not base.hostname
+                or base.username or base.password or base.query or base.fragment
+                or "\\" in base_url or any(c.isspace() for c in base_url)):
+            raise UserError("La URL base de OpenWA no es válida.")
+        try:
+            session_id = str(UUID(session_id))
+        except (ValueError, AttributeError):
+            raise UserError("Configure el UUID completo de la sesión OpenWA.")
 
-        ).strip()
+        api_key_header = param("api_key_header", "X-API-Key")
+        group_suffix = param("group_suffix", "@g.us")
+        if not re.fullmatch(r"[A-Za-z0-9-]+", api_key_header):
+            raise UserError("La cabecera de autenticación de OpenWA no es válida.")
+        if not re.fullmatch(r"@[A-Za-z0-9.-]+", group_suffix):
+            raise UserError("El sufijo de grupos de WhatsApp no es válido.")
 
-        api_key = (
-
-            ICP.get_param(
-
-                "sat.whatsapp_gateway_api_key"
-
-            )
-
-            or ""
-
-        ).strip()
+        try:
+            path = param(
+                "endpoint_groups",
+                "/api/sessions/{session_id}/groups",
+            ).format(session_id=quote(session_id, safe=""))
+        except (KeyError, ValueError, IndexError):
+            raise UserError("El parámetro sat.openwa_endpoint_groups no es válido.")
+        parsed = urlsplit(path)
+        if (not path.startswith("/") or path.startswith("//")
+                or parsed.scheme or parsed.netloc or parsed.fragment
+                or "\\" in path or any(c.isspace() for c in path)):
+            raise UserError("El parámetro sat.openwa_endpoint_groups debe ser una ruta de OpenWA.")
 
         return {
-
-            "base_url": base_url.rstrip("/"),
-
+            "base_url": base_url,
             "api_key": api_key,
-
+            "session_id": session_id,
+            "headers": {api_key_header: api_key},
+            "groups_url": base_url + path,
+            "group_suffix": group_suffix,
+            "verify_ssl": as_bool(param("verify_ssl", "True")),
         }
 
     def _get_gateway_timeout(self, purpose="send"):
-
+        """Usa el mismo timeout que el método central de envío."""
         ICP = self.env["ir.config_parameter"].sudo()
-
-        if purpose == "groups":
-
-            key = "sat.whatsapp_gateway_groups_timeout_seconds"
-
-            default = 10
-
-        else:
-
-            key = "sat.whatsapp_gateway_send_timeout_seconds"
-
-            default = 30
-
-        value = ICP.get_param(key, str(default))
-
         try:
-
-            timeout = int(value)
-
-        except Exception:
-
-            timeout = default
-
-        return max(3, min(timeout, 120))
+            timeout = float(ICP.get_param("sat.openwa_timeout", "30"))
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise UserError("sat.openwa_timeout debe ser un número mayor que cero.")
+        return timeout
 
     @api.model
-
     def _get_grupos_disponibles(self):
-
-        """Obtiene todos los grupos disponibles desde la API configurada en parámetros del sistema."""
-
-        grupos = []
-
+        """Consulta los grupos de la sesión OpenWA, con paginación."""
         try:
-
             config = self._get_gateway_config()
-
-            base_url = config["base_url"]
-
-            api_key = config["api_key"]
-
-            if not base_url:
-
-                _logger.error(" Falta configurar el parámetro sat.whatsapp_gateway_base_url")
-
-                return [("", "Falta configurar dominio API")]
-
-            if not api_key:
-
-                _logger.error(" Falta configurar el parámetro sat.whatsapp_gateway_api_key")
-
-                return [("", "Falta configurar API Key")]
-
-            url = f"{base_url}/api/groups"
-
-            headers = {
-
-                "x-api-key": api_key,
-
-            }
-
-            response = requests.get(
-
-                url,
-
-                headers=headers,
-
-                timeout=self._get_gateway_timeout("groups"),
-
-            )
-
-            if response.status_code == 200:
-
-                data = response.json()
-
-                if data.get("success") and data.get("data"):
-
-                    for grupo in data["data"]:
-
-                        grupo_id = grupo.get("id")
-
-                        grupo_name = grupo.get("name")
-
-                        if grupo_id and grupo_name:
-
-                            grupos.append((grupo_id, grupo_name))
-
-                    grupos.sort(key=lambda x: x[1])
-
-                    _logger.info(" Grupos obtenidos desde API: %s", len(grupos))
-
-                    return grupos or [("", "No hay grupos disponibles")]
-
-                return [("", "No hay grupos disponibles")]
-
-            elif response.status_code == 401:
-
-                _logger.error(" Error de autenticación al consultar grupos")
-
-                return [("", "Error de autenticación")]
-
-            else:
-
-                _logger.error(
-
-                    " Error al cargar grupos. Status: %s | Respuesta: %s",
-
-                    response.status_code,
-
-                    response.text[:500],
-
+            timeout = self._get_gateway_timeout("groups")
+            grupos = {}
+            limit = 1000
+            offset = 0
+            # OpenWA documenta un máximo de 1000 por respuesta. Se protege
+            # contra servidores que ignoren offset o repitan páginas.
+            for _page in range(50):
+                response = requests.get(
+                    config["groups_url"],
+                    headers=config["headers"],
+                    params={"limit": limit, "offset": offset},
+                    timeout=timeout,
+                    verify=config["verify_ssl"],
+                    allow_redirects=False,
                 )
 
-                return [("", "Error al cargar grupos")]
+                if response.status_code != 200:
+                    _logger.warning("OpenWA: consulta de grupos HTTP %s", response.status_code)
+                    if response.status_code == 401:
+                        return [("", "Error de autenticación en OpenWA")]
+                    if response.status_code == 403:
+                        return [("", "API Key sin permiso para consultar grupos")]
+                    if response.status_code in (400, 409):
+                        return [("", "Sesión OpenWA no disponible o desconectada")]
+                    if response.status_code == 429:
+                        return [("", "OpenWA limita las consultas; intente más tarde")]
+                    return [("", "Error al consultar grupos en OpenWA")]
 
+                # OpenWA devuelve directamente una lista, sin success/data.
+                data = response.json()
+                if not isinstance(data, list):
+                    _logger.warning("OpenWA: formato inesperado en lista de grupos")
+                    return [("", "Respuesta de grupos inválida")]
+
+                before = len(grupos)
+                for group in data:
+                    if not isinstance(group, dict):
+                        continue
+                    group_id = group.get("id")
+                    name = group.get("name")
+                    if not isinstance(group_id, str) or not isinstance(name, str):
+                        continue
+                    if not re.fullmatch(
+                        r"[0-9]+(?:-[0-9]+)?" + re.escape(config["group_suffix"]),
+                        group_id,
+                    ):
+                        continue
+                    if name.strip():
+                        grupos[group_id] = name.strip()
+
+                if len(data) < limit:
+                    break
+                if len(grupos) == before:
+                    _logger.warning("OpenWA: paginación sin avance en lista de grupos")
+                    return [("", "No se pudo completar la lista de grupos")]
+                offset += len(data)
+            else:
+                return [("", "La lista de grupos excede el límite de consulta")]
+
+            result = sorted(grupos.items(), key=lambda item: (item[1].casefold(), item[0]))
+            _logger.info("OpenWA: %s grupos disponibles", len(result))
+            return result or [("", "No hay grupos disponibles")]
+
+        except UserError as exc:
+            return [("", str(exc))]
         except requests.exceptions.Timeout:
-
-            _logger.exception(" Timeout al obtener grupos desde API")
-
+            _logger.warning("OpenWA: timeout al consultar grupos")
             return [("", "Timeout al cargar grupos")]
-
-        except Exception as e:
-
-            _logger.exception(" Error al obtener grupos: %s", str(e))
-
+        except requests.exceptions.RequestException:
+            _logger.warning("OpenWA: error de comunicación al consultar grupos")
+            return [("", "Error de conexión con OpenWA")]
+        except (ValueError, TypeError):
+            _logger.warning("OpenWA: respuesta o configuración de grupos inválida")
+            return [("", "Error al procesar grupos de OpenWA")]
+        except Exception:
+            _logger.warning("OpenWA: error inesperado al consultar grupos")
             return [("", "Error al cargar grupos")]
+
 
     @api.onchange('cliente_solicita_toner')
 
@@ -333,310 +333,39 @@ class WhatsappNotificationWizard(models.TransientModel):
         )))
 
     def _enviar_notificacion_whatsapp(self):
-
-        """Envía la notificación al grupo de WhatsApp seleccionado usando parámetros del sistema."""
-
+        """Envía por el método central de ticket.alquiler, sin duplicar la API."""
+        self.ensure_one()
         if not self.grupo_seleccionado:
-
             raise UserError("Debe seleccionar un grupo de WhatsApp")
+        if not self.ticket_id:
+            raise UserError("No se encontró el ticket asociado al wizard.")
+
+        ICP = self.env["ir.config_parameter"].sudo()
+        group_suffix = str(ICP.get_param("sat.openwa_group_suffix", "@g.us") or "").strip()
+        group_id = str(self.grupo_seleccionado).strip()
+        if (not re.fullmatch(r"@[A-Za-z0-9.-]+", group_suffix)
+                or not re.fullmatch(r"[0-9]+(?:-[0-9]+)?" + re.escape(group_suffix), group_id)):
+            raise UserError("El grupo seleccionado no tiene un identificador válido de OpenWA.")
 
         mensaje = self._generar_mensaje_notificacion()
-
-        try:
-
-            config = self._get_gateway_config()
-
-            base_url = config["base_url"]
-
-            api_key = config["api_key"]
-
-            if not base_url:
-
-                _logger.error(" Falta configurar sat.whatsapp_gateway_base_url")
-
-                raise UserError(
-
-                    "Falta configurar el dominio del Gateway WhatsApp.\n\n"
-
-                    "Parámetro requerido: sat.whatsapp_gateway_base_url"
-
+        resultado = self.ticket_id.send_whatsapp_message(group_id, mensaje)
+        if not isinstance(resultado, dict) or not resultado.get("success"):
+            resultado = resultado if isinstance(resultado, dict) else {}
+            status = resultado.get("status_code")
+            error = resultado.get("error") or "OpenWA no confirmó el envío."
+            if status in (401, 403):
+                error += "\nVerifique la API Key y los permisos de la sesión."
+            if resultado.get("outcome_unknown"):
+                error += (
+                    "\nEl resultado del envío es incierto. Consulte el grupo de "
+                    "WhatsApp antes de volver a enviar para evitar duplicados."
                 )
+            _logger.warning("OpenWA: notificación a grupo no confirmada (HTTP %s)", status)
+            raise UserError(error)
 
-            if not api_key:
+        _logger.info("OpenWA: notificación a grupo aceptada por la API")
+        return True
 
-                _logger.error(" Falta configurar sat.whatsapp_gateway_api_key")
-
-                raise UserError(
-
-                    "Falta configurar el API Key del Gateway WhatsApp.\n\n"
-
-                    "Parámetro requerido: sat.whatsapp_gateway_api_key"
-
-                )
-
-            url = f"{base_url}/api/send-message"
-
-            data = {
-
-                "to": self.grupo_seleccionado,
-
-                "message": mensaje,
-
-            }
-
-            headers = {
-
-                "Content-Type": "application/json",
-
-                "x-api-key": api_key,
-
-            }
-
-            _logger.info(
-
-                "Enviando notificación WhatsApp al grupo: %s",
-
-                self.grupo_seleccionado,
-
-            )
-
-            response = requests.post(
-
-                url,
-
-                headers=headers,
-
-                json=data,
-
-                timeout=self._get_gateway_timeout("send"),
-
-            )
-
-            _logger.info(
-
-                "Respuesta API WhatsApp - Código: %s",
-
-                response.status_code,
-
-            )
-
-            _logger.info(
-
-                "Respuesta API WhatsApp - Body: %s",
-
-                response.text,
-
-            )
-
-            if response.status_code == 200:
-
-                try:
-
-                    response_data = response.json()
-
-                    if response_data.get("success"):
-
-                        message_id = response_data.get("data", {}).get("messageId")
-
-                        _logger.info(
-
-                            " Notificación enviada exitosamente al grupo %s - MessageId: %s",
-
-                            self.grupo_seleccionado,
-
-                            message_id,
-
-                        )
-
-                        return True
-
-                    error_msg = response_data.get(
-
-                        "error",
-
-                        "Error desconocido en la respuesta",
-
-                    )
-
-                    _logger.error(" API responde con success=false: %s", error_msg)
-
-                    raise UserError(f"Error al enviar notificación: {error_msg}")
-
-                except ValueError as e:
-
-                    _logger.error(" Respuesta 200 pero sin JSON válido: %s", str(e))
-
-                    _logger.error("Respuesta raw: %s", response.text)
-
-                    raise UserError("Error al procesar respuesta de WhatsApp API")
-
-            elif response.status_code == 400:
-
-                try:
-
-                    response_data = response.json()
-
-                    error_msg = response_data.get("error", "Error de validación")
-
-                    _logger.error(" Error 400 - Validación: %s", error_msg)
-
-                    raise UserError(f"Error de validación: {error_msg}")
-
-                except ValueError:
-
-                    _logger.error(" Error 400 sin JSON: %s", response.text)
-
-                    raise UserError("Error de validación al enviar notificación")
-
-            elif response.status_code == 401:
-
-                _logger.error(" Error 401 - API Key inválida o expirada")
-
-                raise UserError(
-
-                    "Error de autenticación con WhatsApp API. "
-
-                    "Verifique el parámetro sat.whatsapp_gateway_api_key."
-
-                )
-
-            elif response.status_code == 500:
-
-                _logger.error(" Error 500 del servidor API: %s", response.text)
-
-                try:
-
-                    response_data = response.json()
-
-                    error_details = response_data.get(
-
-                        "details",
-
-                        "Error interno del servidor",
-
-                    )
-
-                    _logger.error("Detalles del error: %s", error_details)
-
-                except ValueError:
-
-                    pass
-
-                raise UserError(
-
-                    "Error interno del servidor WhatsApp. "
-
-                    "Por favor, intente nuevamente en unos minutos."
-
-                )
-
-            elif response.status_code == 501:
-
-                try:
-
-                    response_data = response.json()
-
-                    error_msg = response_data.get(
-
-                        "error",
-
-                        "Funcionalidad no implementada",
-
-                    )
-
-                    _logger.error(" Error 501: %s", error_msg)
-
-                    raise UserError(f"Funcionalidad no disponible: {error_msg}")
-
-                except ValueError:
-
-                    raise UserError("Funcionalidad no implementada en el servidor")
-
-            else:
-
-                _logger.error(
-
-                    " Error HTTP inesperado al enviar notificación: %s",
-
-                    response.status_code,
-
-                )
-
-                _logger.error("Respuesta: %s", response.text)
-
-                raise UserError(f"Error de conexión HTTP: {response.status_code}")
-
-        except requests.exceptions.Timeout:
-
-            timeout = self._get_gateway_timeout("send")
-
-            _logger.error(
-
-                " Timeout al enviar notificación WhatsApp (%ss)",
-
-                timeout,
-
-            )
-
-            raise UserError(
-
-                "Tiempo de espera agotado al enviar la notificación. "
-
-                "El gateway superó el tiempo configurado de %s segundos."
-
-                % timeout
-
-            )
-
-        except requests.exceptions.ConnectionError as e:
-
-            _logger.error(
-
-                " Error de conexión al enviar notificación WhatsApp: %s",
-
-                str(e),
-
-            )
-
-            raise UserError(
-
-                "Error de conexión con el servicio de WhatsApp. "
-
-                "Verifique su conexión a internet o que el servidor esté disponible."
-
-            )
-
-        except requests.exceptions.RequestException as e:
-
-            _logger.error(
-
-                " Error de red al enviar notificación WhatsApp: %s",
-
-                str(e),
-
-            )
-
-            raise UserError(f"Error de red: {str(e)}")
-
-        except UserError:
-
-            raise
-
-        except Exception as e:
-
-            _logger.exception(
-
-                " Error inesperado al enviar notificación WhatsApp: %s",
-
-                str(e),
-
-            )
-
-            raise UserError(f"Error inesperado al enviar notificación: {str(e)}")
-
-    # ==============================================================================
-
-    # EXTENSIÓN DEL WIZARD PARA MANEJO MASIVO
 
     # Agregar estos campos y métodos al modelo whatsapp.notification.wizard existente
 
@@ -1206,7 +935,7 @@ class WhatsappNotificationWizard(models.TransientModel):
 
             nombre_grupo = grupos_disponibles.get(self.grupo_seleccionado, self.grupo_seleccionado)
 
-            mensaje_base += f" <b>Grupo notificado:</b> {nombre_grupo}<br/>"
+            mensaje_base += f" <b>Grupo seleccionado para notificación:</b> {escape(nombre_grupo)}<br/>"
 
         # Información de tóner
 
@@ -1550,7 +1279,7 @@ class WhatsappNotificationWizard(models.TransientModel):
 
             nombre_grupo = grupos_disponibles.get(self.grupo_seleccionado, self.grupo_seleccionado)
 
-            mensaje_chatter += f" <b>Notificación enviada a grupo WhatsApp:</b> {nombre_grupo}<br/>"
+            mensaje_chatter += f" <b>Notificación enviada a grupo WhatsApp:</b> {escape(nombre_grupo)}<br/>"
 
         else:
 
@@ -1649,76 +1378,24 @@ class WhatsappNotificationWizard(models.TransientModel):
         return self.ticket_id._enviar_mensaje_whatsapp_original()
 
     def action_refrescar_grupos(self):
-
-        """Refrescar la lista de grupos disponibles"""
-
+        """Consulta grupos y distingue los errores de una lista vacía."""
         self.ensure_one()
+        grupos = self._get_grupos_disponibles()
+        disponibles = [(gid, name) for gid, name in grupos if gid]
+        if disponibles:
+            title = "Grupos actualizados"
+            message = f"Se encontraron {len(disponibles)} grupos disponibles"
+            kind = "success"
+        else:
+            message = grupos[0][1] if grupos else "No hay grupos disponibles"
+            title = "Sin grupos" if message == "No hay grupos disponibles" else "OpenWA"
+            kind = "warning" if title == "Sin grupos" else "danger"
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {"title": title, "message": message, "type": kind},
+        }
 
-        try:
-
-            # Forzar recarga de grupos
-
-            grupos = self._get_grupos_disponibles()
-
-            if grupos and grupos != [('', 'No hay grupos disponibles')]:
-
-                return {
-
-                    'type': 'ir.actions.client',
-
-                    'tag': 'display_notification',
-
-                    'params': {
-
-                        'title': 'Grupos actualizados',
-
-                        'message': f'Se encontraron {len(grupos)} grupos disponibles',
-
-                        'type': 'success',
-
-                    }
-
-                }
-
-            else:
-
-                return {
-
-                    'type': 'ir.actions.client',
-
-                    'tag': 'display_notification',
-
-                    'params': {
-
-                        'title': 'Sin grupos',
-
-                        'message': 'No se encontraron grupos disponibles',
-
-                        'type': 'warning',
-
-                    }
-
-                }
-
-        except Exception as e:
-
-            return {
-
-                'type': 'ir.actions.client',
-
-                'tag': 'display_notification',
-
-                'params': {
-
-                    'title': 'Error',
-
-                    'message': f'Error al actualizar grupos: {str(e)}',
-
-                    'type': 'danger',
-
-                }
-
-            }
 
     def action_enviar_notificacion(self):
 
@@ -1800,7 +1477,7 @@ class WhatsappNotificationWizard(models.TransientModel):
 
             mensaje_chatter = f" <b>Solo Notificación Enviada</b><br/>"
 
-            mensaje_chatter += f" <b>Grupo WhatsApp notificado:</b> {nombre_grupo}<br/>"
+            mensaje_chatter += f" <b>Grupo WhatsApp notificado:</b> {escape(nombre_grupo)}<br/>"
 
             # Información de tóner si existe
 

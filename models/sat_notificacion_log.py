@@ -5,7 +5,8 @@ import logging
 from datetime import datetime, date, time, timedelta
 
 import pytz
-import requests
+import re
+from uuid import uuid4, uuid5, NAMESPACE_URL
 
 from odoo import api, fields, models, _
 from odoo.exceptions import UserError
@@ -233,7 +234,7 @@ class SatNotificacionLog(models.Model):
     )
 
     # ==========================================================
-    # RESPUESTA GATEWAY
+    # RESPUESTA OPENWA (campos técnicos históricos conservados)
     # ==========================================================
 
     gateway_status_code = fields.Integer(
@@ -242,7 +243,7 @@ class SatNotificacionLog(models.Model):
     )
 
     gateway_response = fields.Text(
-        string='Respuesta gateway',
+        string='Respuesta OpenWA',
         readonly=True,
     )
 
@@ -260,7 +261,15 @@ class SatNotificacionLog(models.Model):
 
     max_retries = fields.Integer(
         string='Máximo reintentos',
-        default=3,
+        default=lambda self: self._get_openwa_queue_config()['max_retries'],
+    )
+
+    openwa_outcome_unknown = fields.Boolean(
+        string='Resultado de envío incierto', default=False, readonly=True, copy=False, index=True,
+    )
+
+    openwa_request_key = fields.Char(
+        string='Clave de idempotencia OpenWA', default=lambda self: str(uuid4()), readonly=True, copy=False,
     )
 
     last_attempt_date = fields.Datetime(
@@ -366,19 +375,33 @@ class SatNotificacionLog(models.Model):
     # ==========================================================
 
     def _clean_phone(self, phone):
+        """Normalización para mostrar y validar; el transporte usa el original."""
+        phone = str(phone or '').strip()
         if not phone:
             return ''
-
-        phone = str(phone).replace('+', '')
-        phone = ''.join(phone.split())
-        phone = phone.replace('(', '').replace(')', '').replace('-', '')
-
-        # Perú: si son 9 dígitos, agregamos 51.
-        # Si ya viene con 51 o 1 u otro código internacional, lo dejamos.
-        if phone and len(phone) == 9 and not phone.startswith('51'):
-            phone = '51' + phone
-
-        return phone
+        ICP = self.env['ir.config_parameter'].sudo()
+        country = str(ICP.get_param('sat.openwa_country_code', '51') or '').strip().lstrip('+')
+        contact_suffix = str(ICP.get_param('sat.openwa_contact_suffix', '@c.us') or '').strip()
+        group_suffix = str(ICP.get_param('sat.openwa_group_suffix', '@g.us') or '').strip()
+        if '@' in phone:
+            local, _, domain = phone.rpartition('@')
+            suffix = '@' + domain
+            if suffix == group_suffix and re.fullmatch(r'[0-9]+(?:-[0-9]+)?', local):
+                return phone
+            if suffix in (contact_suffix, '@s.whatsapp.net', '@lid') and re.fullmatch(r'[0-9]+', local):
+                return local if suffix != '@lid' else phone
+            return ''
+        if not re.fullmatch(r'\+?[0-9\s().-]+', phone):
+            return ''
+        digits = re.sub(r'[^0-9]', '', phone)
+        international = phone.startswith('+') or digits.startswith('00')
+        if digits.startswith('00'):
+            digits = digits[2:]
+        if len(digits) == 9 and not international:
+            if not re.fullmatch(r'[1-9][0-9]{0,2}', country):
+                return ''
+            digits = country + digits
+        return digits if re.fullmatch(r'[1-9][0-9]{6,14}', digits) else ''
 
     # ==========================================================
     # HELPERS FECHA / LIMA
@@ -615,129 +638,86 @@ class SatNotificacionLog(models.Model):
             record.write(vals)
 
     # ==========================================================
-    # CONFIG GATEWAY
+    # CONFIG OPENWA Y COLA
     # ==========================================================
 
     @api.model
-    def _get_gateway_config(self):
+    def _get_openwa_queue_config(self):
+        """Parámetros de la cola SAT (no duplica credenciales o endpoints)."""
         ICP = self.env['ir.config_parameter'].sudo()
 
-        base_url = ICP.get_param('sat.whatsapp_gateway_base_url')
-        api_key = ICP.get_param('sat.whatsapp_gateway_api_key')
-        text_endpoint = ICP.get_param('sat.whatsapp_gateway_text_endpoint', '/api/send-message')
-        media_endpoint = ICP.get_param('sat.whatsapp_gateway_media_endpoint', '/api/send-media')
-
-        if not base_url:
-            raise UserError(_("Falta configurar sat.whatsapp_gateway_base_url"))
-
-        if not api_key:
-            raise UserError(_("Falta configurar sat.whatsapp_gateway_api_key"))
-
-        base_url = base_url.rstrip('/')
-
-        if not text_endpoint.startswith('/'):
-            text_endpoint = '/' + text_endpoint
-
-        if not media_endpoint.startswith('/'):
-            media_endpoint = '/' + media_endpoint
+        def positive_int(key, default, minimum=1):
+            try:
+                value = int(ICP.get_param(key, str(default)))
+                return value if value >= minimum else default
+            except (ValueError, TypeError):
+                return default
 
         return {
-            'base_url': base_url,
-            'api_key': api_key,
-            'text_url': f'{base_url}{text_endpoint}',
-            'media_url': f'{base_url}{media_endpoint}',
+            'retry_enabled': str(ICP.get_param('sat.openwa_retry_enabled', 'False')).strip().lower()
+                             in ('1', 'true', 'yes', 'on', 'si', 'sí'),
+            'retry_interval': positive_int('sat.openwa_retry_interval', 60),
+            'max_retries': positive_int('sat.openwa_max_retries', 5, minimum=0),
+            'batch_size': positive_int('sat.openwa_batch_size', 20),
         }
 
     # ==========================================================
-    # ENVÍO
+    # ENVÍO CENTRALIZADO OPENWA
     # ==========================================================
+
+    def _get_openwa_request_key(self):
+        self.ensure_one()
+        if self.openwa_request_key:
+            return self.openwa_request_key
+        # Clave estable para registros históricos anteriores a este campo.
+        db = self.env.cr.dbname
+        key = str(uuid5(NAMESPACE_URL, f'sat.notificacion.log:{db}:{self.id}'))
+        self.write({'openwa_request_key': key})
+        return key
 
     def _send_text_message(self):
         self.ensure_one()
-
-        config = self._get_gateway_config()
-
-        payload = {
-            'to': self.phone_clean,
-            'message': self.message or '',
-        }
-
-        headers = {
-            'Content-Type': 'application/json',
-            'x-api-key': config['api_key'],
-        }
-
-        response = requests.post(
-            config['text_url'],
-            headers=headers,
-            json=payload,
-            timeout=30,
+        result = self.env['ticket.alquiler'].send_whatsapp_message(
+            self.phone, self.message or '',
+            request_key=self._get_openwa_request_key(),
         )
-
-        return self._process_gateway_response(response)
+        return self._process_gateway_response(result)
 
     def _send_media_message(self):
         self.ensure_one()
-
         if not self.attachment_id:
-            return {
-                'success': False,
-                'error': 'No hay adjunto para enviar.',
-            }
+            return {'success': False, 'error': 'No hay adjunto para enviar.'}
 
-        if not self.attachment_id.datas:
-            return {
-                'success': False,
-                'error': 'El adjunto no tiene datos.',
-            }
+        # bin_size=False asegura que se lean los datos, no el tamaño del archivo.
+        attachment = self.attachment_id.with_context(bin_size=False)
+        datas = attachment.datas
+        if not datas:
+            return {'success': False, 'error': 'El adjunto no tiene datos.'}
 
-        config = self._get_gateway_config()
-
-        datas = self.attachment_id.datas
-        if isinstance(datas, bytes):
-            datas = datas.decode()
-
-        payload = {
-            'to': self.phone_clean,
-            'caption': self.caption or self.message or '',
-            'filename': self.attachment_id.name or 'archivo.jpg',
-            'mimetype': self.attachment_id.mimetype or 'image/jpeg',
-            'mediaBase64': datas,
-        }
-
-        headers = {
-            'Content-Type': 'application/json',
-            'x-api-key': config['api_key'],
-        }
-
-        response = requests.post(
-            config['media_url'],
-            headers=headers,
-            json=payload,
-            timeout=60,
+        result = self.env['ticket.alquiler'].send_whatsapp_message(
+            self.phone, self.caption or self.message or '',
+            media_base64=datas,
+            media_mimetype=attachment.mimetype or 'application/octet-stream',
+            media_filename=attachment.name or 'archivo',
+            request_key=self._get_openwa_request_key(),
         )
+        return self._process_gateway_response(result)
 
-        return self._process_gateway_response(response)
-
-    def _process_gateway_response(self, response):
-        try:
-            response_json = response.json()
-        except Exception:
-            return {
-                'success': False,
-                'status_code': response.status_code,
-                'raw_response': response.text,
-                'error': 'La respuesta del gateway no contiene JSON válido.',
-            }
-
-        success = response.status_code == 200 and bool(response_json.get('success'))
-
+    def _process_gateway_response(self, result):
+        """Normaliza el resultado central sin almacenar credenciales o adjuntos."""
+        if not isinstance(result, dict):
+            return {'success': False, 'outcome_unknown': True,
+                    'error': 'Respuesta de OpenWA no válida.'}
+        success = bool(result.get('success'))
         return {
             'success': success,
-            'status_code': response.status_code,
-            'response': response_json,
-            'error': response_json.get('error') or response_json.get('message') or 'Error desconocido',
+            'status_code': result.get('status_code'),
+            'message_id': result.get('message_id'),
+            'idempotency_key': result.get('idempotency_key'),
+            'outcome_unknown': bool(result.get('outcome_unknown')) and not success,
+            'error': False if success else (result.get('error') or 'Error desconocido'),
         }
+
 
     def action_send_now(self):
         for record in self:
@@ -747,22 +727,34 @@ class SatNotificacionLog(models.Model):
     def _send_one(self):
         self.ensure_one()
 
-        if self.state in ('sent', 'cancelled', 'skipped_duplicate'):
+        # Serializar los intentos de un mismo registro (cron y botón manual).
+        self.env.cr.execute(
+            'SELECT id FROM sat_notificacion_log WHERE id = %s FOR UPDATE SKIP LOCKED',
+            (self.id,),
+        )
+        if not self.env.cr.fetchone():
+            return False
+        self.invalidate_recordset()
+
+        if self.state in ('sent', 'cancelled', 'skipped_duplicate', 'sending'):
+            return False
+        if self.openwa_outcome_unknown:
+            _logger.warning("[SAT NOTIF] Log %s: resultado incierto, no se reenvía", self.id)
             return False
 
-        if not self.phone_clean:
+        if not self._clean_phone(self.phone):
             self.write({
                 'state': 'error',
-                'error_message': 'No hay teléfono limpio para enviar.',
+                'error_message': 'No hay teléfono válido para enviar.',
                 'last_attempt_date': fields.Datetime.now(),
                 'retry_count': self.retry_count + 1,
+                'scheduled_date': fields.Datetime.now() + timedelta(seconds=self._get_openwa_queue_config()['retry_interval']),
             })
             return False
 
         if self.respect_business_hours and not self.force_send:
             now_lima = self._now_lima()
             status = self._get_business_status_lima(now_lima)
-
             if not status.get('is_open'):
                 next_lima = self._get_next_business_datetime_lima(now_lima)
                 self.write({
@@ -778,20 +770,18 @@ class SatNotificacionLog(models.Model):
             'last_attempt_date': fields.Datetime.now(),
         })
 
+        queue_config = self._get_openwa_queue_config()
         try:
-            if self.is_media:
-                result = self._send_media_message()
-            else:
-                result = self._send_text_message()
-
+            result = self._send_media_message() if self.is_media else self._send_text_message()
+            unknown = bool(result.get('outcome_unknown')) and not result.get('success')
             vals = {
-                'gateway_status_code': result.get('status_code'),
-                'gateway_response': json.dumps(
-                    result.get('response') or result.get('raw_response') or result,
-                    ensure_ascii=False,
-                    indent=2,
-                ),
+                'gateway_status_code': result.get('status_code') or False,
+                'gateway_response': json.dumps({
+                    key: result.get(key) for key in
+                    ('success', 'status_code', 'message_id', 'idempotency_key', 'outcome_unknown', 'error')
+                }, ensure_ascii=False, indent=2),
                 'last_attempt_date': fields.Datetime.now(),
+                'openwa_outcome_unknown': unknown,
             }
 
             if result.get('success'):
@@ -801,29 +791,37 @@ class SatNotificacionLog(models.Model):
                     'error_message': False,
                 })
             else:
+                detail = result.get('error') or 'Error desconocido'
+                if unknown:
+                    detail += (
+                        '. Resultado incierto: comprobar el chat antes de restablecer '
+                        'manualmente la notificación. No se reintentará automáticamente.'
+                    )
                 vals.update({
                     'state': 'error',
                     'retry_count': self.retry_count + 1,
-                    'error_message': result.get('error') or 'Error desconocido',
+                    'error_message': detail,
+                    'scheduled_date': fields.Datetime.now() + timedelta(seconds=queue_config['retry_interval']),
                 })
 
             self.write(vals)
             self._post_log_to_related_record()
+            return bool(result.get('success'))
 
-            return result.get('success')
-
-        except Exception as e:
-            _logger.exception("[SAT NOTIF] Error enviando log ID %s: %s", self.id, e)
-
+        except Exception:
+            # Una excepción después de invocar el transporte podría ocurrir
+            # tras un envío real. Nunca programar otro intento a ciegas.
+            _logger.error("[SAT NOTIF] Resultado no confirmado para log ID %s", self.id)
             self.write({
                 'state': 'error',
                 'retry_count': self.retry_count + 1,
-                'error_message': str(e),
+                'openwa_outcome_unknown': True,
+                'error_message': 'Resultado incierto. Compruebe el chat antes de restablecer manualmente la notificación.',
                 'last_attempt_date': fields.Datetime.now(),
             })
-
             self._post_log_to_related_record()
             return False
+
 
     # ==========================================================
     # CHATTER
@@ -1028,36 +1026,45 @@ class SatNotificacionLog(models.Model):
     # ==========================================================
 
     @api.model
-    def cron_send_pending_notifications(self, limit=100):
-        """
-        Envía notificaciones pendientes.
-
-        - pending: intenta enviar si scheduled_date <= now
-        - pending_out_of_hours: intenta solo si ya volvió el horario laboral
-        - error: reintenta si retry_count < max_retries
-        """
+    def cron_send_pending_notifications(self, limit=None):
+        """Procesa la cola y reintenta únicamente fallos confirmados."""
+        config = self._get_openwa_queue_config()
         now = fields.Datetime.now()
-
-        logs = self.search([
-            ('state', 'in', ['pending', 'pending_out_of_hours', 'error']),
+        limit = max(1, int(limit if limit is not None else config['batch_size']))
+        states = ['pending', 'pending_out_of_hours']
+        if config['retry_enabled']:
+            states.append('error')
+        domain = [
+            ('state', 'in', states),
             ('scheduled_date', '<=', now),
-        ], order='scheduled_date asc, id asc', limit=limit)
+            ('openwa_outcome_unknown', '=', False),
+        ]
+        # Paginación previa al envío para que los registros agotados no
+        # oculten los siguientes mensajes pendientes del cron.
+        selected = []
+        offset = 0
+        while len(selected) < limit:
+            page = self.search(domain, order='scheduled_date asc, id asc', limit=limit, offset=offset)
+            if not page:
+                break
+            for log in page:
+                if log.state != 'error' or log.retry_count < log.max_retries:
+                    selected.append(log)
+                    if len(selected) >= limit:
+                        break
+            if len(page) < limit:
+                break
+            offset += len(page)
 
-        logs = logs.filtered(lambda log: log.retry_count < log.max_retries)
-
-        _logger.info("[SAT NOTIF] Cron encontró %s notificaciones pendientes", len(logs))
-
-        for log in logs:
+        _logger.info("[SAT NOTIF] Cron encontró %s notificaciones pendientes", len(selected))
+        for log in selected:
             try:
-                log._send_one()
-            except Exception as e:
-                _logger.exception(
-                    "[SAT NOTIF] Error cron enviando log ID %s: %s",
-                    log.id,
-                    e,
-                )
-
+                with self.env.cr.savepoint():
+                    log._send_one()
+            except Exception:
+                _logger.error("[SAT NOTIF] Error cron enviando log ID %s", log.id)
         return True
+
 
     # ==========================================================
     # ACCIONES
@@ -1076,6 +1083,8 @@ class SatNotificacionLog(models.Model):
                 'error_message': False,
                 'gateway_response': False,
                 'gateway_status_code': False,
+                # Acción manual: el operador debe comprobar el chat antes.
+                'openwa_outcome_unknown': False,
             })
         return True
 

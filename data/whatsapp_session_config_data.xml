@@ -2,26 +2,314 @@
 <odoo>
     <data noupdate="1">
 
-        <!--
-            Timeout en minutos de un flujo conversacional WhatsApp.
-            Si el cliente no responde antes de este tiempo, el flujo se resetea a idle.
-            El admin puede cambiarlo en Ajustes > Técnico > Parámetros del sistema
-            sin que se sobrescriba al actualizar el módulo.
-        -->
-        <record id="ir_config_whatsapp_conversation_timeout" model="ir.config_parameter">
+        <!-- ====================================================== -->
+        <!-- CONFIGURACIÓN CONVERSACIONAL DE WHATSAPP                -->
+        <!-- ====================================================== -->
+
+        <record id="ir_config_whatsapp_conversation_timeout"
+                model="ir.config_parameter">
             <field name="key">sat.whatsapp_conversation_state_timeout_minutes</field>
             <field name="value">15</field>
         </record>
 
-        <record id="param_sat_whatsapp_gateway_base_url" model="ir.config_parameter">
-            <field name="key">sat.whatsapp_gateway_base_url</field>
-            <field name="value">https://boot.andessolutioncopiers.com</field>
+        <!-- ====================================================== -->
+        <!-- CONFIGURACIÓN GENERAL DE OPENWA                         -->
+        <!-- ====================================================== -->
+
+        <!-- Habilitar o deshabilitar el envío de WhatsApp -->
+        <record id="param_sat_openwa_enabled"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_enabled</field>
+            <field name="value">True</field>
         </record>
 
-        <record id="param_sat_whatsapp_gateway_api_key" model="ir.config_parameter">
-            <field name="key">sat.whatsapp_gateway_api_key</field>
+        <!-- URL del servidor OpenWA, sin /api al final -->
+        <record id="param_sat_openwa_base_url"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_base_url</field>
+            <field name="value">https://TU-DOMINIO-OPENWA</field>
+        </record>
+
+        <!-- Clave de acceso a la API -->
+        <record id="param_sat_openwa_api_key"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_api_key</field>
             <field name="value">TU_API_KEY_REAL</field>
         </record>
+
+        <!-- UUID completo de la sesión de WhatsApp -->
+        <record id="param_sat_openwa_session_id"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_session_id</field>
+            <field name="value">TU_SESSION_ID_COMPLETO</field>
+        </record>
+
+        <!-- Código internacional predeterminado para Perú -->
+        <record id="param_sat_openwa_country_code"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_country_code</field>
+            <field name="value">51</field>
+        </record>
+
+        <!-- ====================================================== -->
+        <!-- CONFIGURACIÓN DE CONEXIÓN Y SEGURIDAD                   -->
+        <!-- ====================================================== -->
+
+        <!-- Tiempo máximo de espera de la API en segundos -->
+        <record id="param_sat_openwa_timeout"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_timeout</field>
+            <field name="value">30</field>
+        </record>
+
+        <!-- Verificar el certificado SSL del servidor -->
+        <record id="param_sat_openwa_verify_ssl"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_verify_ssl</field>
+            <field name="value">True</field>
+        </record>
+
+        <!-- Verificar que la sesión esté conectada -->
+        <record id="param_sat_openwa_check_session"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_check_session</field>
+            <field name="value">True</field>
+        </record>
+
+        <!-- Nombre de la cabecera de autenticación -->
+        <record id="param_sat_openwa_api_key_header"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_api_key_header</field>
+            <field name="value">X-API-Key</field>
+        </record>
+
+        <!-- ====================================================== -->
+        <!-- ENDPOINTS DE CONSULTA Y ESTADO                          -->
+        <!-- ====================================================== -->
+
+        <!-- Verificar disponibilidad del servidor -->
+        <record id="param_sat_openwa_endpoint_health"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_health</field>
+            <field name="value">/api/health</field>
+        </record>
+
+        <!-- Listar sesiones disponibles -->
+        <record id="param_sat_openwa_endpoint_sessions"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_sessions</field>
+            <field name="value">/api/sessions</field>
+        </record>
+
+        <!-- Consultar estado de una sesión -->
+        <record id="param_sat_openwa_endpoint_session"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_session</field>
+            <field name="value">/api/sessions/{session_id}</field>
+        </record>
+
+        <!-- Listar grupos de WhatsApp -->
+        <record id="param_sat_openwa_endpoint_groups"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_groups</field>
+            <field name="value">/api/sessions/{session_id}/groups</field>
+        </record>
+
+        <!-- Verificar si un número está registrado en WhatsApp -->
+        <record id="param_sat_openwa_endpoint_check_number"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_check_number</field>
+            <field name="value">/api/sessions/{session_id}/contacts/check/{number}</field>
+        </record>
+
+        <!-- ====================================================== -->
+        <!-- ENDPOINTS DE ENVÍO DE MENSAJES                          -->
+        <!-- ====================================================== -->
+
+        <!-- Enviar mensajes de texto -->
+        <record id="param_sat_openwa_endpoint_text"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_text</field>
+            <field name="value">/api/sessions/{session_id}/messages/send-text</field>
+        </record>
+
+        <!-- Enviar documentos PDF, Excel, Word y otros -->
+        <record id="param_sat_openwa_endpoint_document"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_document</field>
+            <field name="value">/api/sessions/{session_id}/messages/send-document</field>
+        </record>
+
+        <!-- Enviar imágenes -->
+        <record id="param_sat_openwa_endpoint_image"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_image</field>
+            <field name="value">/api/sessions/{session_id}/messages/send-image</field>
+        </record>
+
+        <!-- Enviar videos -->
+        <record id="param_sat_openwa_endpoint_video"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_video</field>
+            <field name="value">/api/sessions/{session_id}/messages/send-video</field>
+        </record>
+
+        <!-- Enviar audios -->
+        <record id="param_sat_openwa_endpoint_audio"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_audio</field>
+            <field name="value">/api/sessions/{session_id}/messages/send-audio</field>
+        </record>
+
+        <!-- Enviar ubicaciones -->
+        <record id="param_sat_openwa_endpoint_location"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_endpoint_location</field>
+            <field name="value">/api/sessions/{session_id}/messages/send-location</field>
+        </record>
+
+        <!-- ====================================================== -->
+        <!-- CONFIGURACIÓN DE DESTINATARIOS                          -->
+        <!-- ====================================================== -->
+
+        <!-- Sufijo para mensajes individuales -->
+        <record id="param_sat_openwa_contact_suffix"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_contact_suffix</field>
+            <field name="value">@c.us</field>
+        </record>
+
+        <!-- Sufijo para mensajes grupales -->
+        <record id="param_sat_openwa_group_suffix"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_group_suffix</field>
+            <field name="value">@g.us</field>
+        </record>
+
+        <!-- Estado requerido de la sesión -->
+        <record id="param_sat_openwa_required_session_status"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_required_session_status</field>
+            <field name="value">ready</field>
+        </record>
+
+        <!-- ====================================================== -->
+        <!-- CONFIGURACIÓN DE RESPUESTAS DE LA API                   -->
+        <!-- ====================================================== -->
+
+        <!-- Código HTTP esperado para envíos exitosos -->
+        <record id="param_sat_openwa_success_status_codes"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_success_status_codes</field>
+            <field name="value">200,201</field>
+        </record>
+
+        <!-- Campo que identifica el mensaje enviado -->
+        <record id="param_sat_openwa_message_id_field"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_message_id_field</field>
+            <field name="value">messageId</field>
+        </record>
+
+        <!-- ====================================================== -->
+        <!-- CONTROL DE DUPLICADOS                                  -->
+        <!-- Requiere una versión compatible de OpenWA               -->
+        <!-- ====================================================== -->
+
+        <record id="param_sat_openwa_idempotency_enabled"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_idempotency_enabled</field>
+            <field name="value">False</field>
+        </record>
+
+        <record id="param_sat_openwa_idempotency_header"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_idempotency_header</field>
+            <field name="value">Idempotency-Key</field>
+        </record>
+
+        <!-- ====================================================== -->
+        <!-- CONFIGURACIÓN PARA LA FUTURA COLA DE MENSAJES            -->
+        <!-- Se habilitará cuando se implemente el modelo y cron     -->
+        <!-- ====================================================== -->
+
+        <!-- Habilitar reintentos automáticos -->
+        <record id="param_sat_openwa_retry_enabled"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_retry_enabled</field>
+            <field name="value">False</field>
+        </record>
+
+        <!-- Número máximo de reintentos -->
+        <record id="param_sat_openwa_max_retries"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_max_retries</field>
+            <field name="value">5</field>
+        </record>
+
+        <!-- Intervalo entre reintentos en segundos -->
+        <record id="param_sat_openwa_retry_interval"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_retry_interval</field>
+            <field name="value">60</field>
+        </record>
+
+        <!-- Cantidad máxima de mensajes por ejecución -->
+        <record id="param_sat_openwa_batch_size"
+                model="ir.config_parameter">
+            <field name="key">sat.openwa_batch_size</field>
+            <field name="value">20</field>
+        </record>
+        <!-- Número de WhatsApp de gerencia -->
+<record id="param_sat_openwa_manager_phone"
+        model="ir.config_parameter">
+    <field name="key">sat.openwa_manager_phone</field>
+    <field name="value">17862826794</field>
+</record>
+<!-- Prefijo nacional del celular del evaluador -->
+<record id="param_sat_openwa_evaluation_mobile_prefix"
+        model="ir.config_parameter">
+    <field name="key">sat.openwa_evaluation_mobile_prefix</field>
+    <field name="value">9</field>
+</record>
+
+<!-- Cantidad de dígitos nacionales del celular -->
+<record id="param_sat_openwa_evaluation_mobile_length"
+        model="ir.config_parameter">
+    <field name="key">sat.openwa_evaluation_mobile_length</field>
+    <field name="value">9</field>
+</record>
+<!-- WhatsApp de gerencia para aprobación de partes -->
+<record id="param_sat_openwa_parts_manager_phone"
+        model="ir.config_parameter">
+    <field name="key">sat.openwa_parts_manager_phone</field>
+    <field name="value">51922541085</field>
+</record>
+<!-- WhatsApp del jefe de área para solicitudes de partes -->
+<record id="param_sat_openwa_parts_area_manager_phone"
+        model="ir.config_parameter">
+    <field name="key">sat.openwa_parts_area_manager_phone</field>
+    <field name="value">51975399303</field>
+</record>
+
+<!-- WhatsApp de logística para solicitudes de partes -->
+<record id="param_sat_openwa_parts_logistics_phone"
+        model="ir.config_parameter">
+    <field name="key">sat.openwa_parts_logistics_phone</field>
+    <field name="value">51999332773</field>
+</record>
+<!-- Tiempo de espera para envío de archivos multimedia -->
+<record id="param_sat_openwa_media_timeout"
+        model="ir.config_parameter">
+    <field name="key">sat.openwa_media_timeout</field>
+    <field name="value">60</field>
+</record>
+<!-- Números de WhatsApp de los transportistas -->
+<record id="param_sat_transportista_whatsapp_numeros"
+        model="ir.config_parameter">
+    <field name="key">sat.transportista_whatsapp_numeros</field>
+    <field name="value">51924894872,51926061582</field>
+</record>
 
     </data>
 </odoo>

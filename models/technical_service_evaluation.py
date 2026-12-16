@@ -1,10 +1,8 @@
 from odoo import models, fields, api
 from datetime import datetime, timedelta, time
-import json
 import pytz
 import logging
 import re
-import requests
 import uuid
 
 _logger = logging.getLogger(__name__)
@@ -971,18 +969,47 @@ ACCIONES URGENTES:
         return 'cliente'
 
     def _clean_whatsapp_phone(self, phone):
-        """Normaliza celulares peruanos al formato 51XXXXXXXXX."""
-        digits = re.sub(r'\D', '', str(phone or ''))
+        """Valida el móvil del evaluador con la regla nacional configurable.
 
-        if digits.startswith('00'):
-            digits = digits[2:]
-
-        if len(digits) == 9 and digits.startswith('9'):
-            digits = '51' + digits
-
-        if len(digits) != 11 or not digits.startswith('519'):
+        Se conserva el criterio original: solo se permite el móvil del visto
+        bueno. Por defecto, Perú: nueve dígitos nacionales que empiezan por 9.
+        """
+        phone = str(phone or '').strip()
+        if not phone:
             return False
 
+        ICP = self.env['ir.config_parameter'].sudo()
+        country = str(ICP.get_param('sat.openwa_country_code', '51') or '').strip().lstrip('+')
+        prefix = str(ICP.get_param('sat.openwa_evaluation_mobile_prefix', '9') or '').strip()
+        suffix = str(ICP.get_param('sat.openwa_contact_suffix', '@c.us') or '').strip()
+        try:
+            length = int(ICP.get_param('sat.openwa_evaluation_mobile_length', '9'))
+        except (TypeError, ValueError):
+            return False
+        if (not re.fullmatch(r'[1-9][0-9]{0,2}', country)
+                or not re.fullmatch(r'[0-9]+', prefix)
+                or not len(prefix) <= length <= 15 - len(country)):
+            return False
+
+        if suffix and phone.endswith(suffix):
+            phone = phone[:-len(suffix)]
+            international = True
+        elif phone.endswith('@s.whatsapp.net'):
+            phone = phone[:-len('@s.whatsapp.net')]
+            international = True
+        else:
+            international = phone.startswith('+') or phone.startswith('00')
+
+        if not re.fullmatch(r'\+?[0-9\s().-]+', phone):
+            return False
+        digits = re.sub(r'[^0-9]', '', phone)
+        if digits.startswith('00'):
+            digits = digits[2:]
+        if not international and len(digits) == length and digits.startswith(prefix):
+            digits = country + digits
+
+        if len(digits) != len(country) + length or not digits.startswith(country + prefix):
+            return False
         return digits
 
     def _get_recipient_mobile(self):
@@ -1074,54 +1101,31 @@ ACCIONES URGENTES:
         )
 
     def _send_whatsapp_message(self, phone, message):
-        """Envía texto usando el mismo gateway WhatsApp del módulo SAT."""
-        ICP = self.env['ir.config_parameter'].sudo()
-        base_url = (ICP.get_param('sat.whatsapp_gateway_base_url') or '').rstrip('/')
-        api_key = ICP.get_param('sat.whatsapp_gateway_api_key') or ''
-
-        if not base_url:
-            return {'success': False, 'error': 'Falta configurar sat.whatsapp_gateway_base_url'}
-
-        if not api_key:
-            return {'success': False, 'error': 'Falta configurar sat.whatsapp_gateway_api_key'}
-
+        """Reutiliza OpenWA centralizado y conserva el contrato de evaluación."""
         try:
-            response = requests.post(
-                f"{base_url}/api/send-message",
-                headers={
-                    'Content-Type': 'application/json',
-                    'x-api-key': api_key,
-                },
-                json={
-                    'to': phone,
-                    'message': message,
-                },
-                timeout=30,
-            )
+            result = self.env['ticket.alquiler'].send_whatsapp_message(phone, message)
+            if isinstance(result, dict) and result.get('success'):
+                return {'success': True, 'response': result}
 
-            try:
-                response_data = response.json()
-            except json.JSONDecodeError:
-                response_data = {}
+            result = result if isinstance(result, dict) else {}
+            error = result.get('error') or 'OpenWA no confirmó el envío de WhatsApp'
+            if result.get('outcome_unknown'):
+                error += (
+                    '. Resultado incierto: comprobar el chat antes de volver '
+                    'a enviar para evitar duplicados.'
+                )
+            return dict(result, success=False, error=error)
 
-            if 200 <= response.status_code < 300 and response_data.get('success'):
-                return {'success': True, 'response': response_data}
-
-            return {
-                'success': False,
-                'error': response_data.get('error') or f'HTTP {response.status_code}',
-            }
-
-        except requests.exceptions.Timeout:
-            return {'success': False, 'error': 'Tiempo de espera agotado al enviar WhatsApp'}
-        except requests.exceptions.RequestException as exc:
-            return {'success': False, 'error': f'Error de red: {exc}'}
-        except Exception as exc:
-            _logger.exception(
+        except Exception:
+            _logger.error(
                 "Error inesperado enviando WhatsApp de evaluación %s",
                 self.name,
             )
-            return {'success': False, 'error': str(exc)}
+            return {
+                'success': False,
+                'error': 'Error inesperado enviando WhatsApp mediante OpenWA',
+                'outcome_unknown': True,
+            }
 
     def _send_whatsapp_evaluation(self, reminder=False):
         self.ensure_one()

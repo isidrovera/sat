@@ -1,6 +1,4 @@
-import json
 import uuid
-import requests
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
 import logging
@@ -8,11 +6,9 @@ import logging
 _logger = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────
-# Contactos fijos
+# Contactos de correo (se conserva la configuración existente)
 # ─────────────────────────────────────────────
-GERENCIA_PHONE    = '51922541085'
 GERENCIA_EMAIL    = 'campuero@corapsac.com'
-LOGISTICA_PHONE   = '51999332773'
 LOGISTICA_EMAIL   = 'logistica@corapsac.com'
 
 
@@ -163,18 +159,8 @@ class CopierPartsRequest(models.Model):
 
     @staticmethod
     def _limpiar_telefono(phone):
-        """
-        Normaliza teléfono peruano a formato internacional sin '+'.
-        Elimina cualquier carácter no numérico (guiones, paréntesis, espacios, etc.)
-        antes de validar el prefijo de país.
-        """
-        if not phone:
-            return ''
-        import re
-        phone = re.sub(r'\D', '', phone)   # solo dígitos
-        if not phone.startswith('51'):
-            phone = '51' + phone
-        return phone
+        """Conserva el formato del teléfono para normalizarlo en el envío central."""
+        return str(phone or '').strip()
 
     def _get_phone_solicitante(self):
         """Obtiene el teléfono del solicitante desde res.partner en Odoo 19."""
@@ -426,6 +412,16 @@ class CopierPartsRequest(models.Model):
     def _enviar_whatsapp_gerencia(self):
         """WhatsApp a Gerencia con links aprobar/rechazar."""
         self.ensure_one()
+        phone = str(self.env['ir.config_parameter'].sudo().get_param(
+            'sat.openwa_parts_manager_phone', ''
+        ) or '').strip()
+        if not phone:
+            _logger.warning(
+                "Solicitud %s: falta configurar sat.openwa_parts_manager_phone.",
+                self.name,
+            )
+            return
+
         base_url = self._get_base_url()
         url_aprobar  = f"{base_url}/parts/gerencia/{self.token_gerencia}/aprobar"
         url_rechazar = f"{base_url}/parts/gerencia/{self.token_gerencia}/rechazar"
@@ -445,13 +441,23 @@ class CopierPartsRequest(models.Model):
         )
         _logger.info(
             "Enviando WhatsApp a Gerencia (%s) para solicitud %s.",
-            GERENCIA_PHONE, self.name,
+            phone, self.name,
         )
-        self.send_whatsapp_message(GERENCIA_PHONE, msg)
+        self.send_whatsapp_message(phone, msg)
 
     def _enviar_whatsapp_logistica(self):
         """WhatsApp a Logística con link confirmar entrega."""
         self.ensure_one()
+        phone = str(self.env['ir.config_parameter'].sudo().get_param(
+            'sat.openwa_parts_logistics_phone', ''
+        ) or '').strip()
+        if not phone:
+            _logger.warning(
+                "Solicitud %s: falta configurar sat.openwa_parts_logistics_phone.",
+                self.name,
+            )
+            return
+
         base_url = self._get_base_url()
         url_entrega = f"{base_url}/parts/logistica/{self.token_logistica}/entregar"
 
@@ -469,9 +475,9 @@ class CopierPartsRequest(models.Model):
         )
         _logger.info(
             "Enviando WhatsApp a Logística (%s) para solicitud %s.",
-            LOGISTICA_PHONE, self.name,
+            phone, self.name,
         )
-        self.send_whatsapp_message(LOGISTICA_PHONE, msg)
+        self.send_whatsapp_message(phone, msg)
 
     def _enviar_whatsapp_tecnico_aprobacion(self):
         """
@@ -634,119 +640,25 @@ class CopierPartsRequest(models.Model):
     # ─────────────────────────────────────────
 
     def send_whatsapp_message(self, phone, message):
-        """Envía mensaje WhatsApp vía API externa configurada en parámetros del sistema."""
+        """Reutiliza la API central OpenWA de SAT y conserva success/error."""
         try:
-            ICP = self.env["ir.config_parameter"].sudo()
-
-            base_url = ICP.get_param("sat.whatsapp_gateway_base_url")
-            api_key = ICP.get_param("sat.whatsapp_gateway_api_key")
-
-            if not base_url:
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_base_url"
-                _logger.error("❌ %s", error_msg)
+            result = self.env['ticket.alquiler'].send_whatsapp_message(phone, message)
+            if not isinstance(result, dict):
                 return {
-                    "error": error_msg,
-                    "success": False,
+                    'success': False,
+                    'error': 'OpenWA no confirmó el resultado del envío.',
+                    'outcome_unknown': True,
                 }
-
-            if not api_key:
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_api_key"
-                _logger.error("❌ %s", error_msg)
-                return {
-                    "error": error_msg,
-                    "success": False,
-                }
-
-            base_url = base_url.rstrip("/")
-            url = f"{base_url}/api/send-message"
-
-            headers = {
-                "Content-Type": "application/json",
-                "x-api-key": api_key,
-            }
-
-            data = {
-                "to": phone,
-                "message": message,
-            }
-
-            _logger.info("WhatsApp → enviando a %s...", phone)
-
-            response = requests.post(
-                url,
-                headers=headers,
-                json=data,
-                timeout=30,
-            )
-
-            _logger.info(
-                "WhatsApp ← status %s para %s.",
-                response.status_code,
-                phone,
-            )
-
-            try:
-                response_json = response.json()
-            except json.JSONDecodeError as e:
-                _logger.error(
-                    "❌ WhatsApp respuesta no-JSON para %s: %s",
-                    phone,
-                    response.text,
-                )
-                return {
-                    "error": str(e),
-                    "success": False,
-                    "status_code": response.status_code,
-                }
-
-            if response.status_code == 200 and response_json.get("success"):
-                _logger.info("✅ WhatsApp enviado correctamente a %s.", phone)
-                return response_json
-
-            error_msg = response_json.get("error", "Error desconocido")
+            return result
+        except Exception:
+            # No incluir tokens, enlaces de aprobación ni contenido en los logs.
             _logger.error(
-                "❌ API WhatsApp respondió con error para %s | Status %s: %s",
-                phone,
-                response.status_code,
-                error_msg,
+                "Error inesperado al enviar WhatsApp de partes por OpenWA."
             )
-
             return {
-                "error": error_msg,
-                "success": False,
-                "status_code": response.status_code,
-            }
-
-        except requests.exceptions.Timeout:
-            _logger.error("❌ Timeout al enviar WhatsApp a %s.", phone)
-
-            return {
-                "error": "Timeout",
-                "success": False,
-            }
-
-        except requests.exceptions.RequestException as e:
-            _logger.error(
-                "❌ Error de red al enviar WhatsApp a %s: %s",
-                phone,
-                str(e),
-            )
-
-            return {
-                "error": str(e),
-                "success": False,
-            }
-
-        except Exception as e:
-            _logger.exception(
-                "❌ Excepción inesperada al enviar WhatsApp a %s: %s",
-                phone,
-                str(e),
-            )
-
-            return {
-                "error": str(e),
-                "success": False,
+                'success': False,
+                'error': 'Error inesperado al enviar WhatsApp por OpenWA.',
+                'outcome_unknown': True,
             }
 
     # ─────────────────────────────────────────

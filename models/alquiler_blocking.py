@@ -1,10 +1,12 @@
 import calendar
+import math
 
 import requests
 
 import uuid
 
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote, urlsplit
+from uuid import UUID
 
 from odoo.exceptions import UserError, ValidationError
 
@@ -673,190 +675,27 @@ class UnidadAlquiler(models.Model):
 
 
     def _clean_phone_number(self, phone):
-
-        if not phone:
-
-            return None
-
-        phone = phone.replace('+', '').replace(' ', '').replace('-', '')
-
-        if not phone.startswith('51'):
-
-            phone = '51' + phone
-
-        return phone
-
-
-
-
+        """Conserva el número para que el envío central OpenWA lo normalice."""
+        return str(phone or '').strip() or None
 
     def _send_whatsapp_notification(self, phone, message):
-
-        """Envía notificación a WhatsApp usando Gateway configurado en parámetros del sistema."""
-
+        """Envía por OpenWA usando el servicio central; conserva retorno booleano."""
         if not phone:
-
             _logger.warning("Teléfono/grupo no especificado")
-
             return False
-
-
-
         try:
-
-            ICP = self.env["ir.config_parameter"].sudo()
-
-
-
-            base_url = ICP.get_param("sat.whatsapp_gateway_base_url")
-
-            api_key = ICP.get_param("sat.whatsapp_gateway_api_key")
-
-
-
-            if not base_url:
-
-                _logger.error("❌ Falta configurar sat.whatsapp_gateway_base_url")
-
-                return False
-
-
-
-            if not api_key:
-
-                _logger.error("❌ Falta configurar sat.whatsapp_gateway_api_key")
-
-                return False
-
-
-
-            base_url = base_url.rstrip("/")
-
-            url = f"{base_url}/api/send-message"
-
-
-
-            data = {
-
-                "to": phone,  # Número o grupo: 51999999999 / 51990649502-1484267115@g.us
-
-                "message": message,
-
-            }
-
-
-
-            headers = {
-
-                "Content-Type": "application/json",
-
-                "x-api-key": api_key,
-
-            }
-
-
-
-            response = requests.post(
-
-                url,
-
-                headers=headers,
-
-                json=data,
-
-                timeout=30,
-
-            )
-
-
-
-            try:
-
-                response_data = response.json()
-
-            except ValueError:
-
-                _logger.error(
-
-                    "❌ Respuesta no JSON al enviar a %s | Status: %s | Body: %s",
-
-                    phone,
-
-                    response.status_code,
-
-                    response.text[:500],
-
-                )
-
-                return False
-
-
-
-            if response.status_code == 200 and response_data.get("success"):
-
-                _logger.info("✅ Notificación enviada exitosamente a %s", phone)
-
+            result = self.env['ticket.alquiler'].send_whatsapp_message(phone, message)
+            if isinstance(result, dict) and result.get('success') is True:
                 return True
-
-
-
-            error_msg = response_data.get("error", "Error desconocido")
-
-            _logger.error(
-
-                "❌ Error API WhatsApp al enviar a %s | Status: %s | Error: %s",
-
-                phone,
-
-                response.status_code,
-
-                error_msg,
-
-            )
-
+            if not isinstance(result, dict) or result.get('outcome_unknown'):
+                _logger.warning("OpenWA: resultado de envío no confirmado.")
+            else:
+                _logger.warning("OpenWA: notificación no enviada (HTTP %s).",
+                                result.get('status_code'))
             return False
-
-
-
-        except requests.exceptions.Timeout:
-
-            _logger.error("❌ Timeout al enviar notificación WhatsApp a %s", phone)
-
+        except Exception:
+            _logger.error("OpenWA: error inesperado al enviar notificación de alquiler.")
             return False
-
-
-
-        except requests.exceptions.RequestException as e:
-
-            _logger.error(
-
-                "❌ Error de red al enviar notificación WhatsApp a %s: %s",
-
-                phone,
-
-                str(e),
-
-            )
-
-            return False
-
-
-
-        except Exception as e:
-
-            _logger.exception(
-
-                "❌ Error inesperado al enviar notificación WhatsApp a %s: %s",
-
-                phone,
-
-                str(e),
-
-            )
-
-            return False
-
-
 
     grupo_notificaciones_id = fields.Selection(
 
@@ -882,78 +721,134 @@ class UnidadAlquiler(models.Model):
 
     @api.model
     def _consultar_grupos_whatsapp(self):
-        """Consulta los grupos reales del gateway, sin alterar definiciones ORM.
-
-        Devuelve pares (JID, etiqueta). Genera UserError cuando no es posible
-        obtener una respuesta válida, para no comunicar éxitos inexistentes.
-        """
+        """Consulta los grupos de la sesión OpenWA; retorna pares (JID, etiqueta)."""
         ICP = self.env['ir.config_parameter'].sudo()
-        base_url = (ICP.get_param('sat.whatsapp_gateway_base_url') or '').strip().rstrip('/')
-        api_key = (ICP.get_param('sat.whatsapp_gateway_api_key') or '').strip()
 
-        if not base_url:
-            raise UserError('Configure sat.whatsapp_gateway_base_url antes de actualizar los grupos.')
-        if not api_key:
-            raise UserError('Configure sat.whatsapp_gateway_api_key antes de actualizar los grupos.')
+        def param(key, default=''):
+            return str(ICP.get_param('sat.openwa_' + key, default) or '').strip()
+
+        def as_bool(value):
+            return str(value).strip().lower() in ('true', '1', 'yes', 'on', 'si', 'sí')
+
+        if not as_bool(param('enabled', 'True')):
+            raise UserError('OpenWA está deshabilitado en parámetros del sistema.')
+
+        base_url = param('base_url').rstrip('/')
+        api_key = param('api_key')
+        session_id = param('session_id')
+        if (not base_url or 'TU-DOMINIO-OPENWA' in base_url.upper()
+                or not api_key or api_key == 'TU_API_KEY_REAL'
+                or not session_id or session_id == 'TU_SESSION_ID_COMPLETO'):
+            raise UserError(
+                'Configure sat.openwa_base_url, sat.openwa_api_key y '
+                'sat.openwa_session_id antes de actualizar los grupos.'
+            )
 
         try:
-            response = requests.get(
-                f'{base_url}/api/groups',
-                headers={'x-api-key': api_key},
-                timeout=15,
-            )
-        except requests.exceptions.Timeout as error:
-            _logger.warning('[WA-GRUPOS] Tiempo de espera agotado: %s', error)
-            raise UserError('El gateway de WhatsApp no respondió dentro de 15 segundos.') from error
-        except requests.exceptions.RequestException as error:
-            _logger.exception('[WA-GRUPOS] Falló la conexión con el gateway')
-            raise UserError('No fue posible conectar con el gateway de WhatsApp.') from error
-
-        if response.status_code == 401:
-            raise UserError('El gateway rechazó la API Key (HTTP 401).')
-        if response.status_code != 200:
-            _logger.error(
-                '[WA-GRUPOS] Error HTTP %s: %s',
-                response.status_code, response.text[:500],
-            )
-            raise UserError('Error HTTP %s al consultar los grupos de WhatsApp.' % response.status_code)
+            base = urlsplit(base_url)
+            if (base.scheme not in ('http', 'https') or not base.hostname
+                    or base.username or base.password or base.query or base.fragment
+                    or chr(92) in base_url or any(c.isspace() for c in base_url)):
+                raise ValueError()
+        except ValueError:
+            raise UserError('La URL base de OpenWA no es válida.') from None
 
         try:
-            payload = response.json()
-        except ValueError as error:
-            _logger.exception('[WA-GRUPOS] Respuesta JSON no válida')
-            raise UserError('El gateway devolvió una respuesta JSON no válida.') from error
+            session_id = str(UUID(session_id))
+        except (ValueError, AttributeError):
+            raise UserError('Configure el UUID completo de la sesión OpenWA.') from None
 
-        if not isinstance(payload, dict) or payload.get('success') is not True:
-            error_text = payload.get('error') if isinstance(payload, dict) else None
-            raise UserError('No se pudieron consultar los grupos: %s' % (error_text or 'respuesta no exitosa'))
+        api_key_header = param('api_key_header', 'X-API-Key')
+        group_suffix = param('group_suffix', '@g.us')
+        if not re.fullmatch(r'[A-Za-z0-9-]+', api_key_header):
+            raise UserError('La cabecera de autenticación de OpenWA no es válida.')
+        if not re.fullmatch(r'@[A-Za-z0-9.-]+', group_suffix):
+            raise UserError('El sufijo de grupos de WhatsApp no es válido.')
 
-        raw_groups = payload.get('data')
-        if not isinstance(raw_groups, list):
-            raise UserError('El gateway devolvió una estructura de grupos inesperada.')
+        try:
+            timeout = float(param('timeout', '30'))
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise UserError('sat.openwa_timeout debe ser mayor que cero.') from None
+
+        verify_ssl = as_bool(param('verify_ssl', 'True'))
+        try:
+            path = param('endpoint_groups', '/api/sessions/{session_id}/groups').format(
+                session_id=quote(session_id, safe='')
+            )
+            parsed = urlsplit(path)
+            if (not path.startswith('/') or path.startswith('//')
+                    or parsed.scheme or parsed.netloc or parsed.fragment
+                    or chr(92) in path or any(c.isspace() for c in path)):
+                raise ValueError()
+        except (ValueError, KeyError, IndexError, AttributeError):
+            raise UserError('sat.openwa_endpoint_groups debe ser una ruta válida de OpenWA.') from None
 
         choices_by_id = {}
-        for group in raw_groups:
-            if not isinstance(group, dict):
-                continue
-            jid = str(group.get('id') or '').strip()
-            if not jid:
-                continue
-            name = str(group.get('name') or group.get('subject') or jid).strip()
-            count = group.get('participants_count', group.get('participants'))
-            if isinstance(count, list):
-                count = len(count)
-            if isinstance(count, int) and not isinstance(count, bool):
-                label = '%s (%s miembros)' % (name, count)
-            else:
-                label = name
-            choices_by_id[jid] = label
+        limit = 1000
+        offset = 0
+        # Tamaño máximo por página y límite de seguridad contra bucles.
+        for _page in range(50):
+            try:
+                response = requests.get(
+                    base_url + path,
+                    headers={api_key_header: api_key},
+                    params={'limit': limit, 'offset': offset},
+                    timeout=timeout,
+                    verify=verify_ssl,
+                    allow_redirects=False,
+                )
+            except requests.exceptions.Timeout:
+                raise UserError('OpenWA no respondió dentro del tiempo configurado.') from None
+            except requests.exceptions.RequestException:
+                raise UserError('No fue posible conectar con OpenWA.') from None
 
-        groups = sorted(choices_by_id.items(), key=lambda item: item[1].casefold())
-        _logger.info(
-            '[WA-GRUPOS] Consulta completada: recibidos=%s válidos=%s; grupos=%s',
-            len(raw_groups), len(groups), [name for _jid, name in groups],
-        )
+            if response.status_code == 401:
+                raise UserError('OpenWA rechazó la API Key (HTTP 401).')
+            if response.status_code == 403:
+                raise UserError('La API Key de OpenWA no permite consultar grupos (HTTP 403).')
+            if response.status_code in (400, 409):
+                raise UserError('Compruebe que la sesión OpenWA está disponible y conectada.')
+            if response.status_code != 200:
+                raise UserError('Error HTTP %s al consultar grupos de OpenWA.' % response.status_code)
+
+            try:
+                raw_groups = response.json()
+            except ValueError:
+                raise UserError('OpenWA devolvió una respuesta JSON no válida.') from None
+            # OpenWA devuelve directamente la lista; no usa el envoltorio success/data.
+            if not isinstance(raw_groups, list):
+                raise UserError('OpenWA devolvió una estructura de grupos inesperada.')
+
+            before = len(choices_by_id)
+            for group in raw_groups:
+                if not isinstance(group, dict):
+                    continue
+                jid = group.get('id')
+                if not isinstance(jid, str) or not re.fullmatch(
+                        r'[0-9]+(?:-[0-9]+)?' + re.escape(group_suffix), jid):
+                    continue
+                name = str(group.get('name') or group.get('subject') or jid).strip() or jid
+                count = group.get('participants_count', group.get('participants'))
+                if isinstance(count, list):
+                    count = len(count)
+                if isinstance(count, int) and not isinstance(count, bool):
+                    label = '%s (%s miembros)' % (name, count)
+                else:
+                    label = name
+                choices_by_id[jid] = label
+
+            if len(raw_groups) < limit:
+                break
+            if len(choices_by_id) == before:
+                raise UserError('OpenWA repitió páginas; no se pudo completar la lista de grupos.')
+            offset += len(raw_groups)
+        else:
+            raise UserError('La lista de grupos supera el límite de seguridad de consulta.')
+
+        groups = sorted(choices_by_id.items(), key=lambda item: (item[1].casefold(), item[0]))
+        _logger.info('[WA-GRUPOS] OpenWA: %s grupos disponibles', len(groups))
         return groups
 
     @api.model

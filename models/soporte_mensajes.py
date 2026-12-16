@@ -14,11 +14,14 @@ from odoo.exceptions import UserError
 
 from pytz import timezone, UTC
 
-import json
-
 import requests
 
 import logging
+import math
+import os
+import re
+from urllib.parse import quote, unquote, urlsplit
+from uuid import UUID, uuid4
 
 _logger = logging.getLogger(__name__)
 
@@ -44,9 +47,11 @@ class SoporteMensajes(models.Model):
 
                 msg_tecnico = self._generar_mensaje_tecnico_consolidado(tickets, tecnico)
 
-                tickets[0].send_whatsapp_message(tickets[0].responsable_mobile_clean, msg_tecnico)
-
-                _logger.info(f" WhatsApp consolidado enviado al técnico {tecnico.name}")
+                resultado = tickets[0].send_whatsapp_message(tickets[0].responsable_mobile_clean, msg_tecnico)
+                if resultado and resultado.get("success"):
+                    _logger.info("WhatsApp consolidado aceptado para el técnico %s", tecnico.name)
+                else:
+                    _logger.warning("No se confirmó WhatsApp consolidado para el técnico %s", tecnico.name)
 
             # Mensaje consolidado para el cliente
 
@@ -56,11 +61,14 @@ class SoporteMensajes(models.Model):
 
                 phone_numbers = tickets[0].cliente_phones_clean.split(',')
 
+                resultados = []
                 for phone_number in phone_numbers:
-
-                    tickets[0].send_whatsapp_message(phone_number, msg_cliente)
-
-                _logger.info(f" WhatsApp consolidado enviado al cliente {cliente.name}")
+                    if phone_number.strip():
+                        resultados.append(tickets[0].send_whatsapp_message(phone_number, msg_cliente))
+                if resultados and all(r and r.get("success") for r in resultados):
+                    _logger.info("WhatsApp consolidado aceptado para el cliente %s", cliente.name)
+                else:
+                    _logger.warning("WhatsApp consolidado no confirmado para todos los destinatarios de %s", cliente.name)
 
         except Exception as e:
 
@@ -176,9 +184,12 @@ class SoporteMensajes(models.Model):
 
             # Enviar al gerente
 
-            tickets_directos[0].send_whatsapp_message('17862826794', mensaje)
+            resultado = tickets_directos[0].send_whatsapp_message(self.env["ir.config_parameter"].sudo().get_param("sat.openwa_manager_phone"), mensaje)
 
-            _logger.info(f" Notificación consolidada de asistencia directa enviada al gerente para {cantidad} tickets")
+            if resultado and resultado.get("success"):
+                _logger.info("Notificación consolidada de asistencia directa aceptada para %s tickets", cantidad)
+            else:
+                _logger.warning("No se confirmó notificación consolidada de asistencia directa para %s tickets", cantidad)
 
         except Exception as e:
 
@@ -211,7 +222,7 @@ class SoporteMensajes(models.Model):
                 )))
                 resultado = ticket.send_whatsapp_message(grupo_id, texto)
                 if not resultado or not resultado.get('success'):
-                    _logger.error('No se pudo notificar al grupo %s: %s', grupo_id, resultado)
+                    _logger.error('No se pudo confirmar notificación al grupo %s', grupo_id)
                     return False
             _logger.info('Notificadas %s visitas al grupo %s', len(visitas), grupo_id)
             return True
@@ -328,6 +339,9 @@ Para finalizar rápidamente un ticket, ingresa a Odoo y usa la opción "Finaliza
                 # Usar el primer ticket para enviar el mensaje
 
                 resultado = ticket.send_whatsapp_message(phone_number, mensaje)
+                if not resultado or not resultado.get("success"):
+                    _logger.warning("No se confirmó la alerta de tickets pendientes para %s", tecnico.name)
+                    return False
 
                 # Registrar la notificación en el log de los tickets
 
@@ -356,200 +370,238 @@ Para finalizar rápidamente un ticket, ingresa a Odoo y usa la opción "Finaliza
             return False
 
     def send_whatsapp_message(self, phone, message, file_url=None):
+        """Envía texto o archivo desde OpenWA conservando el contrato de SAT."""
+        def failure(error, status_code=None, **extra):
+            # No registrar el contenido, las credenciales ni URLs de informes.
+            _logger.warning("OpenWA: %s (HTTP %s)", error, status_code)
+            result = {"success": False, "error": error}
+            if status_code is not None:
+                result["status_code"] = status_code
+            result.update(extra)
+            return result
 
-        """Envía un mensaje de WhatsApp con o sin archivo adjunto usando parámetros del sistema."""
+        def as_bool(value):
+            return str(value).strip().lower() in ("true", "1", "yes", "on", "si", "sí")
 
-        _logger.debug(
+        ICP = self.env["ir.config_parameter"].sudo()
 
-            "Enviando mensaje a %s con contenido: %s y archivo: %s",
+        def param(key, default=""):
+            return str(ICP.get_param("sat.openwa_" + key, default) or "").strip()
 
-            phone,
+        def endpoint(key, default, session_id):
+            # Solo se permiten rutas del servidor configurado, no URLs externas.
+            path = param(key, default).format(session_id=quote(session_id, safe=""))
+            parsed = urlsplit(path)
+            if (not path.startswith("/") or path.startswith("//")
+                    or parsed.scheme or parsed.netloc or parsed.fragment
+                    or "\\" in path or any(c.isspace() for c in path)):
+                raise ValueError("Endpoint OpenWA inválido")
+            return base_url + path
 
-            message,
-
-            file_url,
-
-        )
-
+        operation = "configuración"
+        idempotency_key = None
         try:
+            if not as_bool(param("enabled", "True")):
+                return failure("El envío por OpenWA está deshabilitado")
 
-            ICP = self.env["ir.config_parameter"].sudo()
+            base_url = param("base_url").rstrip("/")
+            api_key = param("api_key")
+            session_id = param("session_id")
+            if (not base_url or not api_key or not session_id
+                    or api_key == "TU_API_KEY_REAL"
+                    or session_id == "TU_SESSION_ID_COMPLETO"
+                    or "TU-DOMINIO-OPENWA" in base_url.upper()):
+                return failure("Configure sat.openwa_base_url, sat.openwa_api_key y sat.openwa_session_id")
 
-            base_url = ICP.get_param("sat.whatsapp_gateway_base_url")
+            base = urlsplit(base_url)
+            if (base.scheme not in ("http", "https") or not base.hostname
+                    or base.username or base.password or base.query or base.fragment
+                    or "\\" in base_url or any(c.isspace() for c in base_url)):
+                return failure("La URL base de OpenWA no es válida")
+            # v0.x del Gateway usa el UUID interno, no el nombre de la sesión.
+            try:
+                session_id = str(UUID(session_id))
+            except (ValueError, AttributeError):
+                return failure("sat.openwa_session_id debe contener el UUID completo de OpenWA")
 
-            api_key = ICP.get_param("sat.whatsapp_gateway_api_key")
+            timeout = float(param("timeout", "30"))
+            if not math.isfinite(timeout) or timeout <= 0:
+                return failure("sat.openwa_timeout debe ser mayor que cero")
+            verify_ssl = as_bool(param("verify_ssl", "True"))
+            if not verify_ssl:
+                _logger.warning("OpenWA: validación TLS deshabilitada por configuración")
+            api_key_header = param("api_key_header", "X-API-Key")
+            if not re.fullmatch(r"[A-Za-z0-9-]+", api_key_header):
+                return failure("Nombre de cabecera API Key inválido")
+            headers = {api_key_header: api_key, "Content-Type": "application/json"}
+            status_codes = {int(v.strip()) for v in
+                            param("success_status_codes", "200,201").split(",") if v.strip()}
+            if not status_codes or any(not 200 <= code < 300 for code in status_codes):
+                return failure("Configure códigos HTTP exitosos válidos (2xx)")
+            message_id_field = param("message_id_field", "messageId")
+            if not message_id_field:
+                return failure("Configure sat.openwa_message_id_field")
 
-            if not base_url:
+            # Conservar los JID de grupos y contactos; no añadir prefijos a
+            # números internacionales que ya incluyen código de país.
+            contact_suffix = param("contact_suffix", "@c.us")
+            group_suffix = param("group_suffix", "@g.us")
+            country_code = param("country_code", "51").lstrip("+")
+            if (not re.fullmatch(r"[1-9][0-9]{0,2}", country_code)
+                    or not re.fullmatch(r"@[A-Za-z0-9.-]+", contact_suffix)
+                    or not re.fullmatch(r"@[A-Za-z0-9.-]+", group_suffix)):
+                return failure("Código de país o sufijos de WhatsApp inválidos")
 
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_base_url"
+            raw_phone = str(phone or "").strip()
+            if not raw_phone or raw_phone.upper() == "NA":
+                return failure("Destinatario WhatsApp vacío o inválido")
+            if "@" in raw_phone:
+                chat_id = raw_phone
+                local, _, suffix = chat_id.rpartition("@")
+                suffix = "@" + suffix
+                if suffix == group_suffix:
+                    valid = bool(re.fullmatch(r"[0-9]+(?:-[0-9]+)?", local))
+                elif suffix in (contact_suffix, "@lid"):
+                    valid = bool(re.fullmatch(r"[0-9]+", local))
+                elif suffix == "@s.whatsapp.net":
+                    valid = bool(re.fullmatch(r"[0-9]+", local))
+                    chat_id = local + contact_suffix
+                else:
+                    valid = False
+                if not valid:
+                    return failure("Identificador de chat de WhatsApp inválido")
+            else:
+                if not re.fullmatch(r"\+?[0-9\s().-]+", raw_phone):
+                    return failure("Número de WhatsApp inválido")
+                number = re.sub(r"[^0-9]", "", raw_phone)
+                international = raw_phone.startswith("+") or number.startswith("00")
+                if number.startswith("00"):
+                    number = number[2:]
+                # Los números peruanos locales de móvil tienen nueve dígitos.
+                if not international and len(number) == 9:
+                    number = country_code + number
+                if not re.fullmatch(r"[1-9][0-9]{6,14}", number):
+                    return failure("Número internacional de WhatsApp inválido")
+                chat_id = number + contact_suffix
 
-                _logger.error(" %s", error_msg)
-
-                return {
-
-                    "error": error_msg,
-
-                    "success": False,
-
-                }
-
-            if not api_key:
-
-                error_msg = "Falta configurar el parámetro sat.whatsapp_gateway_api_key"
-
-                _logger.error(" %s", error_msg)
-
-                return {
-
-                    "error": error_msg,
-
-                    "success": False,
-
-                }
-
-            base_url = base_url.rstrip("/")
+            text = "" if message is None or message is False else str(message)
+            payload = {"chatId": chat_id}
 
             if file_url:
-
-                url = f"{base_url}/api/send-media"
-
-                data = {
-
-                    "to": phone,
-
-                    "caption": message,
-
-                    "url": file_url,
-
+                # El gateway descargará el archivo; debe poder acceder a la URL
+                # sin cookies de Odoo. No exponer tokens ni la URL en los logs.
+                media_url = str(file_url).strip()
+                parsed = urlsplit(media_url)
+                if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                        or parsed.username or parsed.password):
+                    return failure("La URL del archivo adjunto no es válida")
+                filename = unquote(parsed.path.rsplit("/", 1)[-1])
+                filename = re.sub(r"[^\w. -]", "_", filename).strip(" .")
+                ext = os.path.splitext(filename)[1].lower()
+                media_types = {
+                    ".jpg": ("image", "image/jpeg"),
+                    ".jpeg": ("image", "image/jpeg"),
+                    ".png": ("image", "image/png"),
+                    ".webp": ("image", "image/webp"),
+                    ".gif": ("image", "image/gif"),
+                    ".mp4": ("video", "video/mp4"),
+                    ".mov": ("video", "video/quicktime"),
+                    ".mp3": ("audio", "audio/mpeg"),
+                    ".ogg": ("audio", "audio/ogg"),
+                    ".wav": ("audio", "audio/wav"),
+                    ".pdf": ("document", "application/pdf"),
                 }
-
+                kind, mimetype = media_types.get(ext, ("document", None))
+                if kind == "audio" and text:
+                    # OpenWA no admite caption en audio: como documento se
+                    # conserva el texto que los llamantes actuales suministran.
+                    kind = "document"
+                if not ext:
+                    # Los enlaces de informes SAT pueden no acabar en .pdf.
+                    filename = "Informe_Tecnico.pdf"
+                    mimetype = "application/pdf"
+                if len(text) > 1024:
+                    return failure("El texto del archivo excede 1024 caracteres; no se envió")
+                payload.update({"url": media_url, "caption": text,
+                                "filename": (filename or "Archivo")[:255]})
+                if mimetype:
+                    payload["mimetype"] = mimetype
+                url = endpoint("endpoint_" + kind,
+                               "/api/sessions/{session_id}/messages/send-" + kind,
+                               session_id)
             else:
+                if not text.strip():
+                    return failure("El mensaje de WhatsApp está vacío")
+                if len(text) > 4096:
+                    return failure("El mensaje supera 4096 caracteres; no se envió")
+                payload["text"] = text
+                url = endpoint("endpoint_text",
+                               "/api/sessions/{session_id}/messages/send-text", session_id)
 
-                url = f"{base_url}/api/send-message"
+            if as_bool(param("check_session", "True")):
+                operation = "consulta de sesión"
+                session_url = endpoint("endpoint_session",
+                                       "/api/sessions/{session_id}", session_id)
+                response = requests.get(session_url, headers=headers,
+                                        timeout=timeout, verify=verify_ssl,
+                                        allow_redirects=False)
+                if response.status_code != 200:
+                    return failure("No se pudo consultar la sesión OpenWA", response.status_code)
+                session_data = response.json()
+                required = param("required_session_status", "ready")
+                if not isinstance(session_data, dict) or session_data.get("status") != required:
+                    return failure("La sesión OpenWA no está lista para enviar", response.status_code)
 
-                data = {
+            if as_bool(param("idempotency_enabled", "False")):
+                idempotency_header = param("idempotency_header", "Idempotency-Key")
+                if (not re.fullmatch(r"[A-Za-z0-9-]+", idempotency_header)
+                        or idempotency_header.lower() in (api_key_header.lower(), "content-type")):
+                    return failure("Cabecera de idempotencia inválida")
+                # Identifica este intento, no un eventual reenvío independiente.
+                # La futura cola deberá guardar y reutilizar la misma clave.
+                idempotency_key = str(uuid4())
+                headers[idempotency_header] = idempotency_key
 
-                    "to": phone,
+            operation = "envío"
+            response = requests.post(url, headers=headers, json=payload,
+                                     timeout=timeout, verify=verify_ssl,
+                                     allow_redirects=False)
+            if response.status_code not in status_codes:
+                # Una caída durante el envío puede dejar el resultado incierto.
+                uncertain = response.status_code == 409 or response.status_code >= 500
+                return failure("OpenWA rechazó el envío o no confirmó su resultado",
+                               response.status_code, outcome_unknown=uncertain,
+                               idempotency_key=idempotency_key)
 
-                    "message": message,
+            result = response.json()
+            if not isinstance(result, dict) or not result.get(message_id_field):
+                return failure("OpenWA respondió sin identificador de mensaje",
+                               response.status_code, outcome_unknown=True,
+                               idempotency_key=idempotency_key)
 
-                }
-
-            headers = {
-
-                "Content-Type": "application/json",
-
-                "x-api-key": api_key,
-
-            }
-
-            response = requests.post(
-
-                url,
-
-                headers=headers,
-
-                json=data,
-
-                timeout=30,
-
-            )
-
-            _logger.debug("Código de estado: %s", response.status_code)
-
-            _logger.debug("Respuesta de la API: %s", response.text)
-
-            try:
-
-                response_json = response.json()
-
-                _logger.debug("Respuesta JSON: %s", response_json)
-
-                if response.status_code == 200 and response_json.get("success"):
-
-                    _logger.info(
-
-                        " Mensaje enviado exitosamente a %s",
-
-                        phone,
-
-                    )
-
-                    return response_json
-
-                error_msg = response_json.get("error", "Error desconocido")
-
-                _logger.error(" Error en API: %s", error_msg)
-
-                return {
-
-                    "error": error_msg,
-
-                    "success": False,
-
-                    "status_code": response.status_code,
-
-                }
-
-            except json.JSONDecodeError as e:
-
-                error_msg = f"La respuesta no contiene un JSON válido: {str(e)}"
-
-                _logger.error(error_msg)
-
-                _logger.error("Respuesta raw: %s", response.text)
-
-                return {
-
-                    "error": error_msg,
-
-                    "success": False,
-
-                    "status_code": response.status_code,
-
-                }
+            _logger.info("OpenWA: mensaje aceptado por la API (HTTP %s)", response.status_code)
+            # Mantener el contrato success que esperan los métodos de SAT.
+            return dict(result, success=True, status_code=response.status_code,
+                        message_id=result[message_id_field],
+                        idempotency_key=idempotency_key)
 
         except requests.exceptions.Timeout:
+            return failure("Tiempo de espera agotado en " + operation,
+                           outcome_unknown=(operation == "envío"),
+                           idempotency_key=idempotency_key)
+        except requests.exceptions.RequestException:
+            return failure("Error de comunicación con OpenWA durante " + operation,
+                           outcome_unknown=(operation == "envío"),
+                           idempotency_key=idempotency_key)
+        except (ValueError, TypeError, KeyError, IndexError):
+            return failure("Configuración inválida o respuesta inesperada de OpenWA en " + operation,
+                           outcome_unknown=(operation == "envío"),
+                           idempotency_key=idempotency_key)
+        except Exception:
+            return failure("Error inesperado en OpenWA durante " + operation,
+                           outcome_unknown=(operation == "envío"),
+                           idempotency_key=idempotency_key)
 
-            error_msg = f"Timeout al enviar mensaje a {phone}"
-
-            _logger.error(" %s", error_msg)
-
-            return {
-
-                "error": error_msg,
-
-                "success": False,
-
-            }
-
-        except requests.exceptions.RequestException as e:
-
-            error_msg = f"Error de red al enviar mensaje: {str(e)}"
-
-            _logger.error(" %s", error_msg)
-
-            return {
-
-                "error": error_msg,
-
-                "success": False,
-
-            }
-
-        except Exception as e:
-
-            error_msg = f"Error inesperado: {str(e)}"
-
-            _logger.error(" %s", error_msg)
-
-            return {
-
-                "error": error_msg,
-
-                "success": False,
-
-            }
 
     def enviar_mensaje_whatsapp_finalizacion(self):
 
@@ -660,7 +712,7 @@ Para finalizar rápidamente un ticket, ingresa a Odoo y usa la opción "Finaliza
                 '*Asistencia directa:* Sí' if self.asistencia_id == 'si' else '',
             )))
 
-            _logger.debug("Mensaje para técnico generado: %s", msg_tecnico)
+            _logger.debug("Mensaje para técnico generado")
 
         except Exception as e:
 
@@ -680,7 +732,7 @@ Para finalizar rápidamente un ticket, ingresa a Odoo y usa la opción "Finaliza
                 'Por favor, autorice el ingreso de nuestro personal y facilite el espacio para la atención. Gracias.',
             )))
 
-            _logger.debug("Mensaje para cliente generado: %s", msg_cliente)
+            _logger.debug("Mensaje para cliente generado")
 
         except Exception as e:
 
@@ -735,7 +787,7 @@ Para finalizar rápidamente un ticket, ingresa a Odoo y usa la opción "Finaliza
 
                 _logger.info("Enviando notificación de visita directa al gerente")
 
-                self.send_whatsapp_message('17862826794', msg_gerente)
+                self.send_whatsapp_message(self.env["ir.config_parameter"].sudo().get_param("sat.openwa_manager_phone"), msg_gerente)
 
             except Exception as e:
 
