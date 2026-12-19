@@ -2198,6 +2198,9 @@
       <field name="toner_fuente_informacion">fabricante</field>
       <field name="toner_fecha_verificacion">2026-08-04</field>
     </record>
+    <!-- Conservar el modelo existente DX 8705 durante la actualizacion. -->
+    <!-- Pendiente: restaurar la definicion completa para instalaciones nuevas. -->
+    <record id="modelo_canon_ir_adv_dx_8705" model="modelo.maquina" forcecreate="0"/>
     <record id="modelo_canon_ir_adv_dx_8795" model="modelo.maquina">
       <field name="marca_id" ref="sat.marca_canon"/>
       <field name="tipo_maquina_id" ref="sat.tipo_maquina_fotocopiadora"/>
