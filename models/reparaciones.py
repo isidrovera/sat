@@ -187,6 +187,15 @@ class Reparaciones(models.Model):
     def create(self, vals_list):
         """ Crea una secuencia para el modelo de reparaciones y gestiona la creación de carpetas en pCloud """
 
+        # Resolver también la máquina cuando llega como valor por defecto
+        # del contexto y no está incluida explícitamente en vals.
+        vals_list = [dict(vals) for vals in vals_list]
+        if any('maquina_id' not in vals for vals in vals_list):
+            maquina_default = self.default_get(['maquina_id']).get('maquina_id')
+            for vals in vals_list:
+                if 'maquina_id' not in vals and maquina_default:
+                    vals['maquina_id'] = maquina_default
+
         # ========================================
         # VALIDACIÓN PREVIA: DISPONIBILIDAD DEL TÉCNICO
         # ========================================
@@ -247,17 +256,35 @@ class Reparaciones(models.Model):
                 vals['name'] = self.env['ir.sequence'].sudo().next_by_code('reparaciones.reparaciones') or '/'
                 _logger.info("Número secuencial asignado al campo 'name': %s", vals['name'])
 
-            # Copiar automáticamente el contómetro inicial de la máquina
-            if 'contometro_inicial' not in vals:
-                if 'contometrok_id' in vals:
-                    vals['contometro_inicial'] = vals['contometrok_id']
-                elif vals.get('maquina_id'):
-                    maquina = self.env['sat.sat'].browse(
-                        vals['maquina_id']
-                    ).exists()
+            # Copiar el contómetro inicial incluso cuando el formulario
+            # envía el campo con False, None o una cadena vacía.
+            maquina = self.env['sat.sat'].browse(
+                vals.get('maquina_id') or []
+            ).exists()
 
-                    if maquina:
-                        vals['contometro_inicial'] = maquina.contometro
+            if not maquina:
+                raise ValidationError(_(
+                    "Debe seleccionar una máquina válida para crear la reparación."
+                ))
+
+            # contometrok_id es un related editable: no enviar un valor
+            # vacío que pueda borrar el contómetro real de la máquina.
+            if 'contometrok_id' in vals and not self._normalizar_contometro(
+                vals['contometrok_id']
+            ):
+                vals.pop('contometrok_id')
+
+            if not self._normalizar_contometro(vals.get('contometro_inicial')):
+                if self._normalizar_contometro(vals.get('contometrok_id')):
+                    vals['contometro_inicial'] = vals['contometrok_id']
+                else:
+                    vals['contometro_inicial'] = maquina.contometro
+
+            if not self._normalizar_contometro(vals.get('contometro_inicial')):
+                raise ValidationError(_(
+                    "La máquina con serie %s no tiene un contómetro válido. "
+                    "Registre el contómetro antes de crear la reparación."
+                ) % (maquina.serie_id or ''))
 
             _logger.info(
                 "Contómetro inicial asignado: %s",
