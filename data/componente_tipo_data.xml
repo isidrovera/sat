@@ -228,26 +228,7 @@
   </record>
 
   <!-- PLOTTERS  -->
-    <!-- Cartuchos / depósitos de tinta -->
-  <record id="comp_tipo_plot_ink" model="componente.tipo">
-    <field name="name">Tinta / Cartucho de tinta (plotter)</field>
-    <field name="code">PLOT_INK</field>
-    <field name="is_color_sensitive">1</field>
-  </record>
-
-  <!-- Sistema de suministro de tinta -->
-  <record id="comp_tipo_plot_ink_system" model="componente.tipo">
-    <field name="name">Sistema de suministro de tinta (plotter)</field>
-    <field name="code">PLOT_INK_SYSTEM</field>
-    <field name="is_color_sensitive">1</field>
-  </record>
-
-  <!-- Cartucho de mantenimiento / depósito residual -->
-  <record id="comp_tipo_plot_maintenance" model="componente.tipo">
-    <field name="name">Cartucho de mantenimiento / Tinta residual</field>
-    <field name="code">PLOT_MAINTENANCE</field>
-    <field name="is_color_sensitive">0</field>
-  </record>
+  
 
   <!-- Cabezal de impresión (por color) -->
   <record id="comp_tipo_plot_head" model="componente.tipo">
