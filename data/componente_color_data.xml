@@ -1,25 +1,120 @@
 <?xml version='1.0' encoding='utf-8'?>
 <odoo>
-  <data>
-    <record id="color_k" model="componente.color">
-      <field name="name">Negro</field>
-      <field name="key">k</field>
-      <field name="sequence">1</field>
-    </record>
-    <record id="color_c" model="componente.color">
-      <field name="name">Cian</field>
-      <field name="key">c</field>
-      <field name="sequence">2</field>
-    </record>
-    <record id="color_m" model="componente.color">
-      <field name="name">Magenta</field>
-      <field name="key">m</field>
-      <field name="sequence">3</field>
-    </record>
-    <record id="color_y" model="componente.color">
-      <field name="name">Amarillo</field>
-      <field name="key">y</field>
-      <field name="sequence">4</field>
-    </record>
-  </data>
+    <data>
+
+        <!-- COLORES ESTÁNDAR CMYK -->
+
+        <record id="color_k" model="componente.color">
+            <field name="name">Negro</field>
+            <field name="key">k</field>
+            <field name="sequence">1</field>
+        </record>
+
+        <record id="color_c" model="componente.color">
+            <field name="name">Cian</field>
+            <field name="key">c</field>
+            <field name="sequence">2</field>
+        </record>
+
+        <record id="color_m" model="componente.color">
+            <field name="name">Magenta</field>
+            <field name="key">m</field>
+            <field name="sequence">3</field>
+        </record>
+
+        <record id="color_y" model="componente.color">
+            <field name="name">Amarillo</field>
+            <field name="key">y</field>
+            <field name="sequence">4</field>
+        </record>
+
+        <!-- COLORES ADICIONALES PARA PLOTTERS -->
+
+        <record id="color_mk" model="componente.color">
+            <field name="name">Negro mate</field>
+            <field name="key">mk</field>
+            <field name="sequence">5</field>
+        </record>
+
+        <record id="color_pk" model="componente.color">
+            <field name="name">Negro fotográfico</field>
+            <field name="key">pk</field>
+            <field name="sequence">6</field>
+        </record>
+
+        <record id="color_lc" model="componente.color">
+            <field name="name">Cian claro</field>
+            <field name="key">lc</field>
+            <field name="sequence">7</field>
+        </record>
+
+        <record id="color_lm" model="componente.color">
+            <field name="name">Magenta claro</field>
+            <field name="key">lm</field>
+            <field name="sequence">8</field>
+        </record>
+
+        <record id="color_gy" model="componente.color">
+            <field name="name">Gris</field>
+            <field name="key">gy</field>
+            <field name="sequence">9</field>
+        </record>
+
+        <record id="color_lgy" model="componente.color">
+            <field name="name">Gris claro</field>
+            <field name="key">lgy</field>
+            <field name="sequence">10</field>
+        </record>
+
+        <record id="color_dgy" model="componente.color">
+            <field name="name">Gris oscuro</field>
+            <field name="key">dgy</field>
+            <field name="sequence">11</field>
+        </record>
+
+        <record id="color_r" model="componente.color">
+            <field name="name">Rojo</field>
+            <field name="key">r</field>
+            <field name="sequence">12</field>
+        </record>
+
+        <record id="color_g" model="componente.color">
+            <field name="name">Verde</field>
+            <field name="key">g</field>
+            <field name="sequence">13</field>
+        </record>
+
+        <record id="color_b" model="componente.color">
+            <field name="name">Azul</field>
+            <field name="key">b</field>
+            <field name="sequence">14</field>
+        </record>
+
+        <record id="color_o" model="componente.color">
+            <field name="name">Naranja</field>
+            <field name="key">o</field>
+            <field name="sequence">15</field>
+        </record>
+
+        <record id="color_v" model="componente.color">
+            <field name="name">Violeta</field>
+            <field name="key">v</field>
+            <field name="sequence">16</field>
+        </record>
+
+        <record id="color_w" model="componente.color">
+            <field name="name">Blanco</field>
+            <field name="key">w</field>
+            <field name="sequence">17</field>
+        </record>
+
+        <!-- RECUBRIMIENTO ESPECIAL -->
+
+        <record id="color_co" model="componente.color">
+            <field name="name">Chroma Optimizer</field>
+            <field name="key">co</field>
+            <field name="sequence">18</field>
+        </record>
+
+    </data>
 </odoo>
