@@ -1,3 +1,4 @@
+
 # -*- coding: utf-8 -*-
 
 import logging
@@ -28,9 +29,9 @@ class SatImportLine(models.Model):
     modelo_id = fields.Many2one(
         "modelo.maquina",
         string="Modelo",
-        required=False,
+        required=True,
         index=True,
-        ondelete="set null",
+        ondelete="restrict",
     )
 
     serie_id = fields.Char(
@@ -203,19 +204,6 @@ class SatImportLine(models.Model):
 
         for line in lines:
             if line.state in ("done", "cancel"):
-                continue
-
-            # Validar que exista un modelo de máquina.
-            if not line.modelo_id:
-                line.write(
-                    {
-                        "state": "error",
-                        "error_msg": _(
-                            "Debe seleccionar un modelo de máquina."
-                        ),
-                    }
-                )
-                errors += 1
                 continue
 
             if not (
