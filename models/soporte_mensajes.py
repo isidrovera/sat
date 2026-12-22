@@ -18,6 +18,8 @@ import requests
 
 import logging
 import math
+import base64
+import binascii
 import os
 import re
 from urllib.parse import quote, unquote, urlsplit
@@ -369,7 +371,11 @@ Para finalizar rápidamente un ticket, ingresa a Odoo y usa la opción "Finaliza
 
             return False
 
-    def send_whatsapp_message(self, phone, message, file_url=None):
+    def send_whatsapp_message(
+        self, phone, message, file_url=None, *,
+        media_base64=None, media_mimetype=None,
+        media_filename=None, request_key=None,
+    ):
         """Envía texto o archivo desde OpenWA conservando el contrato de SAT."""
         def failure(error, status_code=None, **extra):
             # No registrar el contenido, las credenciales ni URLs de informes.
@@ -487,7 +493,51 @@ Para finalizar rápidamente un ticket, ingresa a Odoo y usa la opción "Finaliza
             text = "" if message is None or message is False else str(message)
             payload = {"chatId": chat_id}
 
-            if file_url:
+            if file_url and media_base64 is not None:
+                return failure("Seleccione una sola fuente de archivo: URL o Base64")
+
+            if media_base64 is not None:
+                # Adjuntos privados de Odoo: no es necesario publicarlos.
+                if isinstance(media_base64, bytes):
+                    media_base64 = media_base64.decode("ascii")
+                if not isinstance(media_base64, str) or not media_base64:
+                    return failure("El adjunto Base64 está vacío o no es válido")
+                try:
+                    if not base64.b64decode(media_base64, validate=True):
+                        return failure("El adjunto Base64 está vacío")
+                except (ValueError, binascii.Error):
+                    return failure("El adjunto Base64 no es válido")
+
+                mimetype = str(media_mimetype or "").split(";", 1)[0].strip().lower()
+                if not re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", mimetype):
+                    return failure("Debe indicar un tipo MIME válido para el adjunto")
+
+                filename = str(media_filename or "archivo").replace("\\", "/").rsplit("/", 1)[-1]
+                filename = re.sub(r"[^\w. -]", "_", filename).strip(" .") or "archivo"
+                if mimetype.startswith("image/"):
+                    kind = "image"
+                elif mimetype.startswith("video/"):
+                    kind = "video"
+                elif mimetype.startswith("audio/") and not text:
+                    kind = "audio"
+                else:
+                    kind = "document"
+
+                if len(text) > 1024:
+                    return failure("El texto del archivo excede 1024 caracteres; no se envió")
+
+                payload.update({
+                    "base64": media_base64,
+                    "mimetype": mimetype,
+                    "filename": filename[:255],
+                })
+                if kind != "audio":
+                    payload["caption"] = text
+                url = endpoint("endpoint_" + kind,
+                               "/api/sessions/{session_id}/messages/send-" + kind,
+                               session_id)
+
+            elif file_url:
                 # El gateway descargará el archivo; debe poder acceder a la URL
                 # sin cookies de Odoo. No exponer tokens ni la URL en los logs.
                 media_url = str(file_url).strip()
@@ -538,6 +588,12 @@ Para finalizar rápidamente un ticket, ingresa a Odoo y usa la opción "Finaliza
                 url = endpoint("endpoint_text",
                                "/api/sessions/{session_id}/messages/send-text", session_id)
 
+            send_timeout = timeout
+            if file_url or media_base64 is not None:
+                send_timeout = float(param("media_timeout", str(timeout)))
+                if not math.isfinite(send_timeout) or send_timeout <= 0:
+                    return failure("sat.openwa_media_timeout debe ser mayor que cero")
+
             if as_bool(param("check_session", "True")):
                 operation = "consulta de sesión"
                 session_url = endpoint("endpoint_session",
@@ -557,14 +613,16 @@ Para finalizar rápidamente un ticket, ingresa a Odoo y usa la opción "Finaliza
                 if (not re.fullmatch(r"[A-Za-z0-9-]+", idempotency_header)
                         or idempotency_header.lower() in (api_key_header.lower(), "content-type")):
                     return failure("Cabecera de idempotencia inválida")
-                # Identifica este intento, no un eventual reenvío independiente.
-                # La futura cola deberá guardar y reutilizar la misma clave.
-                idempotency_key = str(uuid4())
+                # Reutilizar la clave persistida por sat.notificacion.log.
+                # Los llamantes antiguos pueden omitirla y conservan su comportamiento.
+                idempotency_key = str(request_key or uuid4())
+                if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", idempotency_key):
+                    return failure("Clave de idempotencia inválida")
                 headers[idempotency_header] = idempotency_key
 
             operation = "envío"
             response = requests.post(url, headers=headers, json=payload,
-                                     timeout=timeout, verify=verify_ssl,
+                                     timeout=send_timeout, verify=verify_ssl,
                                      allow_redirects=False)
             if response.status_code not in status_codes:
                 # Una caída durante el envío puede dejar el resultado incierto.
