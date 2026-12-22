@@ -16,61 +16,85 @@ class ReparacionesNotificaciones(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list):
-        records = super().create(vals_list)
+        # El estado es related editable de maquina_id.estado_ventas_id.
+        # Evitar que el write inverso de la máquina notifique antes de terminar
+        # de crear la reparación. El create se encarga al final.
+        records = super(
+            ReparacionesNotificaciones,
+            self.with_context(sat_revision_notif_desde_reparacion=True),
+        ).create(vals_list)
+        records = records.with_context(self.env.context)
 
         for record in records:
-            try:
-                if record.estado_id == 'en_revision':
-                    record._sat_notificar_revision_iniciada()
-            except Exception as e:
-                _logger.exception(
-                    "[SAT NOTIF REVISION_INICIADA] Error notificando desde create reparación ID %s: %s",
-                    record.id,
-                    e,
-                )
+            estado = record.maquina_id.estado_ventas_id if record.maquina_id else record.estado_id
+            _logger.info(
+                "[SAT NOTIF REVISION_INICIADA] CREATE reparación=%s máquina=%s estado=%s",
+                record.id, record.maquina_id.id, estado,
+            )
+            if estado == 'en_revision':
+                record._sat_intentar_notificar_revision_iniciada('create')
 
         return records
 
     # ==========================================================
     # WRITE
     # ==========================================================
-
     def write(self, vals):
         vals = dict(vals or {})
+        if vals.get('estado_id') != 'en_revision':
+            return super().write(vals)
 
-        debe_evaluar_revision = vals.get('estado_id') == 'en_revision'
+        estados_anteriores = {
+            record.id: (
+                record.maquina_id.estado_ventas_id
+                if record.maquina_id else record.estado_id
+            )
+            for record in self
+        }
+        result = super(
+            ReparacionesNotificaciones,
+            self.with_context(sat_revision_notif_desde_reparacion=True),
+        ).write(vals)
 
-        estados_anteriores = {}
-        if debe_evaluar_revision:
-            for record in self:
-                estados_anteriores[record.id] = record.estado_id
-
-        result = super().write(vals)
-
-        if debe_evaluar_revision:
-            for record in self:
-                estado_anterior = estados_anteriores.get(record.id)
-
-                if estado_anterior != 'en_revision' and record.estado_id == 'en_revision':
-                    try:
-                        record._sat_notificar_revision_iniciada()
-                    except Exception as e:
-                        _logger.exception(
-                            "[SAT NOTIF REVISION_INICIADA] Error notificando reparación ID %s: %s",
-                            record.id,
-                            e,
-                        )
-                        try:
-                            record.message_post(
-                                body=_(
-                                    "⚠️ Error generando notificación de revisión iniciada:<br/>%s"
-                                ) % str(e),
-                                subtype_xmlid='mail.mt_note',
-                            )
-                        except Exception:
-                            pass
+        for record in self:
+            estado = record.maquina_id.estado_ventas_id if record.maquina_id else record.estado_id
+            if estados_anteriores.get(record.id) != 'en_revision' and estado == 'en_revision':
+                record._sat_intentar_notificar_revision_iniciada('write reparación')
 
         return result
+
+    def _sat_intentar_notificar_revision_iniciada(self, origen):
+        """Ejecutar el evento sin impedir el guardado por un fallo del aviso."""
+        self.ensure_one()
+        _logger.info(
+            "[SAT NOTIF REVISION_INICIADA] Ejecutando reparación=%s origen=%s",
+            self.id, origen,
+        )
+        try:
+            with self.env.cr.savepoint():
+                logs = self._sat_notificar_revision_iniciada()
+            _logger.info(
+                "[SAT NOTIF REVISION_INICIADA] Reparación=%s logs=%s estados=%s",
+                self.id, logs.ids, logs.mapped('state'),
+            )
+            return logs
+        except Exception:
+            _logger.exception(
+                "[SAT NOTIF REVISION_INICIADA] Falló reparación=%s origen=%s",
+                self.id, origen,
+            )
+            try:
+                with self.env.cr.savepoint():
+                    self.message_post(
+                        body=_("No se pudo generar la notificación de revisión iniciada. "
+                               "Consulte el log del servidor."),
+                        subtype_xmlid='mail.mt_note',
+                    )
+            except Exception:
+                _logger.exception(
+                    "[SAT NOTIF REVISION_INICIADA] No se pudo registrar aviso en chatter"
+                )
+            return self.env['sat.notificacion.log'].sudo().browse()
 
     # ==========================================================
     # HELPERS GENERALES
@@ -88,47 +112,59 @@ class ReparacionesNotificaciones(models.Model):
 
     def _sat_get_asesora_user_revision(self):
         self.ensure_one()
+        cliente = self._sat_get_cliente_revision()
+        asesora = getattr(cliente, 'asesora_id', False) if cliente else False
+        if not asesora:
+            return False
 
-        try:
-            if self.maquina_id and self.maquina_id.cliente_id and self.maquina_id.cliente_id.asesora_id:
-                return self.maquina_id.cliente_id.asesora_id
-        except Exception:
-            pass
+        if asesora._name == 'res.users':
+            return asesora.exists() or False
 
-        try:
-            if self.cliente_id and self.cliente_id.asesora_id:
-                return self.cliente_id.asesora_id
-        except Exception:
-            pass
+        # Según la configuración del cliente, asesora_id puede ser res.partner.
+        if asesora._name == 'res.partner':
+            partner = asesora
+        else:
+            partner = getattr(asesora, 'partner_id', False)
 
-        return False
+        if not partner:
+            return False
+
+        user = self.env['res.users'].sudo().search([
+            ('partner_id', '=', partner.id),
+        ], limit=1)
+        if not user:
+            _logger.warning(
+                "[SAT NOTIF REVISION_INICIADA] Asesora contacto=%s sin usuario asociado",
+                partner.id,
+            )
+        return user or False
 
     def _sat_get_asesora_phone_revision(self):
         self.ensure_one()
+        asesora = self._sat_get_asesora_user_revision()
+        if not asesora:
+            return ''
 
-        phone = ''
+        # Mantener la normalización existente si está disponible.
+        phone = getattr(self, 'asesora_mobile_clean', False)
+        if not phone and self.maquina_id:
+            phone = getattr(self.maquina_id, 'asesora_mobile_clean', False)
 
-        if getattr(self, 'asesora_mobile_clean', False):
-            phone = self.asesora_mobile_clean
-
-        if not phone and self.maquina_id and getattr(self.maquina_id, 'asesora_mobile_clean', False):
-            phone = self.maquina_id.asesora_mobile_clean
-
-        if not phone:
-            asesora = self._sat_get_asesora_user_revision()
-            if asesora and asesora.partner_id:
-                phone = asesora.partner_id.mobile or asesora.partner_id.phone or ''
+        if not phone and asesora.partner_id:
+            partner = asesora.partner_id
+            # En algunas versiones mobile no existe. No acceder directamente.
+            phone = getattr(partner, 'mobile', False) or getattr(partner, 'phone', False)
 
         return phone or ''
 
     def _sat_get_cliente_revision(self):
         self.ensure_one()
 
-        if self.cliente_id:
-            return self.cliente_id
-
         if self.maquina_id and self.maquina_id.cliente_id:
             return self.maquina_id.cliente_id
+
+        if self.cliente_id:
+            return self.cliente_id
 
         return False
 
@@ -187,6 +223,20 @@ El equipo ya fue tomado por taller y se encuentra en revisión.
     # NOTIFICACIÓN: REVISIÓN INICIADA
     # ==========================================================
 
+    def _sat_get_or_create_log_revision(self, Log, **vals):
+        # Una revisión se notifica una sola vez por destinatario. Si ya existe
+        # un log pendiente o con error, su reintento corresponde al cron.
+        key = vals.get('unique_key')
+        existing = Log.search([('unique_key', '=', key)], limit=1) if key else Log.browse()
+        if existing:
+            _logger.info(
+                "[SAT NOTIF REVISION_INICIADA] Notificación existente=%s estado=%s; no reenviar",
+                existing.id, existing.state,
+            )
+            return existing
+        # La restricción UNIQUE del log protege también frente a concurrencia.
+        return Log.create_notification(**vals)
+
     def _sat_notificar_revision_iniciada(self):
         """
         Crea logs de notificación cuando la reparación entra en revisión.
@@ -215,6 +265,7 @@ El equipo ya fue tomado por taller y se encuentra en revisión.
         # VALIDACIONES OBLIGATORIAS
         # ------------------------------------------------------
         if not cliente:
+            _logger.info("[SAT NOTIF REVISION_INICIADA] Omitida reparación=%s: sin cliente", self.id)
             self.message_post(
                 body=_(
                     "ℹ️ No se generó notificación de <b>Revisión iniciada</b> "
@@ -225,6 +276,7 @@ El equipo ya fue tomado por taller y se encuentra en revisión.
             return created_logs
 
         if not asesora_user:
+            _logger.info("[SAT NOTIF REVISION_INICIADA] Omitida reparación=%s: sin asesora vinculada a usuario", self.id)
             self.message_post(
                 body=_(
                     "ℹ️ No se generó notificación de <b>Revisión iniciada</b> "
@@ -235,6 +287,7 @@ El equipo ya fue tomado por taller y se encuentra en revisión.
             return created_logs
 
         if not asesora_phone:
+            _logger.info("[SAT NOTIF REVISION_INICIADA] Omitida reparación=%s: sin teléfono de asesora", self.id)
             self.message_post(
                 body=_(
                     "ℹ️ No se generó notificación de <b>Revisión iniciada</b> "
@@ -254,7 +307,8 @@ El equipo ya fue tomado por taller y se encuentra en revisión.
             asesora_phone,
         )
 
-        log = Log.create_notification(
+        log = self._sat_get_or_create_log_revision(
+            Log,
             event_type='revision_iniciada',
             phone=asesora_phone,
             message=msg,
@@ -285,7 +339,8 @@ El equipo ya fue tomado por taller y se encuentra en revisión.
                 copia_phone,
             )
 
-            log = Log.create_notification(
+            log = self._sat_get_or_create_log_revision(
+                Log,
                 event_type='copia_comercial',
                 phone=copia_phone,
                 message=msg,
@@ -311,7 +366,7 @@ El equipo ya fue tomado por taller y se encuentra en revisión.
         # ------------------------------------------------------
         try:
             body = _(
-                "📲 <b>Notificaciones de revisión iniciada generadas</b><br/>"
+                "📲 <b>Notificaciones de revisión iniciada registradas</b><br/>"
                 "<b>Reparación:</b> %(rep)s<br/>"
                 "<b>Cliente:</b> %(cliente)s<br/>"
                 "<b>Modelo:</b> %(modelo)s<br/>"
@@ -320,7 +375,7 @@ El equipo ya fue tomado por taller y se encuentra en revisión.
                 "<b>Asesora:</b> %(asesora_name)s<br/>"
                 "<b>Celular asesora:</b> %(asesora_phone)s<br/>"
                 "<b>Copia comercial:</b> %(copia)s<br/>"
-                "<b>Registros creados:</b> %(count)s"
+                "<b>Registros asociados:</b> %(count)s"
             ) % {
                 'rep': self.name or '',
                 'cliente': cliente.name if cliente else '',
@@ -333,7 +388,8 @@ El equipo ya fue tomado por taller y se encuentra en revisión.
                 'count': len(created_logs),
             }
 
-            self.message_post(body=body, subtype_xmlid='mail.mt_note')
+            with self.env.cr.savepoint():
+                self.message_post(body=body, subtype_xmlid='mail.mt_note')
 
         except Exception as e:
             _logger.warning(

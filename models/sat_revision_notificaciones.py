@@ -14,52 +14,74 @@ class SatRevisionNotificaciones(models.Model):
     _inherit = 'sat.sat'
 
     # ==========================================================
-    # WRITE: detectar cambio a PARA REVISIÓN
+    # WRITE: detectar cambios a PARA REVISIÓN o EN REVISIÓN
     # ==========================================================
 
     def write(self, vals):
         vals = dict(vals or {})
-
         estado_nuevo = vals.get('estado_ventas_id')
-        debe_evaluar_para_revision = estado_nuevo == 'para_revision'
+        evaluar_cola = estado_nuevo == 'para_revision'
+        evaluar_inicio = (
+            estado_nuevo == 'en_revision'
+            and not self.env.context.get('sat_revision_notif_desde_reparacion')
+        )
+        estados_anteriores = (
+            {record.id: record.estado_ventas_id for record in self}
+            if evaluar_cola or evaluar_inicio else {}
+        )
 
-        estados_anteriores = {}
-        if debe_evaluar_para_revision:
-            for record in self:
-                estados_anteriores[record.id] = record.estado_ventas_id
-
-            # Si alguien cambia manualmente el estado desde statusbar/lista
-            # y no viene fecha_para_revision, colocamos fecha actual.
-            if not vals.get('fecha_para_revision'):
-                vals['fecha_para_revision'] = fields.Datetime.now()
+        if evaluar_cola and not vals.get('fecha_para_revision'):
+            vals['fecha_para_revision'] = fields.Datetime.now()
 
         result = super().write(vals)
 
-        if debe_evaluar_para_revision:
+        if evaluar_cola:
             for record in self:
-                estado_anterior = estados_anteriores.get(record.id)
-
-                # Solo notificar si realmente entró a para_revision.
-                if estado_anterior != 'para_revision' and record.estado_ventas_id == 'para_revision':
+                if estados_anteriores.get(record.id) != 'para_revision' and record.estado_ventas_id == 'para_revision':
                     try:
                         with record.env.cr.savepoint():
                             record._sat_notificar_para_revision()
                     except Exception as e:
                         _logger.exception(
                             "[SAT NOTIF PARA_REVISION] Error notificando máquina ID %s: %s",
-                            record.id,
-                            e,
+                            record.id, e,
                         )
                         try:
                             with record.env.cr.savepoint():
                                 record.message_post(
-                                    body=_(
-                                        "Error generando notificación de máquina para revisión:<br/>%s"
-                                    ) % str(e),
+                                    body=_("Error generando notificación de máquina para revisión. "
+                                           "Consulte el log del servidor."),
                                     subtype_xmlid='mail.mt_note',
                                 )
                         except Exception:
                             pass
+
+        if evaluar_inicio:
+            for record in self:
+                if estados_anteriores.get(record.id) == 'en_revision' or record.estado_ventas_id != 'en_revision':
+                    continue
+
+                try:
+                    with record.env.cr.savepoint():
+                        # La reparación tiene una restricción de serie única.
+                        # Buscar por máquina; si aún no existe, create() notificará.
+                        reparacion = record.env['reparaciones.reparaciones'].sudo().search([
+                            ('maquina_id', '=', record.id),
+                        ], order='id desc', limit=1)
+
+                    if reparacion:
+                        reparacion._sat_intentar_notificar_revision_iniciada('write máquina')
+                    else:
+                        _logger.info(
+                            "[SAT NOTIF REVISION_INICIADA] Máquina=%s sin reparación; "
+                            "se evaluará al crear la reparación",
+                            record.id,
+                        )
+                except Exception:
+                    _logger.exception(
+                        "[SAT NOTIF REVISION_INICIADA] Error procesando máquina=%s",
+                        record.id,
+                    )
 
         return result
 
@@ -163,7 +185,7 @@ class SatRevisionNotificaciones(models.Model):
         if not phone:
             asesora = self._sat_get_asesora_user()
             if asesora and asesora.partner_id:
-                phone = asesora.partner_id.mobile or asesora.partner_id.phone or ''
+                phone = getattr(asesora.partner_id, 'mobile', False) or getattr(asesora.partner_id, 'phone', False) or ''
 
         return phone or ''
 
