@@ -502,12 +502,42 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                     ('chat_id', '=', chat.id), ('direction', '=', 'in'), ('id', '<', event.id),
                     ('identity_status', '=', 'registration_reply'), ('status', '=', 'sent'),
                 ], order='id desc', limit=1)
-                if previous and previous.write_date and previous.write_date >= fields.Datetime.now() - timedelta(minutes=15):
-                    return self._registration_reply(event,
-                        'Para continuar con tu registro, necesito tu *DNI de 8 dígitos*. '
-                        '¿Podrías enviármelo, por favor?\n\n'
-                        'Si no tienes DNI peruano, indícame que no tienes DNI y podemos registrarte con tus nombres y apellidos.')
-                return prompt('ask_dni', ask_dni, session)
+                reminder_dni = (
+                    'Para continuar con tu registro, necesito tu *DNI de 8 dígitos*. '
+                    '¿Podrías enviármelo, por favor?\n\n'
+                    'Si no tienes DNI peruano, indícame que no tienes DNI y podemos registrarte con tus nombres y apellidos.'
+                )
+                welcome_dni = self._render_template(
+                    'ask_dni', partner=partner, session=session, fallback=ask_dni)
+                now = fields.Datetime.now()
+
+                # Evitar repetir únicamente las solicitudes de DNI cuando
+                # llegan varios mensajes no válidos en una misma ráfaga.
+                # Usar la fecha de recepción, no la de procesamiento:
+                # los mensajes pueden haber permanecido en la cola FIFO.
+                received_at = event.create_date or now
+                dni_prompts = {
+                    value.strip()[:12000] for value in (welcome_dni, reminder_dni)
+                    if isinstance(value, str) and value.strip()
+                }
+                if (previous and previous.write_date
+                        and (previous.response or '').strip() in dni_prompts
+                        and received_at <= previous.write_date + timedelta(seconds=30)):
+                    # No generar una reserva ni un envío. Mantener el mismo
+                    # criterio de privacidad que _registration_reply().
+                    event.write({
+                        'status': 'ignored',
+                        'identity_status': 'registration_suppressed',
+                        'message': '[Mensaje de registro recibido]',
+                    })
+                    _logger.info(
+                        '[SAT-OPENWA-REG] Solicitud DNI repetida omitida event=%s previous=%s',
+                        event.id, previous.id)
+                    return {'ok': True, 'route': 'stop', 'code': 'registration_dni_throttled'}
+
+                if previous and previous.write_date and previous.write_date >= now - timedelta(minutes=15):
+                    return self._registration_reply(event, reminder_dni)
+                return self._registration_reply(event, welcome_dni)
             matches = self._registration_document_matches(text)
             if (partner and partner.vat and self._only_digits(partner.vat) != text) or any(
                     not partner or rec.id != partner.id for rec in matches):
