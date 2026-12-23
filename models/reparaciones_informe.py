@@ -1522,7 +1522,7 @@ class ReparacionesInforme(models.Model):
 
         wizard = self.env['reparacion.add.subparts.wizard'].create({'reparacion_id': self.id})
 
-        modelo_maquina = self.maquina_id
+        modelo_maquina = self.maquina_id.name
         if not modelo_maquina:
             _logger.error("[_abrir_wizard_multiple_componentes] Máquina sin modelo id=%s", self.id)
             raise UserError(_("La máquina no tiene modelo asignado"))
@@ -1907,7 +1907,7 @@ class ReparacionesInforme(models.Model):
             'reparacion_id': self.id
         })
 
-        modelo_maquina = self.maquina_id
+        modelo_maquina = self.maquina_id.name
         if not modelo_maquina:
             _logger.error(
                 "[_abrir_wizard_multiple_componentes_con_contexto] Máquina sin modelo id=%s",
