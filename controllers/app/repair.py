@@ -677,6 +677,7 @@ class AppRepairController(AppBaseController):
         self,
         repair,
         evaluation,
+        previous_subpart_ids=None,
     ):
         """
         Mantiene sincronizadas las subpartes seleccionadas
@@ -740,9 +741,15 @@ class AppRepairController(AppBaseController):
             ].browse([])
         )
 
+        # Eliminar únicamente subpartes retiradas de la selección anterior;
+        # conservar detalles de otros trabajos y datos de las seleccionadas.
+        removed_ids = set(previous_subpart_ids or []) - set(selected_subparts.ids)
+        if intervention and removed_ids:
+            intervention.detalle_ids.filtered(
+                lambda detail: detail.subparte_id.id in removed_ids
+            ).unlink()
+
         if not selected_subparts:
-            if intervention:
-                intervention.detalle_ids.unlink()
             return intervention
 
         ensure_method = getattr(
@@ -773,13 +780,14 @@ class AppRepairController(AppBaseController):
                 }
             )
 
-        intervention.detalle_ids.unlink()
-
         Detail = request.env[
             self.INTERVENTION_DETAIL_MODEL
         ]
 
+        existing_ids = set(intervention.detalle_ids.mapped("subparte_id").ids)
         for subpart in selected_subparts:
+            if subpart.id in existing_ids:
+                continue
             code = ""
 
             for field_name in (
@@ -964,6 +972,12 @@ class AppRepairController(AppBaseController):
         if not detail:
             return result
 
+        report_generated = bool(
+            repair.informe_generado
+            and not repair._rep__html_is_empty(repair.informe)
+        )
+        report_outdated = bool(repair.informe_desactualizado)
+
         components = [
             self._repair_serialize_component(
                 item,
@@ -1052,6 +1066,18 @@ class AppRepairController(AppBaseController):
                     )
                     else ""
                 ),
+                "technician_observations_html": repair.observaciones_tecnico or "",
+                "report_generated": report_generated,
+                "report_generated_by_ai": bool(
+                    report_generated and repair.informe_generado_por_ia
+                ),
+                "report_outdated": report_outdated,
+                "report_edited": bool(repair.informe_editado),
+                "report_status": (
+                    "outdated" if report_generated and report_outdated
+                    else "generated" if report_generated
+                    else "pending"
+                ),
                 "provider_problem_photo_available": bool(
                     "foto_problema" in repair._fields
                     and repair.foto_problema
@@ -1126,6 +1152,13 @@ class AppRepairController(AppBaseController):
                         not self._repair_is_finalized(
                             repair
                         )
+                    ),
+                    "can_edit_report": (
+                        report_generated and not report_outdated
+                        and not self._repair_is_finalized(repair)
+                    ),
+                    "can_edit_technician_observations": (
+                        not self._repair_is_finalized(repair)
                     ),
                     "can_print_report": True,
                     "can_print_qr": True,
@@ -1537,6 +1570,7 @@ class AppRepairController(AppBaseController):
             allowed = {
                 "falla_proveedor",
                 "informe",
+                "observaciones_tecnico",
                 "contometrok_id",
                 "calidad_id",
             }
@@ -1565,7 +1599,42 @@ class AppRepairController(AppBaseController):
                     status=400,
                 )
 
-            repair.write(vals)
+            # Validar solo cambios reales; clientes anteriores pueden reenviar
+            # el informe sin editarlo o enviar el HTML vacío de un editor.
+            for field_name in ("informe", "observaciones_tecnico"):
+                if field_name in vals and not (
+                    isinstance(vals[field_name], str)
+                    or vals[field_name] is False
+                    or vals[field_name] is None
+                ):
+                    raise ValidationError("El contenido del campo debe ser texto.")
+                if field_name in vals and vals[field_name] is None:
+                    vals[field_name] = False
+
+            if "informe" in vals:
+                nuevo = vals["informe"] or ""
+                actual = repair.informe or ""
+                if nuevo == actual or (
+                    not repair.informe_generado
+                    and repair._rep__html_is_empty(nuevo)
+                    and repair._rep__html_is_empty(actual)
+                ):
+                    vals.pop("informe")
+                elif not repair.informe_generado or repair.informe_desactualizado:
+                    return self._json_response(
+                        {
+                            "success": False,
+                            "code": "REPORT_OUTDATED" if repair.informe_desactualizado else "REPORT_GENERATION_REQUIRED",
+                            "message": "Debe generar o regenerar el informe técnico antes de editarlo.",
+                        },
+                        status=409,
+                    )
+
+            # El ORM valida además si la reparación quedó desactualizada
+            # por cambios simultáneos de calidad u observaciones.
+            if vals:
+                with request.env.cr.savepoint():
+                    repair.write(vals)
 
             return self._json_response(
                 {
@@ -1579,6 +1648,15 @@ class AppRepairController(AppBaseController):
                         detail=True,
                     ),
                 }
+            )
+        except (ValidationError, UserError) as exc:
+            return self._json_response(
+                {
+                    "success": False,
+                    "code": "REPAIR_VALIDATION_ERROR",
+                    "message": str(exc),
+                },
+                status=400,
             )
         except Exception as exc:
             return self._error_response(exc)
@@ -1666,6 +1744,16 @@ class AppRepairController(AppBaseController):
                             "Para finalizar usa "
                             "/finalize."
                         ),
+                    },
+                    status=400,
+                )
+
+            if new_state == "entregada":
+                return self._json_response(
+                    {
+                        "success": False,
+                        "code": "DELIVERY_NOT_ALLOWED",
+                        "message": "La entrega de la máquina se registra mediante el proceso comercial de Odoo.",
                     },
                     status=400,
                 )
@@ -1901,12 +1989,21 @@ class AppRepairController(AppBaseController):
                     status=400,
                 )
 
-            evaluation.write(vals)
-
-            self._repair_sync_component_intervention(
-                repair,
-                evaluation,
+            previous_selection = (
+                set(evaluation.subpartes_ids.ids)
+                if self._repair_record_code(evaluation.estado_id) == "requiere_cambio"
+                else set()
             )
+            with request.env.cr.savepoint():
+                evaluation.write(vals)
+
+                # Reparar detalles faltantes si hay una selección efectiva,
+                # pero nunca borrar/recrear detalles al reenviar el mismo valor.
+                self._repair_sync_component_intervention(
+                    repair,
+                    evaluation,
+                    previous_subpart_ids=previous_selection,
+                )
 
             return self._json_response(
                 {
@@ -2055,7 +2152,8 @@ class AppRepairController(AppBaseController):
                     status=400,
                 )
 
-            evaluation.write(vals)
+            with request.env.cr.savepoint():
+                evaluation.write(vals)
 
             return self._json_response(
                 {
@@ -2322,45 +2420,46 @@ class AppRepairController(AppBaseController):
                 ),
             }
 
-            intervention = Intervention.create(
-                vals
-            )
-
-            Detail = request.env[
-                self.INTERVENTION_DETAIL_MODEL
-            ]
-
-            for detail in (
-                data.get("details") or []
-            ):
-                subpart_id = int(
-                    detail.get("subpart_id") or 0
+            with request.env.cr.savepoint():
+                intervention = Intervention.create(
+                    vals
                 )
-                if not subpart_id:
-                    continue
 
-                Detail.create(
-                    {
-                        "line_id": intervention.id,
-                        "subparte_id": subpart_id,
-                        "accion_sub": (
-                            detail.get("action")
-                            or "cambiado"
-                        ),
-                        "codigo": (
-                            detail.get("code")
-                            or ""
-                        ),
-                        "cantidad": float(
-                            detail.get("quantity")
-                            or 1.0
-                        ),
-                        "nota": (
-                            detail.get("note")
-                            or ""
-                        ),
-                    }
-                )
+                Detail = request.env[
+                    self.INTERVENTION_DETAIL_MODEL
+                ]
+
+                for detail in (
+                    data.get("details") or []
+                ):
+                    subpart_id = int(
+                        detail.get("subpart_id") or 0
+                    )
+                    if not subpart_id:
+                        continue
+
+                    Detail.create(
+                        {
+                            "line_id": intervention.id,
+                            "subparte_id": subpart_id,
+                            "accion_sub": (
+                                detail.get("action")
+                                or "cambiado"
+                            ),
+                            "codigo": (
+                                detail.get("code")
+                                or ""
+                            ),
+                            "cantidad": float(
+                                detail.get("quantity", 1.0)
+                                if detail.get("quantity") is not None else 1.0
+                            ),
+                            "nota": (
+                                detail.get("note")
+                                or ""
+                            ),
+                        }
+                    )
 
             return self._json_response(
                 {
@@ -2483,57 +2582,41 @@ class AppRepairController(AppBaseController):
                         api_name
                     ]
 
-            if vals:
-                intervention.write(vals)
+            with request.env.cr.savepoint():
+                if vals:
+                    intervention.write(vals)
 
-            if "details" in data:
-                intervention.detalle_ids.unlink()
+                if "details" in data:
+                    details_vals = []
+                    for detail in (data.get("details") or []):
+                        subpart_id = int(detail.get("subpart_id") or 0)
+                        if not subpart_id:
+                            continue
 
-                Detail = request.env[
-                    self.INTERVENTION_DETAIL_MODEL
-                ]
+                        quantity = detail.get("quantity")
+                        details_vals.append({
+                            "line_id": intervention.id,
+                            "subparte_id": subpart_id,
+                            "accion_sub": detail.get("action") or "cambiado",
+                            "codigo": detail.get("code") or "",
+                            "cantidad": float(1.0 if quantity is None else quantity),
+                            "nota": detail.get("note") or "",
+                        })
 
-                for detail in (
-                    data.get("details") or []
-                ):
-                    subpart_id = int(
-                        detail.get(
-                            "subpart_id"
-                        ) or 0
+                    anteriores = sorted(
+                        (d.subparte_id.id, d.accion_sub, d.codigo or "",
+                         d.cantidad, d.nota or "")
+                        for d in intervention.detalle_ids
                     )
-                    if not subpart_id:
-                        continue
-
-                    Detail.create(
-                        {
-                            "line_id": (
-                                intervention.id
-                            ),
-                            "subparte_id": (
-                                subpart_id
-                            ),
-                            "accion_sub": (
-                                detail.get(
-                                    "action"
-                                )
-                                or "cambiado"
-                            ),
-                            "codigo": (
-                                detail.get("code")
-                                or ""
-                            ),
-                            "cantidad": float(
-                                detail.get(
-                                    "quantity"
-                                )
-                                or 1.0
-                            ),
-                            "nota": (
-                                detail.get("note")
-                                or ""
-                            ),
-                        }
+                    nuevos = sorted(
+                        (d["subparte_id"], d["accion_sub"], d["codigo"],
+                         d["cantidad"], d["nota"])
+                        for d in details_vals
                     )
+                    if anteriores != nuevos:
+                        intervention.detalle_ids.unlink()
+                        if details_vals:
+                            request.env[self.INTERVENTION_DETAIL_MODEL].create(details_vals)
 
             return self._json_response(
                 {
@@ -3410,6 +3493,16 @@ class AppRepairController(AppBaseController):
             if error:
                 return error
 
+            if self._repair_is_finalized(repair):
+                return self._json_response(
+                    {
+                        "success": False,
+                        "code": "REPAIR_READ_ONLY",
+                        "message": "La reparación finalizada es de solo lectura.",
+                    },
+                    status=409,
+                )
+
             pending_method = getattr(
                 repair,
                 "_check_campos_requieren_cambio_sin_intervencion",
@@ -3449,7 +3542,19 @@ class AppRepairController(AppBaseController):
                     "No existe action_generar_informe()."
                 )
 
-            result = method()
+            with request.env.cr.savepoint():
+                result = method()
+                repair.invalidate_recordset()
+                is_wizard = (
+                    isinstance(result, dict)
+                    and result.get("type") == "ir.actions.act_window"
+                )
+                if not is_wizard and (
+                    not repair.informe_generado
+                    or repair.informe_desactualizado
+                    or repair._rep__html_is_empty(repair.informe)
+                ):
+                    raise UserError("No se pudo generar un informe técnico válido.")
 
             if (
                 isinstance(result, dict)
@@ -3957,6 +4062,16 @@ class AppRepairController(AppBaseController):
                     }
                 )
 
+            if repair.estado_id == "entregada":
+                return self._json_response(
+                    {
+                        "success": False,
+                        "code": "REPAIR_READ_ONLY",
+                        "message": "La máquina ya fue entregada.",
+                    },
+                    status=409,
+                )
+
             method = getattr(
                 repair,
                 "action_finalizar_reparacion",
@@ -3969,7 +4084,14 @@ class AppRepairController(AppBaseController):
                     "action_finalizar_reparacion()."
                 )
 
-            result = method()
+            with request.env.cr.savepoint():
+                result = method()
+                repair.invalidate_recordset()
+                requires_action = (
+                    isinstance(result, dict) and result.get("target") == "new"
+                )
+                if not requires_action and repair.estado_id != "finalizado":
+                    raise UserError("No se pudo finalizar la reparación.")
 
             if (
                 isinstance(result, dict)
@@ -4010,6 +4132,11 @@ class AppRepairController(AppBaseController):
                             "Odoo requiere completar "
                             "una validación adicional "
                             "antes de finalizar."
+                        ),
+                        "pending": (
+                            repair._check_campos_requieren_cambio_sin_intervencion()
+                            if action_model == "reparacion.add.sub.parts.wizard"
+                            else []
                         ),
                     },
                     status=409,

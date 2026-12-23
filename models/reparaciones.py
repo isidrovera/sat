@@ -25,6 +25,17 @@ class Reparaciones(models.Model):
     _description = 'Reparaciones Ventas'
     _inherit = ['mail.thread', 'mail.activity.mixin']
 
+    # Identidad privada del proceso Python. Un valor de contexto enviado por
+    # XML-RPC, JSON-RPC o un controlador no puede reproducir este objeto.
+    _sat_informe_write_token = object()
+    _sat_informe_protected_fields = frozenset({
+        'informe_generado', 'informe_fecha_generacion',
+        'informe_generado_por_id', 'informe_original',
+        'informe_generado_por_ia', 'observaciones_tecnico_original',
+        'calidad_justificacion', 'informe_desactualizado',
+        'informe_editado', 'informe_fecha_edicion', 'informe_editado_por_id',
+    })
+
     name = fields.Char('Reparacion N°', default=lambda self: _('New'),
                        copy=False, readonly=True, required=True, tracking=True)
     fotos_ids = fields.One2many('reparaciones.foto', 'reparacion_id', string='Galería de Fotos')
@@ -190,6 +201,22 @@ class Reparaciones(models.Model):
         # Resolver también la máquina cuando llega como valor por defecto
         # del contexto y no está incluida explícitamente en vals.
         vals_list = [dict(vals) for vals in vals_list]
+        # No permitir generar o editar el informe mediante create ni por
+        # valores default_* del contexto. La generación ocurre en un registro
+        # persistido. Se aceptan valores vacíos enviados por formularios.
+        for vals in vals_list:
+            if vals.get('informe') and not self._rep__html_is_empty(vals['informe']):
+                raise ValidationError(_(
+                    'Primero debe crear la reparación y generar el informe técnico. '
+                    'Registre las observaciones en Observaciones del técnico.'
+                ))
+            if any(vals.get(campo) for campo in self._sat_informe_protected_fields):
+                raise ValidationError(_('Los campos de generación del informe son administrados por el sistema.'))
+            vals['informe'] = False
+            for campo in self._sat_informe_protected_fields:
+                if campo in self._fields:
+                    vals[campo] = False
+
         if any('maquina_id' not in vals for vals in vals_list):
             maquina_default = self.default_get(['maquina_id']).get('maquina_id')
             for vals in vals_list:
@@ -1164,7 +1191,16 @@ class Reparaciones(models.Model):
 
     foto_problema = fields.Binary(related='maquina_id.foto_problema', string="Foto de problema")
     # Campo de descripción
-    informe = fields.Html(string='Descripción Detallada de la Revisión')
+    informe = fields.Html(string='Descripción Detallada de la Revisión', copy=False)
+    informe_editado = fields.Boolean(
+        string='Informe editado', readonly=True, default=False, copy=False,
+    )
+    informe_fecha_edicion = fields.Datetime(
+        string='Última edición del informe', readonly=True, copy=False,
+    )
+    informe_editado_por_id = fields.Many2one(
+        'res.users', string='Informe editado por', readonly=True, copy=False,
+    )
     contometrok_id = fields.Char(string="Contometro", related='maquina_id.contometro', readonly=False, store=True,  tracking=True)
     contometro_inicial = fields.Char(string="Contometro Inicial", tracking=True )
     responsable_id = fields.Many2one( 'res.users', string='Responsable', tracking=True )
@@ -1295,6 +1331,77 @@ class Reparaciones(models.Model):
     
             
     def write(self, vals):
+        vals = dict(vals or {})
+        # El contexto privado se establece exclusivamente al guardar el
+        # resultado del generador en reparaciones_informe.py.
+        generacion_interna = (
+            self.env.context.get('_sat_informe_write_token')
+            is self._sat_informe_write_token
+        )
+        if not generacion_interna:
+            campos_protegidos = self._sat_informe_protected_fields.intersection(vals)
+            # Los modelos de evaluación pueden marcar el informe pendiente de
+            # regenerar. Marcarlo desactualizado no concede autorización.
+            if vals.get('informe_desactualizado') is True:
+                campos_protegidos = campos_protegidos - {'informe_desactualizado'}
+            if campos_protegidos:
+                raise ValidationError(_(
+                    'Los datos de generación y auditoría del informe no pueden '
+                    'modificarse manualmente.'
+                ))
+
+            # Si se modifica información usada en la introducción o calidad,
+            # el informe existente queda desactualizado. No se invalida
+            # simplemente por reenviar el mismo valor desde un controlador.
+            datos_modificados = self.filtered(
+                lambda rec: rec.informe_generado and (
+                    ('observaciones_tecnico' in vals and
+                     rec._rep__html_to_text(vals['observaciones_tecnico']) !=
+                     rec._rep__html_to_text(rec.observaciones_tecnico))
+                    or ('calidad_id' in vals and
+                        (vals['calidad_id'] or False) != (rec.calidad_id or False))
+                    or ('maquina_id' in vals and
+                        (vals['maquina_id'] or False) != (rec.maquina_id.id or False))
+                )
+            )
+
+            if 'informe' in vals:
+                # Algunos controladores reenvían el informe sin modificarlo.
+                # No bloquear esa actualización ni registrar una edición falsa.
+                modificados = self.filtered(
+                    lambda rec: (vals['informe'] or False) != (rec.informe or False)
+                )
+                if not modificados:
+                    vals.pop('informe')
+                else:
+                    if self._rep__html_is_empty(vals['informe']) and all(
+                        not rec.informe_generado and rec._rep__html_is_empty(rec.informe)
+                        for rec in modificados
+                    ):
+                        # No existe informe todavía: el editor puede enviar HTML vacío.
+                        vals.pop('informe')
+                    else:
+                        for rec in modificados:
+                            if rec.estado_id in ('finalizado', 'entregada'):
+                                raise ValidationError(_('No puede editar el informe de una reparación finalizada o entregada.'))
+                            if not rec.informe_generado:
+                                raise ValidationError(_(
+                                    'Primero debe generar el informe técnico. '
+                                    'Puede registrar sus observaciones antes de generarlo.'
+                                ))
+                            if (rec.informe_desactualizado or rec in datos_modificados
+                                    or vals.get('informe_desactualizado')):
+                                raise ValidationError(_('El informe está desactualizado. Regénere el informe antes de editarlo.'))
+                            if rec._rep__html_is_empty(vals['informe']):
+                                raise ValidationError(_('El informe técnico no puede quedar vacío.'))
+                        # Mantener el original generado intacto. Solo se
+                        # registra la edición del campo informe.
+                        vals['informe_editado'] = True
+                        vals['informe_fecha_edicion'] = fields.Datetime.now()
+                        vals['informe_editado_por_id'] = self.env.user.id
+            if datos_modificados:
+                vals['informe_desactualizado'] = True
+
         # ============================================================
         # VALIDAR CAMBIO DE RESPONSABLE
         # ============================================================
@@ -1316,6 +1423,7 @@ class Reparaciones(models.Model):
                         )
 
         finalizado = vals.get('estado_id') == 'finalizado'
+        a_finalizar = self.filtered(lambda rec: rec.estado_id != 'finalizado') if finalizado else self.browse()
         if finalizado:
             for rec in self:
                 if rec.estado_id == 'en_revision':
@@ -1323,8 +1431,12 @@ class Reparaciones(models.Model):
 
         res = super(Reparaciones, self).write(vals)
 
-        if finalizado:
-            self._validar_coherencia_calidad()
+        if a_finalizar:
+            a_finalizar._validar_coherencia_calidad()
+            for rec in a_finalizar:
+                rec._validar_campos_basicos()
+                rec._validar_evaluaciones_componentes()
+                rec._validar_evaluaciones_accesorios()
 
         if 'falla_proveedor' in vals:
             for rec in self:
@@ -1495,14 +1607,34 @@ class Reparaciones(models.Model):
         # ==========================================================
         # 0) Reutilizar lógica de generar informe / wizard subpartes
         # ==========================================================
+        if self.estado_id == 'finalizado':
+            return {
+                'type': 'ir.actions.act_window',
+                'view_mode': 'list',
+                'res_model': 'reparaciones.reparaciones',
+                'view_id': False,
+                'target': 'main',
+            }
+        if self.estado_id == 'entregada':
+            raise UserError(_('No puede finalizar una máquina que ya fue entregada.'))
+
         self._validar_coherencia_calidad()
-        res = self.with_context(from_finalizar_reparacion=True).action_generar_informe()
-        if res:
-            _logger.info(
-                "[action_finalizar_reparacion] ID %s -> Se devuelve acción de generar_informe (probable wizard)",
-                self.id,
-            )
-            return res
+        self._validar_evaluaciones_componentes()
+        self._validar_evaluaciones_accesorios()
+
+        # Reutilizar el informe válido, incluyendo las ediciones del técnico.
+        # Cuando no existe informe o cambió la evaluación, mantener la ruta
+        # original de generación y del wizard de subpartes.
+        if (not self.informe_generado or self.informe_desactualizado
+                or self._rep__html_is_empty(self.informe)
+                or self._check_campos_requieren_cambio_sin_intervencion()):
+            res = self.with_context(from_finalizar_reparacion=True).action_generar_informe()
+            if res:
+                _logger.info(
+                    "[action_finalizar_reparacion] ID %s -> Se devuelve acción de generar_informe (probable wizard)",
+                    self.id,
+                )
+                return res
 
         # ====== VALIDACIONES ======
         self._validar_campos_basicos()
@@ -1591,8 +1723,10 @@ class Reparaciones(models.Model):
         
         campos_faltantes = []
         
-        if not self.informe or not self.informe.strip():
-            campos_faltantes.append('Informe')
+        if not self.informe_generado or self._rep__html_is_empty(self.informe):
+            campos_faltantes.append(_('Informe técnico generado'))
+        elif self.informe_desactualizado:
+            campos_faltantes.append(_('Regenerar informe técnico: los datos han cambiado'))
         
         if not self.calidad_id:
             campos_faltantes.append('Calidad')

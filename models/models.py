@@ -964,6 +964,60 @@ class SatSat(models.Model):
 
         vals = dict(vals or {})
         if vals.get('estado_ventas_id') == 'finalizado':
+            # estado_id de reparaciones es un related de este campo.
+            # Validar aquí también, antes de escribir el estado real o de
+            # planificar notificaciones, sin confiar en un contexto RPC.
+            a_finalizar = self.filtered(
+                lambda maquina: maquina.estado_ventas_id != 'finalizado'
+                and not (
+                    maquina.estado_ventas_id == 'entregada'
+                    and maquina.reserva_reparacion_finalizada_antes
+                )
+            )
+
+            for maquina in a_finalizar:
+                # Guardar primero los datos técnicos. No validar un informe
+                # anterior y cambiar su evaluación en el mismo write.
+                if (vals.get('reparaciones_ids')
+                        or ('name' in vals and vals['name'] != maquina.name.id)
+                        or ('serie_id' in vals and vals['serie_id'] != maquina.serie_id)):
+                    raise ValidationError(_(
+                        'Guarde los cambios de la máquina y su reparación antes '
+                        'de generar el informe y finalizar la revisión.'
+                    ))
+
+                # Lectura y validaciones técnicas con sudo únicamente para
+                # no depender de la visibilidad de la reparación por ACL.
+                # La escritura de sat.sat conserva sus permisos originales.
+                reparaciones = self.env['reparaciones.reparaciones'].sudo().search([
+                    ('maquina_id', '=', maquina.id),
+                ])
+                if not reparaciones:
+                    raise ValidationError(_(
+                        'La máquina %(serie)s no tiene una reparación registrada. '
+                        'Debe completar la revisión y generar el informe técnico '
+                        'antes de finalizar.'
+                    ) % {'serie': maquina.serie_id or maquina.display_name})
+                if len(reparaciones) != 1:
+                    raise ValidationError(_(
+                        'La máquina %(serie)s tiene más de una reparación asociada. '
+                        'Revise los registros antes de finalizar.'
+                    ) % {'serie': maquina.serie_id or maquina.display_name})
+
+                # Métodos existentes del modelo de reparaciones. Incluyen
+                # informe generado, no vacío, no desactualizado y calidad.
+                reparaciones._validar_campos_basicos()
+                reparaciones._validar_coherencia_calidad()
+                reparaciones._validar_evaluaciones_componentes()
+                reparaciones._validar_evaluaciones_accesorios()
+                if reparaciones._check_campos_requieren_cambio_sin_intervencion():
+                    raise ValidationError(_(
+                        'Complete las subpartes de los componentes que requieren '
+                        'cambio y vuelva a generar el informe técnico antes de finalizar.'
+                    ))
+
+            # Mantener el indicador comercial original, incluso cuando se
+            # devuelve al estado Finalizado una máquina ya entregada.
             vals['reserva_reparacion_finalizada_antes'] = True
 
         # ---------------------------
