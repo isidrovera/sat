@@ -101,9 +101,24 @@ class ReparacionesInforme(models.Model):
     # HELPERS DE VALIDACIÓN
     # ========================================
     def _rep__is_autogen_informe(self):
-        """Detecta si el informe fue autogenerado (marca data-autogen=1)."""
-        html = (self.informe or '').lower()
-        res = 'data-autogen="1"' in html
+        """Reconoce informes generados, incluso si el editor eliminó el atributo HTML."""
+        html = str(self.informe or '')
+        res = bool(re.search(r"""\bdata-autogen\s*=\s*["']?1(?:["'\s>]|$)""", html, flags=re.I))
+        if not res:
+            # Las versiones anteriores usaban los mismos títulos H4.
+            titulos = (
+                'Piezas que requieren cambio', 'Componentes con fallas',
+                'Piezas con desgaste o en estado regular',
+                'Piezas que requieren mantenimiento', 'Funciones con fallas',
+                'Consumibles faltantes o agotados', 'Observaciones físicas y estéticas',
+                'Observaciones de accesorios', 'Evaluaciones pendientes',
+                'Piezas registradas en buen estado',
+            )
+            encabezados = {
+                self._rep__html_to_text(titulo).casefold()
+                for titulo in re.findall(r'<h4\b[^>]*>(.*?)</h4\s*>', html, flags=re.I | re.S)
+            }
+            res = any(titulo.casefold() in encabezados for titulo in titulos)
         _logger.debug("[_rep__is_autogen_informe] id=%s autogen=%s", self.id, res)
         return res
 
@@ -223,7 +238,7 @@ class ReparacionesInforme(models.Model):
         if not value:
             return ''
         txt = re.sub(r'<br\s*/?>', '\n', str(value), flags=re.I)
-        txt = re.sub(r'</p\s*>', '\n', txt, flags=re.I)
+        txt = re.sub(r'</(?:p|div|li|h[1-6])\s*>', '\n', txt, flags=re.I)
         txt = re.sub(r'<[^>]+>', '', txt)
         txt = html_lib.unescape(txt).replace('\xa0', ' ')
         txt = re.sub(r'[ \t]+', ' ', txt)
@@ -1253,6 +1268,20 @@ class ReparacionesInforme(models.Model):
                     ),
                 )
                 resultado = self._parsear_respuesta_ia(response.text)
+                # Una respuesta válida en JSON no basta si repite literalmente
+                # el resumen del sistema y deja fuera las observaciones.
+                observaciones = datos.get('observaciones_tecnico') or ''
+                resumen_base = datos.get('resumen_sistema') or ''
+                resumen_ia = resultado['resumen_general']
+                if observaciones:
+                    normalizados = [
+                        re.findall(r'\w+', unicodedata.normalize('NFKD', texto)
+                                   .encode('ascii', 'ignore').decode('ascii').casefold())
+                        for texto in (observaciones, resumen_base, resumen_ia)
+                    ]
+                    if (set(normalizados[0]) - set(normalizados[1])
+                            and not (set(normalizados[2]) - set(normalizados[1]))):
+                        raise ValueError('Gemini omitió las observaciones del técnico.')
                 informe_html = self._rep__build_informe_html_from_data(
                     data, calidad, resumen=resultado['resumen_general'],
                 )
@@ -1724,6 +1753,34 @@ class ReparacionesInforme(models.Model):
                         origen_accion='generar_informe',
                         auto_finalize=False,
                     )
+
+                # Compatibilidad con reparaciones anteriores al nuevo flujo:
+                # un texto manual en el campo informe se traslada una sola vez
+                # a observaciones antes de sustituirlo por el informe generado.
+                if (not rec.informe_generado
+                        and not rec.informe_original
+                        and not rec.informe_generado_por_ia
+                        and not rec._rep__is_autogen_informe()):
+                    texto_anterior = rec._rep__html_to_text(rec.informe)
+                    texto_actual = rec._rep__html_to_text(rec.observaciones_tecnico)
+                    anterior_normalizado = ' '.join(texto_anterior.split()).casefold()
+                    actual_normalizado = ' '.join(texto_actual.split()).casefold()
+                    if anterior_normalizado and anterior_normalizado not in actual_normalizado:
+                        # Conservar el HTML de las observaciones actuales y
+                        # añadir el texto recuperado como texto escapado.
+                        html_anterior = rec._rep__escape(texto_anterior).replace('\n', '<br/>')
+                        html_observaciones = (
+                            str(rec.observaciones_tecnico or '') if texto_actual else ''
+                        )
+                        rec.with_context(
+                            _sat_informe_write_token=rec._sat_informe_write_token,
+                        ).write({
+                            'observaciones_tecnico': html_observaciones + '<p>' + html_anterior + '</p>',
+                        })
+                        _logger.info(
+                            '[INFORME] Observaciones anteriores recuperadas. Reparación %s',
+                            rec.id,
+                        )
 
                 # La generación siempre intenta Gemini, independientemente
                 # del valor histórico de modo_generacion_informe.

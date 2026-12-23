@@ -201,18 +201,12 @@ class Reparaciones(models.Model):
         # Resolver también la máquina cuando llega como valor por defecto
         # del contexto y no está incluida explícitamente en vals.
         vals_list = [dict(vals) for vals in vals_list]
-        # No permitir generar o editar el informe mediante create ni por
-        # valores default_* del contexto. La generación ocurre en un registro
-        # persistido. Se aceptan valores vacíos enviados por formularios.
+        # El campo informe admite un borrador manual al crear. Los datos
+        # de generación siguen siendo exclusivos del servidor.
         for vals in vals_list:
-            if vals.get('informe') and not self._rep__html_is_empty(vals['informe']):
-                raise ValidationError(_(
-                    'Primero debe crear la reparación y generar el informe técnico. '
-                    'Registre las observaciones en Observaciones del técnico.'
-                ))
             if any(vals.get(campo) for campo in self._sat_informe_protected_fields):
                 raise ValidationError(_('Los campos de generación del informe son administrados por el sistema.'))
-            vals['informe'] = False
+            vals.setdefault('informe', False)
             for campo in self._sat_informe_protected_fields:
                 if campo in self._fields:
                     vals[campo] = False
@@ -1366,6 +1360,15 @@ class Reparaciones(models.Model):
             )
 
             if 'informe' in vals:
+                # Separar borradores e informes generados en escrituras masivas:
+                # la auditoría de edición solo corresponde al segundo grupo.
+                generados = self.filtered(lambda rec: rec.informe_generado)
+                borradores = self - generados
+                if generados and borradores:
+                    generados.write(dict(vals))
+                    borradores.write(dict(vals))
+                    return True
+
                 # Algunos controladores reenvían el informe sin modificarlo.
                 # No bloquear esa actualización ni registrar una edición falsa.
                 modificados = self.filtered(
@@ -1385,20 +1388,24 @@ class Reparaciones(models.Model):
                             if rec.estado_id in ('finalizado', 'entregada'):
                                 raise ValidationError(_('No puede editar el informe de una reparación finalizada o entregada.'))
                             if not rec.informe_generado:
-                                raise ValidationError(_(
-                                    'Primero debe generar el informe técnico. '
-                                    'Puede registrar sus observaciones antes de generarlo.'
-                                ))
+                                # El texto manual es un borrador, no un informe
+                                # generado. Los informes automáticos anteriores
+                                # deben regenerarse para incorporarlos al flujo.
+                                if (rec.informe_original or rec.informe_generado_por_ia
+                                        or rec._rep__is_autogen_informe()):
+                                    raise ValidationError(_('Genere el informe técnico antes de editar un informe automático anterior.'))
+                                continue
                             if (rec.informe_desactualizado or rec in datos_modificados
                                     or vals.get('informe_desactualizado')):
                                 raise ValidationError(_('El informe está desactualizado. Regénere el informe antes de editarlo.'))
                             if rec._rep__html_is_empty(vals['informe']):
                                 raise ValidationError(_('El informe técnico no puede quedar vacío.'))
-                        # Mantener el original generado intacto. Solo se
-                        # registra la edición del campo informe.
-                        vals['informe_editado'] = True
-                        vals['informe_fecha_edicion'] = fields.Datetime.now()
-                        vals['informe_editado_por_id'] = self.env.user.id
+                        # Mantener el original generado intacto. El borrador
+                        # no crea datos de edición de un informe generado.
+                        if generados:
+                            vals['informe_editado'] = True
+                            vals['informe_fecha_edicion'] = fields.Datetime.now()
+                            vals['informe_editado_por_id'] = self.env.user.id
             if datos_modificados:
                 vals['informe_desactualizado'] = True
 

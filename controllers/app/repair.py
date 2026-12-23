@@ -1154,8 +1154,14 @@ class AppRepairController(AppBaseController):
                         )
                     ),
                     "can_edit_report": (
-                        report_generated and not report_outdated
-                        and not self._repair_is_finalized(repair)
+                        not self._repair_is_finalized(repair)
+                        and (
+                            (report_generated and not report_outdated)
+                            or (not repair.informe_generado
+                                and not repair.informe_original
+                                and not repair.informe_generado_por_ia
+                                and not repair._rep__is_autogen_informe())
+                        )
                     ),
                     "can_edit_technician_observations": (
                         not self._repair_is_finalized(repair)
@@ -1620,11 +1626,16 @@ class AppRepairController(AppBaseController):
                     and repair._rep__html_is_empty(actual)
                 ):
                     vals.pop("informe")
-                elif not repair.informe_generado or repair.informe_desactualizado:
+                elif (
+                    (repair.informe_generado and repair.informe_desactualizado)
+                    or (not repair.informe_generado and
+                        (repair.informe_original or repair.informe_generado_por_ia
+                         or repair._rep__is_autogen_informe()))
+                ):
                     return self._json_response(
                         {
                             "success": False,
-                            "code": "REPORT_OUTDATED" if repair.informe_desactualizado else "REPORT_GENERATION_REQUIRED",
+                            "code": "REPORT_OUTDATED" if repair.informe_generado else "REPORT_GENERATION_REQUIRED",
                             "message": "Debe generar o regenerar el informe técnico antes de editarlo.",
                         },
                         status=409,
