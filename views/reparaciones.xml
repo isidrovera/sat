@@ -179,26 +179,27 @@
                 <field name="informe_generado" invisible="1"/>
                 <field name="informe_generado_por_ia" invisible="1"/>
                 <field name="informe_desactualizado" invisible="1"/>
+                <div class="mb-2"
+                  invisible="not informe_generado and estado_id in ('finalizado', 'entregada')">
+                  <span class="badge rounded-pill bg-success text-white"
+                    invisible="not informe_generado or not informe_generado_por_ia or informe_desactualizado">Generado</span>
+                  <span class="badge rounded-pill bg-primary text-white"
+                    invisible="not informe_generado or informe_generado_por_ia or informe_desactualizado">Generado</span>
+                  <span class="badge rounded-pill bg-warning text-dark"
+                    invisible="not informe_desactualizado or not informe_generado">Desactualizado</span>
+                  <span class="badge rounded-pill bg-secondary text-white"
+                    invisible="informe_generado">Pendiente</span>
+                </div>
                 <group>
                   <group>
-                    <div colspan="2" class="mb-2"
-                      invisible="not informe_generado and estado_id in ('finalizado', 'entregada')">
-                      <span class="badge rounded-pill bg-success text-white"
-                        invisible="not informe_generado or not informe_generado_por_ia or informe_desactualizado">Generado</span>
-                      <span class="badge rounded-pill bg-primary text-white"
-                        invisible="not informe_generado or informe_generado_por_ia or informe_desactualizado">Generado</span>
-                      <span class="badge rounded-pill bg-warning text-dark"
-                        invisible="not informe_desactualizado or not informe_generado">Desactualizado</span>
-                      <span class="badge rounded-pill bg-secondary text-white"
-                        invisible="informe_generado">Pendiente</span>
-                    </div>
                     <field name="informe"
-       widget="html"
-       readonly="not informe_generado or informe_desactualizado or estado_id in ('finalizado', 'entregada')"
-       nolabel="1"
-       colspan="2"
-       class="w-100"
-       options="{'style-inline': true, 'resizable': true}"/>
+                      widget="html"
+                      readonly="(informe_generado and informe_desactualizado) or estado_id in ('finalizado', 'entregada')"
+                      placeholder="Escriba aquí las anotaciones del técnico y presione Generar Informe..."
+                      nolabel="1"
+                      colspan="2"
+                      class="w-100"
+                      options="{'style-inline': true, 'resizable': true}" />
                   </group>
                   <group>
                     <field name="calidad_id"
@@ -222,16 +223,6 @@
                       class="oe_highlight btn-primary"
                       help="Genera el informe técnico basado en las evaluaciones marcadas y las observaciones del técnico" />
                   </group>
-                </group>
-                <separator />
-                <!-- Observaciones del técnico -->
-                <group string="Observaciones del técnico" class="sat_repair_group sat_repair_group_neutral">
-                  <field name="observaciones_tecnico"
-                    widget="html"
-                    readonly="estado_id in ('finalizado', 'entregada')"
-                    placeholder="Registre las observaciones que deben incorporarse al inicio del informe.&#10;&#10;Ejemplos:&#10;- El equipo llegó mostrando un código de error, que se solucionó mediante una actualización.&#10;- Algunas tapas están rotas o faltantes; el finalizador no tiene seguro."
-                    options="{'style-inline': true}"
-                    nolabel="1" />
                 </group>
               </page>
               <!-- PESTAÑA: CHECK LIST NUEVO -->
