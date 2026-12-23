@@ -1698,6 +1698,24 @@ class WhatsAppProcessMixin:
 
         intent_result = intent_result or {"found": False}
 
+        # Solo el gateway autenticado puede priorizar una falla explícita
+        # que el cliente escribió en el mensaje/caption original.
+        # No ejecutar esta ruta por una clasificación OCR/Gemini.
+        gateway = getattr(self, "_gateway_context", None)
+        issue = getattr(self, "_onsite_issue_description", None)
+        if (request.env.context.get("sat_openwa_initial_onsite")
+                and callable(gateway) and gateway() == partner.id
+                and callable(issue) and issue(message_text)
+                and session.current_flow == "none"
+                and not self._get_session_context_safe(session).get("pending_human_confirmation")
+                and partner.whatsapp_can_create_ticket_effective
+                and partner.whatsapp_active_company_id
+                and not partner.whatsapp_requires_company_selection):
+            intent_result = {
+                "found": True, "intent": "onsite_service", "action": "start_flow_onsite",
+                "target_flow": "onsite", "source": "verified_onsite_caption",
+            }
+
         _logger.info(
             "[WA-HOURS] Intención detectada antes de validar disponibilidad | "
             "partner_id=%s session_id=%s applies_to=%s intent=%s action=%s "

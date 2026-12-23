@@ -602,6 +602,14 @@ class WhatsAppOnsiteMixin:
                 machine_link,
             )
 
+        draft = {}
+        if self._onsite_gateway_verified(partner) and company:
+            original = (payload or {}).get("message") or ""
+            issue = self._onsite_issue_description(original)
+            if issue:
+                draft = {"openwa_draft_description": issue,
+                         "openwa_draft_company_id": company.id}
+
         session.start_flow(
             "onsite",
             "awaiting_machine_selection_onsite",
@@ -609,8 +617,22 @@ class WhatsAppOnsiteMixin:
                 "intent": "onsite_service",
                 "machine_options": options,
                 "form_url": False,
+                **draft,
             },
         )
+
+        if draft and request.env.context.get("sat_openwa_photo_data"):
+            # No guardar base64 en el contexto de whatsapp.session.
+            # La evidencia queda en whatsapp.media/ir.attachment y solo se
+            # vincula al ticket tras seleccionar equipo y confirmar.
+            try:
+                with request.env.cr.savepoint():
+                    media = self._create_media_from_payload(
+                        session=session, partner=partner, message=False, payload=payload or {})
+                    if self._onsite_owned_photo(media, partner, session):
+                        session.update_context({"openwa_draft_media_id": media.id})
+            except Exception:
+                _logger.exception("[WA-ONSITE] No se pudo conservar evidencia inicial")
 
         return self._build_machine_menu(
             machines,
@@ -631,6 +653,12 @@ class WhatsAppOnsiteMixin:
     def _onsite_gateway_verified(self, partner):
         gateway = getattr(self, "_gateway_context", None)
         return bool(partner and callable(gateway) and gateway() == partner.id)
+
+    def _onsite_owned_photo(self, media, partner, session):
+        return bool(media and getattr(media, "partner_id", False) == partner
+                    and getattr(media, "session_id", False) == session
+                    and media.media_type == "image" and media.attachment_id
+                    and media.attachment_id.datas)
 
     def _onsite_repeat_machine_options(self, partner, options):
         """Repite únicamente opciones autorizadas, sin renumerarlas."""
@@ -818,6 +846,26 @@ class WhatsAppOnsiteMixin:
                 machine
             )
 
+            if (self._onsite_gateway_verified(partner)
+                    and context.get("openwa_draft_description")
+                    and context.get("openwa_draft_company_id") == partner.whatsapp_active_company_id.id
+                    and session.active_company_id == partner.whatsapp_active_company_id):
+                media = request.env["whatsapp.media"].sudo().browse(
+                    context.get("openwa_draft_media_id") or 0).exists()
+                saved = self._onsite_owned_photo(media, partner, session)
+                session.advance_state("awaiting_service_photo", {
+                    "machine_id": machine.id, "machine_label": machine_label,
+                    "form_url": link, "service_description": context["openwa_draft_description"],
+                    "media_id": media.id if saved else False,
+                    "openwa_preloaded_photo": saved,
+                })
+                prompt = ("📷 Ya recibimos tu fotografía. Escribe *SÍ* para registrar el servicio con la foto "
+                          "o *NO* para registrarlo sin foto. También puedes enviar otra imagen."
+                          if saved else "📷 Envíanos una foto del problema o escribe *NO* para registrar el servicio sin foto.")
+                return ("✅ *Equipo seleccionado*\n\n%s\n\n📝 Problema: %s\n\n%s\n\n%s"
+                        % (self._onsite_machine_display(machine), context["openwa_draft_description"],
+                           prompt, self._onsite_navigation_footer(include_back=True)))
+
             session.advance_state(
                 "awaiting_service_description",
                 {
@@ -876,6 +924,10 @@ class WhatsAppOnsiteMixin:
                     "service_description": (
                         text_clean
                     ),
+                    "media_id": False,
+                    "openwa_preloaded_photo": False,
+                    "openwa_draft_description": False,
+                    "openwa_draft_media_id": False,
                 },
             )
 
@@ -906,18 +958,36 @@ class WhatsAppOnsiteMixin:
                     return ("El equipo seleccionado ya no está autorizado. "
                             "Escribe *CANCELAR* para iniciar otra solicitud.")
                 media_type = (payload or {}).get("media_type") or (payload or {}).get("message_type")
-                if not self._is_no(text_clean) and media_type != "image":
+                if not self._is_no(text_clean) and media_type != "image" and not (
+                        context.get("openwa_preloaded_photo") and self._is_yes(text_clean)):
                     return ("📷 Envíanos una foto del problema o escribe *NO* "
                             "si no tienes una foto.\n\n"
                             + self._onsite_navigation_footer(include_back=True))
-            media = self._create_media_from_payload(
-                session=session,
-                partner=partner,
-                message=False,
-                payload=payload or {},
-            )
+            if self._onsite_gateway_verified(partner) and context.get("openwa_preloaded_photo"):
+                if self._is_yes(text_clean) and (payload or {}).get("message_type") == "text":
+                    media = request.env["whatsapp.media"].sudo().browse(context.get("media_id") or 0).exists()
+                    if not self._onsite_owned_photo(media, partner, session):
+                        return "No pude recuperar la foto anterior. Reenvíala o escribe *NO* para continuar sin foto."
+                elif self._is_no(text_clean) and (payload or {}).get("message_type") == "text":
+                    media = False
+                else:
+                    media = self._create_media_from_payload(
+                        session=session, partner=partner, message=False, payload=payload or {})
+            else:
+                media = self._create_media_from_payload(
+                    session=session, partner=partner, message=False, payload=payload or {})
+
+            # La imagen original ya fue validada por el gateway. No crear
+            # un ticket si no se consiguió guardar realmente la evidencia.
+            if (self._onsite_gateway_verified(partner)
+                    and (payload or {}).get("message_type") == "image"
+                    and not self._onsite_owned_photo(media, partner, session)):
+                return "No pude guardar la foto. Reenvíala o escribe *NO* para continuar sin foto."
 
             context_update = {}
+            if self._onsite_gateway_verified(partner):
+                context_update.update({"media_id": media.id if media else False,
+                                       "openwa_preloaded_photo": False})
 
             if media:
                 context_update["media_id"] = (

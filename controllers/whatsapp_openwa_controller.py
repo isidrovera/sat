@@ -889,6 +889,10 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                 lines.append('')
             lines.append(self._flow_navigation_footer(include_back=True))
             return '\n'.join(lines)
+        if (step == 'awaiting_service_photo' and session.current_flow == 'onsite'
+                and self._get_session_context_safe(session).get('openwa_preloaded_photo')):
+            return ('Ya recibimos una fotografía del problema. Escribe *SÍ* para registrar el servicio '
+                    'con la foto, *NO* para registrarlo sin foto, o envía otra imagen.')
         # El helper exige contexto interno autenticado. Restaurarlo incluso
         # si la reconstrucción falla; nunca avanzar el estado en esta ruta.
         if partner and session.partner_id == partner and session.active_company_id == partner.whatsapp_active_company_id and partner.whatsapp_active_company_id in self._ai_authorized_companies(partner):
@@ -989,6 +993,20 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                      'media_summary': summary if safe else False})
         return result
 
+    def _onsite_issue_description(self, text):
+        """Reconoce una falla explícita declarada por el cliente, no por OCR."""
+        original = str(text or '').strip()
+        if not (4 <= len(original) <= 1500):
+            return False
+        normalized = ''.join(c for c in unicodedata.normalize('NFKD', original.casefold())
+                             if not unicodedata.combining(c))
+        print_topic = re.search(r'\b(?:impresion(?:es)?|imprim\w*|impresora\w*|fotocopia\w*|copia\w*|hoja\w*|papel|equipo|maquina)\b', normalized)
+        defect = re.search(r'\b(?:manch\w*|ray\w*|borros\w*|suci\w*|lineas?|bandas?|palid\w*|atasc\w*|arrug\w*|defect\w*|falla\w*|error\w*|no funciona|no sale\w*)\b', normalized)
+        direct = re.search(r'\b(?:no imprime|no copia|no escanea|atasco de papel|atasca papel|impresiones manchadas)\b', normalized)
+        if direct or (print_topic and defect):
+            return original
+        return False
+
     def _business_operation(self,event,partner,intent,answer,analysis,photo=None,calendar=None,rustdesk=None):
         chat=event.chat_id
         companies = self._ai_authorized_companies(partner)
@@ -1001,8 +1019,31 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         active = bool(current and current.current_flow != 'none' and current.conversation_state != 'idle')
         context = self._get_session_context_safe(current)
         pending_human = bool(context.get('pending_human_confirmation'))
+        # Es una intención declarada en el texto/caption original del evento,
+        # no una sugerencia de Gemini ni texto visible dentro de la imagen.
+        initial_issue = self._onsite_issue_description(event.message)
+        initial_onsite = bool(initial_issue and not active and not pending_human
+                              and event.message_type in ('text', 'image')
+                              and (event.message_type != 'text' or route['route'] not in ('command','menu_option','social'))
+                              and partner.whatsapp_can_create_ticket_effective
+                              and partner.whatsapp_active_company_id
+                              and partner.whatsapp_active_company_id in companies
+                              and not partner.whatsapp_requires_company_selection)
+        if initial_onsite:
+            intent = 'onsite_service'
         if event.message_type == 'text':
-            if route['route'] in ('command','menu_option','social'):
+            if (active and current.current_flow == 'onsite'
+                    and current.conversation_state == 'awaiting_service_description'
+                    and initial_issue and route['route'] not in ('command','menu_option','social')):
+                intent = 'flow_input'
+            elif (active and current.current_flow == 'onsite'
+                    and current.conversation_state == 'awaiting_service_photo'
+                    and context.get('openwa_preloaded_photo')
+                    and (self._is_yes(event.message or '') or self._is_no(event.message or ''))):
+                intent = 'flow_input'
+            elif initial_onsite:
+                intent = 'onsite_service'
+            elif route['route'] in ('command','menu_option','social'):
                 intent = route['intent']
             elif route['route'] == 'flow_input':
                 intent = 'flow_input'
@@ -1079,13 +1120,19 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         remote_photo_step=bool(current and current.current_flow=='remote' and current.conversation_state=='awaiting_anydesk_code' and context.get('remote_provider')=='rustdesk' and not current.is_conversation_expired())
         photo_ok=False
         mime=encoded=None
-        if (photo_step or remote_photo_step) and event.message_type=='image' and isinstance(photo,dict):
+        if (photo_step or remote_photo_step or initial_onsite) and event.message_type=='image' and isinstance(photo,dict):
             mime=photo.get('mime'); encoded=photo.get('data')
             if mime in ('image/jpeg','image/png','image/webp') and isinstance(encoded,str) and len(encoded)<=7_000_000:
                 try:
                     raw=base64.b64decode(encoded,validate=True)
                     photo_ok=bool(raw and (mime=='image/jpeg' and raw.startswith(b'\xff\xd8\xff') or mime=='image/png' and raw.startswith(b'\x89PNG\r\n\x1a\n') or mime=='image/webp' and raw[:4]==b'RIFF' and raw[8:12]==b'WEBP'))
                 except (ValueError,binascii.Error): pass
+        # El estado de Odoo prevalece sobre la clasificación visual de Gemini.
+        # Una fotografía solicitada es evidencia, no una consulta de facturación.
+        if photo_step and event.message_type != 'text':
+            if event.message_type != 'image' or not photo_ok:
+                return self._ready(event, '📷 No pude recuperar una imagen válida del problema. Reenvíala o escribe *NO* para continuar sin foto.')
+            intent = 'flow_input'
         if remote_photo_step and event.message_type != 'text':
             if not partner.whatsapp_allow_human_transfer:
                 return self._ready(event, 'Tu contacto no tiene autorización para solicitar soporte remoto.')
@@ -1095,8 +1142,14 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                 return self._ready(event, '📷 Envíanos una captura legible de RustDesk o escribe los datos de conexión.')
             # Un archivo no autoriza otras operaciones; solo continúa el flujo remoto activo.
             intent = 'flow_input'
-        if event.message_type != 'text' and not photo_ok:
+        if event.message_type != 'text' and not photo_ok and not initial_onsite:
             info = analysis.strip()[:650] if isinstance(analysis,str) else ''
+            if active and current.current_flow == 'onsite':
+                return self._ready(event, self._pending_prompt(current, event, partner))
+            if event.message_type == 'image' and (intent == 'billing' or re.search(r'facturaci[oó]n', answer or '', re.I)):
+                caption = (event.message or '').lower()
+                if not re.search(r'\b(?:facturaci[oó]n|factura\w*|boleta\w*|comprobante\w*|pago\w*)\b', caption):
+                    return self._ready(event, 'Recibí tu imagen. ¿La envías por un problema de impresión o necesitas consultar sobre el documento?')
             if intent == 'chat' and answer and self._history_text_safe(answer) and not re.search(r'\b(?:registrad[oa]|cread[oa]|confirmad[oa]|enviad[oa]|programad[oa])\b', answer, re.I):
                 return self._ready(event, answer)
             if intent in ('toner', 'onsite_service', 'remote_service') and not active and not pending_human:
@@ -1104,7 +1157,9 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                 return self._ready(event, 'Recibí tu archivo. ¿Deseas solicitar ' + label + '? Indícamelo por texto para continuar.')
             prompt = self._pending_prompt(current, event, partner) if active else '¿En qué puedo ayudarte con este archivo?'
             return self._ready(event, 'Recibí tu archivo. ' + ('Interpretación automática: '+info+'\n\n' if info and self._history_text_safe(info) else '') + prompt)
-        if photo_step and not photo_ok and not self._is_no(event.message or '') and not self._is_navigation_command_safe(event.message or '') and intent!='human':
+        if photo_step and not photo_ok and not self._is_no(event.message or '') and not (
+                context.get('openwa_preloaded_photo') and self._is_yes(event.message or '')
+                ) and not self._is_navigation_command_safe(event.message or '') and intent!='human':
             return self._ready(event,'Envía una foto del problema o escribe NO si deseas registrar el servicio sin foto.')
         if intent=='human':
             if not partner.whatsapp_allow_human_transfer:
@@ -1155,13 +1210,13 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                     verified_rustdesk = {'is_rustdesk': True, 'readable': True,
                                          'id': self._remote_valid_id(rustdesk.get('id')) or None,
                                          'password': self._remote_valid_password(rustdesk.get('password')) or None}
-        request.update_context(sat_openwa_conversation=True, sat_openwa_verified_partner=partner.id, sat_openwa_photo_data=encoded if photo_ok else False, sat_openwa_photo_mime=mime if photo_ok else False, sat_openwa_rustdesk_analysis=verified_rustdesk, sat_openwa_created_toner=False, sat_openwa_customer_id=False)
+        request.update_context(sat_openwa_conversation=True, sat_openwa_verified_partner=partner.id, sat_openwa_photo_data=encoded if photo_ok else False, sat_openwa_photo_mime=mime if photo_ok else False, sat_openwa_rustdesk_analysis=verified_rustdesk, sat_openwa_created_toner=False, sat_openwa_customer_id=False, sat_openwa_initial_onsite=initial_onsite)
         created_toner=False
         try:
             result=self._process_whatsapp_conversation('/sat/whatsapp/process',payload,identifiers,start_ts=time.time())
             created_toner=request.env.context.get('sat_openwa_created_toner')
         finally:
-            request.update_context(sat_openwa_conversation=False, sat_openwa_verified_partner=False, sat_openwa_photo_data=False, sat_openwa_photo_mime=False, sat_openwa_rustdesk_analysis=False, sat_openwa_customer_id=False, sat_openwa_created_toner=False)
+            request.update_context(sat_openwa_conversation=False, sat_openwa_verified_partner=False, sat_openwa_photo_data=False, sat_openwa_photo_mime=False, sat_openwa_rustdesk_analysis=False, sat_openwa_customer_id=False, sat_openwa_created_toner=False, sat_openwa_initial_onsite=False)
         if not isinstance(result,dict) or result.get('ok') is not True or result.get('duplicate') or result.get('blocked'):
             event.write({'status':'ignored'})
             return {'ok':True,'route':'stop'}
