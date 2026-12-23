@@ -6,6 +6,7 @@ fecha local de Lima y salida GPS separada del cierre del servicio.
 La salida física no reemplaza las validaciones de action_finalizar.
 """
 import math
+import re
 import json
 import logging
 import requests
@@ -118,6 +119,20 @@ class TraccarAPIService(models.AbstractModel):
             _logger.exception('[GPS-API] Error solicitando posiciones de Traccar: %s', e)
             return {}
 
+    def get_all_geofences(self):
+        """None = consulta fallida; {} = consulta válida sin geocercas."""
+        try:
+            session, cfg = self._get_session()
+            resp = session.get(f"{cfg['url']}/api/geofences", timeout=cfg['timeout'])
+            resp.raise_for_status()
+            datos = resp.json()
+            if not isinstance(datos, list):
+                raise ValueError('Respuesta de geocercas no es una lista')
+            return {int(g['id']): g for g in datos}
+        except Exception:
+            _logger.exception('[GPS-GEO] No se pudo consultar geocercas; no recrear a ciegas')
+            return None
+
     def crear_geocerca(self, nombre, latitud, longitud, radio_metros=150):
         try:
             session, cfg = self._get_session()
@@ -158,7 +173,7 @@ class TraccarAPIService(models.AbstractModel):
                 f"{cfg['url']}/api/geofences/{geofence_id}",
                 timeout=cfg['timeout'],
             )
-            if resp.status_code in (200, 204):
+            if resp.status_code in (200, 204, 404):
                 _logger.info("[TRACCAR-API] Geocerca ID=%s eliminada", geofence_id)
                 return True
             else:
@@ -300,7 +315,7 @@ class TicketAlquilerTracking(models.Model):
                 rec._registrar_evento(
                     f"Ticket creado y asignado a {rec.responsable.name}"
                 )
-            if rec.responsable and rec.equipo_tiene_coordenadas:
+            if rec.responsable and rec.equipo_tiene_coordenadas and not rec.traccar_geofence_id:
                 rec._geocerca_crear()
         return records
 
@@ -349,9 +364,15 @@ class TicketAlquilerTracking(models.Model):
                     rec._registrar_evento(
                         f"Responsable actualizado: {rec.responsable.name or 'Sin asignar'}"
                     )
-                if tecnico_cambio and rec.responsable and rec.equipo_tiene_coordenadas:
-                    if not rec.traccar_geofence_id or rec._geocerca_borrar():
-                        rec._geocerca_crear()
+            if (not self.env.context.get('sat_gps_geocerca_interna')
+                    and (('responsable' in vals and tecnico_anterior != rec.responsable.id)
+                         or {'equipo_latitud', 'equipo_longitud'} & set(vals))
+                    and rec.estado in ('nuevo', 'proceso', 'en_ruta')
+                    and rec.responsable and rec.equipo_tiene_coordenadas):
+                vista = rec.gps_visita_id
+                if not vista or (vista._gps_puede_sincronizar_ubicacion()
+                                  and vista._gps_sincronizar_ubicacion_desde_tickets()):
+                    rec._gps_reconciliar_geocerca({})
         return resultado
 
     # ═══════════════════════════════════════════════════════════════
@@ -360,8 +381,9 @@ class TicketAlquilerTracking(models.Model):
 
     def _geocerca_crear(self):
         self.ensure_one()
-        if not self.equipo_latitud or not self.equipo_longitud:
-            self._registrar_evento('Geocerca pendiente: faltan coordenadas del equipo')
+        if not self.env['sat.visita.tecnica']._coordenadas_validas(
+                self.equipo_latitud, self.equipo_longitud):
+            self._registrar_evento('Geocerca pendiente: coordenadas del equipo inválidas')
             return False
         if not self.responsable:
             self._registrar_evento('Geocerca pendiente: falta asignar responsable')
@@ -378,11 +400,7 @@ class TicketAlquilerTracking(models.Model):
             return False
         cliente = self.partner_id.name or 'Cliente'
         nombre  = f"{self.name} - {cliente}"[:100]
-        radio   = int(
-            self.env['ir.config_parameter'].sudo().get_param(
-                'traccar.geocerca_radio_metros', '150'
-            )
-        )
+        radio = self._gps_radio_llegada()
         traccar     = self.env['traccar.api.service']
         geofence_id = traccar.crear_geocerca(
             nombre=nombre,
@@ -401,7 +419,7 @@ class TicketAlquilerTracking(models.Model):
             traccar.borrar_geocerca(geofence_id)
             self._registrar_evento('Geocerca no vinculada; no se registró como activa')
             return False
-        self.sudo().write({'traccar_geofence_id': geofence_id, 'gps_geofence_device_id': vinculo.traccar_device_id})
+        self.sudo().with_context(sat_gps_geocerca_interna=True).write({'traccar_geofence_id': geofence_id, 'gps_geofence_device_id': vinculo.traccar_device_id})
         self._registrar_evento(
             f"Geocerca Traccar creada automaticamente "
             f"(ID:{geofence_id}, radio:{radio}m) - "
@@ -427,30 +445,132 @@ class TicketAlquilerTracking(models.Model):
         self._registrar_evento(f'Geocerca Traccar ID:{gid} eliminada')
         return True
 
+    @staticmethod
+    def _gps_area_circular(area):
+        """Formato CIRCLE(lat lon, radio) creado por este módulo."""
+        try:
+            m = re.fullmatch(r'\s*CIRCLE\s*\(\s*([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s*,\s*([+-]?[\d.eE+-]+)\s*\)\s*',
+                             str(area or ''), flags=re.I)
+            if m:
+                centro = tuple(float(x) for x in m.groups())
+                if all(math.isfinite(x) for x in centro) and centro[2] > 0:
+                    return centro
+        except (ValueError, TypeError):
+            pass
+        return None
+
+    def _gps_reconciliar_geocerca(self, cache, forzar=False):
+        """Reutiliza la geocerca correcta, o crea y vincula otra ANTES de retirar la anterior.
+
+        Solo modifica visitas sin llegada. Una falla de API nunca significa
+        que la geocerca fue borrada. No elimina una geocerca ajena/compartida.
+        """
+        self.ensure_one()
+        ticket = self.sudo()
+        if ticket.estado not in ('nuevo', 'proceso', 'en_ruta') or not ticket.responsable:
+            return False
+        visita = ticket.gps_visita_id
+        if visita and not visita._gps_puede_sincronizar_ubicacion():
+            return bool(ticket.traccar_geofence_id)
+        if not self.env['sat.visita.tecnica']._coordenadas_validas(
+                ticket.equipo_latitud, ticket.equipo_longitud):
+            _logger.warning('[GPS-GEO] ticket=%s coordenadas inválidas; no recrear', ticket.name)
+            return False
+        vinculos = self.env['tecnico.dispositivo.gps'].sudo().search([
+            ('user_id', '=', ticket.responsable.id), ('activo', '=', True)], limit=2)
+        if len(vinculos) != 1:
+            _logger.warning('[GPS-GEO] ticket=%s dispositivo ausente o ambiguo', ticket.name)
+            return False
+        device = vinculos.traccar_device_id
+        # Serializar regeneraciones automáticas/manuales sin esperar otro cron.
+        self.env.cr.execute('SELECT pg_try_advisory_xact_lock(%s, %s)', (731904, ticket.id))
+        if not self.env.cr.fetchone()[0]:
+            _logger.info('[GPS-GEO] ticket=%s regeneración concurrente; siguiente ciclo', ticket.name)
+            return False
+        ticket.invalidate_recordset(['traccar_geofence_id', 'gps_geofence_device_id'])
+        old_id = ticket.traccar_geofence_id
+        api = self.env['traccar.api.service']
+        if 'geocercas' not in cache:
+            cache['geocercas'] = api.get_all_geofences()
+        remotas = cache['geocercas']
+        if remotas is None and old_id:
+            _logger.warning('[GPS-GEO] ticket=%s consulta no disponible; se conserva geocerca=%s', ticket.name, old_id)
+            return not forzar and ticket.gps_geofence_device_id == device
+        anterior = remotas.get(old_id) if remotas is not None else None
+        # El snapshot puede haberse tomado antes de otra regeneración.
+        if old_id and anterior is None and remotas is not None:
+            remotas = api.get_all_geofences()
+            cache['geocercas'] = remotas
+            if remotas is None:
+                return not forzar and ticket.gps_geofence_device_id == device
+            anterior = remotas.get(old_id)
+        circulo = self._gps_area_circular(anterior.get('area')) if anterior else None
+        radio = ticket._gps_radio_llegada()
+        correcta = (circulo and abs(circulo[2] - radio) <= 1
+                    and self._haversine_metros(circulo[0], circulo[1],
+                                                ticket.equipo_latitud, ticket.equipo_longitud) <= 2
+                    and ticket.gps_geofence_device_id == device)
+        if correcta and not forzar:
+            return True
+        nuevo = ticket._geocerca_crear()
+        if not nuevo:
+            _logger.warning('[GPS-GEO] ticket=%s no se pudo regenerar; anterior=%s conservada',
+                            ticket.name, old_id)
+            return False
+        if remotas is not None:
+            remotas[nuevo] = {'id': nuevo, 'name': '%s - %s' % (ticket.name, ticket.partner_id.name or 'Cliente'),
+                              'area': 'CIRCLE(%s %s, %s)' % (ticket.equipo_latitud, ticket.equipo_longitud, radio)}
+        if old_id and old_id != nuevo and anterior:
+            propia = str(anterior.get('name') or '').startswith('%s - ' % ticket.name)
+            compartida = ticket.search_count([('id', '!=', ticket.id),
+                                               ('traccar_geofence_id', '=', old_id)])
+            if propia and not compartida:
+                if api.borrar_geocerca(old_id):
+                    remotas.pop(old_id, None)
+                else:
+                    ticket._registrar_evento('Geocerca anterior ID:%s no pudo retirarse; revisar en Traccar' % old_id)
+                    _logger.warning('[GPS-GEO] ticket=%s limpieza pendiente geocerca=%s', ticket.name, old_id)
+            else:
+                _logger.warning('[GPS-GEO] ticket=%s geocerca anterior=%s ajena o compartida; no se elimina', ticket.name, old_id)
+        _logger.info('[GPS-GEO] ticket=%s anterior=%s nueva=%s device=%s',
+                     ticket.name, old_id, nuevo, device)
+        return True
+
+    @api.model
+    def _gps_preparar_ubicacion_visita(self, visita, cache, tecnico=None):
+        """Verificación previa a movimiento/llegada, incluida la recuperación automática."""
+        if not visita._gps_sincronizar_ubicacion_desde_tickets():
+            return False
+        if not visita._gps_puede_sincronizar_ubicacion():
+            return True  # Nunca mover el destino después de una llegada.
+        tickets = visita.ticket_ids.filtered(lambda t: t.estado in ('nuevo', 'proceso', 'en_ruta')
+                                             and t.responsable and (not tecnico or t.responsable == tecnico))
+        # Un apoyo puede participar sin tener un ticket propio.
+        if not tickets:
+            return bool(tecnico and tecnico != visita.tecnico_id)
+        resultados = [t._gps_reconciliar_geocerca(cache) for t in tickets]
+        return all(resultados)
+
     def action_crear_geocerca_manual(self):
         self.ensure_one()
-        if self.traccar_geofence_id and not self._geocerca_borrar():
-            raise UserError('No se pudo retirar la geocerca anterior en Traccar.')
-        result = self._geocerca_crear()
-        if result:
-            return {
-                'type': 'ir.actions.client',
-                'tag': 'display_notification',
-                'params': {
-                    'title':   'Geocerca creada',
-                    'message': f'Geocerca ID:{result} creada y vinculada en Traccar.',
-                    'type':    'success',
-                },
-            }
-        return {
-            'type': 'ir.actions.client',
-            'tag': 'display_notification',
-            'params': {
-                'title':   'Error',
-                'message': 'No se pudo crear la geocerca. Revise logs.',
-                'type':    'warning',
-            },
-        }
+        if self.estado not in ('nuevo', 'proceso', 'en_ruta'):
+            raise UserError(_('Solo puede regenerar geocercas de tickets pendientes de llegada.'))
+        if not self.gps_visita_id and self.estado in ('nuevo', 'proceso'):
+            # Recuperar un vínculo faltante sin inventar una fecha de ruta.
+            self._gps_vincular_visita_si_corresponde()
+        visita = self.gps_visita_id
+        if visita:
+            if not visita._gps_puede_sincronizar_ubicacion():
+                raise UserError(_('La visita tiene evidencia de llegada/salida; no se cambia su geocerca.'))
+            if not visita._gps_sincronizar_ubicacion_desde_tickets():
+                raise UserError(_('Los equipos de esta visita no tienen una ubicación de sede coherente.'))
+        result = self._gps_reconciliar_geocerca({}, forzar=True)
+        return {'type': 'ir.actions.client', 'tag': 'display_notification',
+                'params': {'title': 'Geocerca regenerada' if result else 'Geocerca pendiente',
+                           'message': ('Geocerca ID:%s sincronizada desde el ticket y la visita.' % self.traccar_geofence_id
+                                       if result else 'No se pudo regenerar. Revise los registros; se conserva la referencia anterior.'),
+                           'type': 'success' if result else 'warning',
+                           'sticky': not result}}
 
     # ═══════════════════════════════════════════════════════════════
     #  CALCULO DE TIEMPOS
@@ -868,6 +988,7 @@ class TicketAlquilerTracking(models.Model):
         _logger.info('[GPS-DIAG] cron=113 vinculos_activos=%s devices_con_posicion=%s',
                      len(vinculos), sorted(posiciones))
         contadores = {'evaluados': 0, 'candidatas': 0, 'inicios': 0, 'errores': 0}
+        cache_geo = {}
 
         for vinculo in vinculos:
             contadores['evaluados'] += 1
@@ -914,6 +1035,10 @@ class TicketAlquilerTracking(models.Model):
                     _logger.info('[GPS-SECUENCIA] device=%s sin_siguiente_programada visita=%s estado=%s', device, visita.id, visita.estado)
                     Config.set_param(clave, '')
                     continue
+                if not self._gps_preparar_ubicacion_visita(visita, cache_geo, tecnico):
+                    Config.set_param(clave, '')
+                    _logger.warning('[GPS-BLOQUEO] movimiento visita=%s ubicación/geocerca pendiente', visita.id)
+                    continue
                 tickets = visita.ticket_ids.filtered(lambda t: t.responsable == tecnico and t.estado == 'proceso')
                 if (not tickets or not any(t.traccar_geofence_id for t in tickets)
                         or not visita._coordenadas_validas(visita.latitud, visita.longitud)):
@@ -930,13 +1055,17 @@ class TicketAlquilerTracking(models.Model):
                 contadores['candidatas'] += 1
 
                 actual = {'visita': visita.id, 'lat': lat, 'lon': lon,
-                          'ts': instante.isoformat(), 'pos_id': pos.get('id')}
+                          'ts': instante.isoformat(), 'pos_id': pos.get('id'),
+                          'sede': [visita.latitud, visita.longitud]}
                 previo_txt = Config.get_param(clave, default='')
                 try:
                     previo = json.loads(previo_txt) if previo_txt else None
                 except (ValueError, TypeError):
                     previo = None
                     _logger.warning('[GPS-DIAG] device=%s visita=%s anclaje_json_invalido', device, visita.id)
+                if previo and previo.get('visita') == visita.id and previo.get('sede') != actual['sede']:
+                    Config.set_param(clave, json.dumps(actual))
+                    continue
                 if not previo or previo.get('visita') != visita.id:
                     salida_txt = Config.get_param('sat.gps.encadenamiento.%s' % device, default='')
                     try:
@@ -950,7 +1079,7 @@ class TicketAlquilerTracking(models.Model):
                                 and 0 <= (instante - salida_dt).total_seconds() <= 600
                                 and 0 < (instante - anterior_dt).total_seconds() <= 600
                                 and str(ancla.get('pos_id')) != str(actual['pos_id'])):
-                            previo = dict(ancla, visita=visita.id)
+                            previo = dict(ancla, visita=visita.id, sede=actual['sede'])
                             Config.set_param(clave, json.dumps(previo))
                             _logger.info('[GPS-ENCADENAMIENTO] device=%s anterior=%s siguiente=%s anclaje_salida_reutilizado', device, salida['visita'], visita.id)
                     except (ValueError, TypeError, KeyError):
@@ -1057,6 +1186,7 @@ class TicketAlquilerTracking(models.Model):
                  ('visita_id.agenda', '<=', ahora + timedelta(days=1)),
         ])
         radio_llegada = self._gps_radio_llegada()
+        cache_geo = {}
         por_dispositivo = {}
         for participante in candidatos:
             if participante.tecnico_id == participante.visita_id.tecnico_id:
@@ -1082,6 +1212,9 @@ class TicketAlquilerTracking(models.Model):
                 lat, lon = float(pos['latitude']), float(pos['longitude'])
                 if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat == 0 and lon == 0):
                     continue
+                if participante.estado in ('programada', 'en_ruta'):
+                    if not self._gps_preparar_ubicacion_visita(visita, cache_geo, participante.tecnico_id):
+                        continue
                 if not visita._coordenadas_validas(visita.latitud, visita.longitud):
                     continue
                 precision = pos.get('accuracy')
@@ -1096,11 +1229,13 @@ class TicketAlquilerTracking(models.Model):
                 metros = self._haversine_metros(lat, lon, visita.latitud, visita.longitud)
                 clave = 'sat.gps.apoyo.%s.%s' % (device, participante.id)
                 actual = {'ts': instante.isoformat(), 'pos_id': pos.get('id'),
-                          'lat': lat, 'lon': lon, 'd': metros}
+                          'lat': lat, 'lon': lon, 'd': metros, 'sede': [visita.latitud, visita.longitud]}
                 previo_txt = Config.get_param(clave, default='')
                 try:
                     previo = json.loads(previo_txt) if previo_txt else {}
                 except (ValueError, TypeError):
+                    previo = {}
+                if previo.get('sede') != actual['sede']:
                     previo = {}
                 anterior = datetime.fromisoformat(previo['ts']) if previo.get('ts') else None
                 # Reutilizar exactamente el mismo fix no es una segunda lectura.
@@ -1191,6 +1326,7 @@ class TicketAlquilerTracking(models.Model):
         Vinculo = self.env['tecnico.dispositivo.gps'].sudo()
         Visita = self.env['sat.visita.tecnica'].sudo()
         confirmadas = 0
+        cache_geo = {}
         for vinculo in Vinculo.search([('activo', '=', True)]):
             device = vinculo.traccar_device_id
             try:
@@ -1224,7 +1360,12 @@ class TicketAlquilerTracking(models.Model):
                                  device, provision, visita.estado if visita else False)
                     continue
                 clave = 'sat.gps.presencia.%s.%s' % (device, visita.id)
-                ids_visita = {t.traccar_geofence_id for t in visita.ticket_ids if t.traccar_geofence_id}
+                if not self._gps_preparar_ubicacion_visita(visita, cache_geo, vinculo.user_id):
+                    _logger.warning('[GPS-BLOQUEO] llegada visita=%s ubicación/geocerca pendiente', visita.id)
+                    parametros.set_param(clave, '')
+                    continue
+                ids_visita = {t.traccar_geofence_id for t in visita.ticket_ids
+                              if t.traccar_geofence_id and t.responsable == vinculo.user_id}
                 if not visita.ticket_ids:
                     razon = 'visita_sin_tickets'
                 elif not visita._coordenadas_validas(visita.latitud, visita.longitud):
@@ -1267,7 +1408,8 @@ class TicketAlquilerTracking(models.Model):
                 if not pos_id:
                     _logger.info('[GPS-BLOQUEO] llegada visita=%s razon=posicion_sin_id', visita.id)
                     continue
-                actual = {'ts': fix_utc.isoformat(), 'pos_id': pos_id, 'radio': radio}
+                actual = {'ts': fix_utc.isoformat(), 'pos_id': pos_id, 'radio': radio,
+                          'sede': [visita.latitud, visita.longitud], 'geocercas': sorted(ids_visita)}
                 try:
                     previo = json.loads(parametros.get_param(clave, default='') or '{}')
                     primera = datetime.fromisoformat(previo['ts']) if isinstance(previo, dict) and previo.get('ts') else None
@@ -1276,6 +1418,8 @@ class TicketAlquilerTracking(models.Model):
                 # Reinicia evidencias antiguas del formato previo y cambios de radio.
                 if (not primera or primera.tzinfo is not None
                         or not previo.get('pos_id') or previo.get('radio') != radio
+                        or previo.get('sede') != actual['sede']
+                        or previo.get('geocercas') != actual['geocercas']
                         or (visita.fecha_en_ruta and primera < visita.fecha_en_ruta)
                         or (fix_utc - primera).total_seconds() > 300):
                     parametros.set_param(clave, json.dumps(actual))
@@ -1638,6 +1782,22 @@ class TicketAlquilerTracking(models.Model):
                             [(t.name, t.estado, t.gps_visita_id.id, t.traccar_geofence_id) for t in tickets_hoy])
             return resultado
         visita = visitas[0]
+        responsables = candidatos.mapped('responsable')
+        if len(responsables) != 1:
+            return resultado
+        if not self._gps_preparar_ubicacion_visita(visita, {}, responsables):
+            _logger.warning('[GPS-BLOQUEO] geofenceEnter visita=%s ubicación/geocerca pendiente', visita.id)
+            return resultado
+        candidatos = candidatos.filtered(lambda t: t.traccar_geofence_id == gid)
+        if not candidatos:
+            _logger.info('[GPS-BLOQUEO] geofenceEnter visita=%s evento de geocerca sustituida', visita.id)
+            return resultado
+        lat, lon = datos.get('latitude'), datos.get('longitude')
+        if (lat is not None and lon is not None
+                and (not visita._coordenadas_validas(lat, lon)
+                     or self._haversine_metros(float(lat), float(lon), visita.latitud, visita.longitud) > self._gps_radio_llegada())):
+            _logger.warning('[GPS-BLOQUEO] geofenceEnter visita=%s coordenadas fuera de sede; respaldo cron 114', visita.id)
+            return resultado
         ref = 'traccar-event:%s' % datos.get('eventId') if datos.get('eventId') else 'traccar-geofence:%s@%s' % (gid, fields.Datetime.to_string(fecha))
         tecnicos_evento = candidatos.mapped('responsable')
         if len(tecnicos_evento) != 1:
@@ -1743,6 +1903,9 @@ class TicketAlquilerTracking(models.Model):
             visita = Visita._gps_siguiente_visita_principal(tecnico, desde, hasta)
             if not visita or visita.estado != 'programada':
                 _logger.info('[GPS-MOVING] device=%s sin_siguiente_programada', device)
+                return resultado
+            if not self._gps_preparar_ubicacion_visita(visita, {}, tecnico):
+                _logger.warning('[GPS-MOVING] visita=%s ubicación/geocerca pendiente', visita.id)
                 return resultado
             tickets = visita.ticket_ids.filtered(lambda t: t.responsable == tecnico and t.estado == 'proceso')
             if (not tickets or not any(t.traccar_geofence_id for t in tickets)

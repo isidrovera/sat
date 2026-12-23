@@ -324,6 +324,63 @@ class SatVisitaTecnica(models.Model):
     # VALIDACIONES DE AGRUPACIÓN
     # ======================================================
 
+    def _gps_puede_sincronizar_ubicacion(self):
+        """Solo antes de la primera llegada física de cualquier participante."""
+        self.ensure_one()
+        return (
+            self.estado in ('programada', 'en_ruta')
+            and not self.fecha_llegada and not self.fecha_salida
+            and not any(p.fecha_llegada or p.fecha_salida
+                        for p in self.participante_ids)
+            and not any(t.fecha_llegada or t.fecha_salida_sitio
+                        for t in self.ticket_ids)
+        )
+
+    def _gps_sincronizar_ubicacion_desde_tickets(self):
+        """Sincroniza una sede inequívoca desde las coordenadas de los equipos.
+
+        No agrupa otras sedes, no toma el GPS del técnico como destino y no
+        altera registros con evidencia de llegada o retiro.
+        """
+        self.ensure_one()
+        if not self.ticket_ids:
+            return False
+        puntos = []
+        for ticket in self.ticket_ids:
+            if (ticket.partner_id != self.partner_id
+                    or ticket.responsable not in self.participante_ids.mapped('tecnico_id')
+                    or not self._coordenadas_validas(ticket.equipo_latitud, ticket.equipo_longitud)):
+                _logger.warning('[GPS-SEDE] visita=%s ticket=%s sin ubicación/vínculo válido',
+                                self.id, ticket.name)
+                return False
+            puntos.append((float(ticket.equipo_latitud), float(ticket.equipo_longitud)))
+        if any(self._distancia_metros(*a, *b) > DISTANCIA_SEDE_MAXIMA
+               for i, a in enumerate(puntos) for b in puntos[i + 1:]):
+            _logger.warning('[GPS-SEDE] visita=%s tickets en sedes distintas; requiere revisión', self.id)
+            return False
+        # Una sola máquina: su ubicación exacta. Grupo: centro de sus equipos.
+        lat = round(sum(p[0] for p in puntos) / len(puntos), 7)
+        lon = round(sum(p[1] for p in puntos) / len(puntos), 7)
+        valida = self._coordenadas_validas(self.latitud, self.longitud)
+        distancia = self._distancia_metros(self.latitud, self.longitud, lat, lon) if valida else None
+        if not self._gps_puede_sincronizar_ubicacion():
+            # En sitio o con historial: conservar el centro original.
+            coherente = valida and all(self._distancia_metros(self.latitud, self.longitud, *p)
+                                       <= DISTANCIA_SEDE_MAXIMA for p in puntos)
+            if not coherente:
+                _logger.warning('[GPS-SEDE] visita=%s ubicación histórica no se modifica', self.id)
+            return coherente
+        if distancia is None or distancia > 1.0:
+            anterior = (self.latitud, self.longitud)
+            self.sudo().write({'latitud': lat, 'longitud': lon})
+            self._registrar_evento('incidencia', 'odoo', detalle=(
+                'Ubicación GPS sincronizada desde tickets %s: %s → (%s, %s). '
+                'No se modificaron fechas ni estados físicos.' %
+                (', '.join(self.ticket_ids.mapped('name')), anterior, lat, lon)))
+            _logger.info('[GPS-SEDE] visita=%s centro corregido distancia_anterior=%s',
+                         self.id, distancia)
+        return True
+
     def _validar_tickets(self):
         self.ensure_one()
 
@@ -331,6 +388,9 @@ class SatVisitaTecnica(models.Model):
             raise UserError(_(
                 "La visita necesita al menos un ticket."
             ))
+        if not self._gps_sincronizar_ubicacion_desde_tickets():
+            raise UserError(_('No se puede verificar una sede única para los tickets de la visita. '
+                              'Revise las coordenadas y el cliente antes de continuar.'))
 
         for ticket in self.ticket_ids:
             if ticket.responsable not in self.participante_ids.mapped('tecnico_id'):
@@ -1342,6 +1402,11 @@ class TicketAlquilerVisita(models.Model):
                     'equipo_latitud', 'equipo_longitud',
                 ))):
             self._gps_vincular_visita_si_corresponde()
+        if (not self.env.context.get('sat_gps_vinculacion_interna')
+                and {'equipo_latitud', 'equipo_longitud', 'gps_visita_id'} & set(vals)):
+            for visita in self.mapped('gps_visita_id'):
+                if visita._gps_puede_sincronizar_ubicacion():
+                    visita._gps_sincronizar_ubicacion_desde_tickets()
         return result
 
 
