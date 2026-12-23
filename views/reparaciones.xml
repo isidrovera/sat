@@ -193,11 +193,12 @@
                         invisible="informe_generado">Pendiente</span>
                     </div>
                     <field name="informe"
-                      widget="html"
-                      readonly="not informe_generado or informe_desactualizado or estado_id in ('finalizado', 'entregada')"
-                      placeholder="El informe se generará aquí cuando presiones el botón 'Generar Informe'..."
-                      nolabel="1"
-                      options="{'style-inline': true, 'resizable': true}" />
+       widget="html"
+       readonly="not informe_generado or informe_desactualizado or estado_id in ('finalizado', 'entregada')"
+       nolabel="1"
+       colspan="2"
+       class="w-100"
+       options="{'style-inline': true, 'resizable': true}"/>
                   </group>
                   <group>
                     <field name="calidad_id"
