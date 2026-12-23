@@ -1022,6 +1022,24 @@ class TicketAlquilerTracking(models.Model):
         return True
 
     @api.model
+    def _gps_radio_llegada(self):
+        """Usa el radio configurado, sin superar la zona de permanencia."""
+        valor = self.env['ir.config_parameter'].sudo().get_param(
+            'traccar.geocerca_radio_metros', '150')
+        try:
+            radio = float(valor)
+            if not math.isfinite(radio) or radio <= 0:
+                raise ValueError('Radio no válido')
+        except (TypeError, ValueError):
+            _logger.warning('[GPS-LLEGADA] radio inválido=%s; se usa 150m', valor)
+            radio = 150.0
+        if radio > UMBRAL_METROS_SALIDA:
+            _logger.warning('[GPS-LLEGADA] radio configurado=%sm limitado a %sm '
+                            'para no contradecir el umbral de salida',
+                            radio, UMBRAL_METROS_SALIDA)
+        return min(radio, UMBRAL_METROS_SALIDA)
+
+    @api.model
     def _cron_gps_participantes_apoyo(self, posiciones, ahora):
         """Evalúa movimientos físicos de participantes que NO son el principal.
 
@@ -1034,9 +1052,11 @@ class TicketAlquilerTracking(models.Model):
             ('estado', 'in', ['programada', 'en_ruta', 'en_sitio']),
             # La salida del principal no implica que los apoyos ya se retiraron.
             ('visita_id.estado', '!=', 'cancelada'),
-            ('visita_id.agenda', '>=', ahora - timedelta(days=1)),
-            ('visita_id.agenda', '<=', ahora + timedelta(days=1)),
+            '|', ('estado', 'in', ['en_ruta', 'en_sitio']),
+            '&', ('visita_id.agenda', '>=', ahora - timedelta(days=1)),
+                 ('visita_id.agenda', '<=', ahora + timedelta(days=1)),
         ])
+        radio_llegada = self._gps_radio_llegada()
         por_dispositivo = {}
         for participante in candidatos:
             if participante.tecnico_id == participante.visita_id.tecnico_id:
@@ -1045,7 +1065,11 @@ class TicketAlquilerTracking(models.Model):
                 por_dispositivo.setdefault(participante.traccar_device_id, []).append(participante)
 
         for device, miembros in por_dispositivo.items():
-            # Sin selección inequívoca no atribuimos una ruta a un cliente.
+            # Una visita activa tiene prioridad sobre las futuras programadas.
+            # Nunca elegir arbitrariamente entre dos recorridos activos.
+            activos = [m for m in miembros if m.estado in ('en_ruta', 'en_sitio')]
+            if activos:
+                miembros = activos
             if len(miembros) != 1:
                 _logger.warning('[GPS-APOYO] device=%s candidatas=%s, se omite', device, [m.id for m in miembros])
                 continue
@@ -1108,12 +1132,31 @@ class TicketAlquilerTracking(models.Model):
                     actual['serie'] = 0
 
                 elif participante.estado == 'en_ruta':
-                    # Llegada: dos posiciones recientes en radio de 100 metros.
-                    serie = (serie + 1) if metros <= 100 else 0
-                    actual['serie'] = serie
-                    if serie >= 2 and participante.fecha_en_ruta and instante >= participante.fecha_en_ruta:
-                        participante.registrar_llegada(instante, 'traccar', referencia)
+                    # Dos posiciones distintas dentro del radio de llegada.
+                    _logger.info('[GPS-APOYO] llegada device=%s participante=%s visita=%s '
+                                 'distancia=%.1fm radio=%.1fm precision=%s',
+                                 device, participante.id, visita.id, metros, radio_llegada, precision)
+                    if not participante.fecha_en_ruta or instante < participante.fecha_en_ruta:
                         actual['serie'] = 0
+                    elif metros > radio_llegada:
+                        actual['serie'] = 0
+                    elif (anterior and previo.get('serie', 0) >= 1
+                          and float(previo.get('d', float('inf'))) <= radio_llegada
+                          and intervalo < 20):
+                        # Conservar la primera lectura; no reiniciar cada <20s.
+                        continue
+                    else:
+                        # No contar una lectura anterior al inicio de ruta.
+                        if (not anterior or anterior < participante.fecha_en_ruta
+                                or float(previo.get('d', float('inf'))) > radio_llegada):
+                            serie = 0
+                        actual['serie'] = serie + 1
+                        if actual['serie'] >= 2:
+                            with self.env.cr.savepoint():
+                                participante.registrar_llegada(instante, 'traccar', referencia)
+                            _logger.info('[GPS-APOYO] llegada confirmada participante=%s visita=%s',
+                                         participante.id, visita.id)
+                            actual['serie'] = 0
 
                 elif participante.estado == 'en_sitio':
                     # Retiro: tres observaciones consecutivas fuera de 150 m,
@@ -1130,90 +1173,135 @@ class TicketAlquilerTracking(models.Model):
 
     @api.model
     def cron_gps_detectar_llegada(self):
-        """Detecta presencia confirmada mediante DOS posiciones recientes distintas.
+        """Confirma llegada mediante dos posiciones recientes y distintas.
 
-        Si el webhook geofenceEnter no llegó (p.ej. técnico ya estaba dentro),
-        permite registrar el instante de la segunda observación, NUNCA la hora
-        histórica de entrada. No altera tickets sin visita vinculada o ante
-        varias visitas candidatas. No usa coordenadas de otra geocerca.
+        Respeta la visita activa y la sede asignada. Si Traccar no informa
+        pertenencia a geocercas, usa dos mediciones dentro del radio de la
+        visita con geocerca registrada; nunca usa coordenadas de otra sede.
         """
         posiciones = self.env['traccar.api.service'].get_all_positions()
         if not posiciones:
             _logger.warning('[CRON-LLEGADA] sin posiciones GPS')
             return True
         ahora = fields.Datetime.now()
-        _logger.info('[CRON-LLEGADA] INICIO devices_posiciones=%s', sorted(posiciones))
+        radio = self._gps_radio_llegada()
+        _logger.info('[CRON-LLEGADA] INICIO devices_posiciones=%s radio=%.1fm',
+                     sorted(posiciones), radio)
         parametros = self.env['ir.config_parameter'].sudo()
         Vinculo = self.env['tecnico.dispositivo.gps'].sudo()
         Visita = self.env['sat.visita.tecnica'].sudo()
+        confirmadas = 0
         for vinculo in Vinculo.search([('activo', '=', True)]):
+            device = vinculo.traccar_device_id
             try:
-                pos = posiciones.get(vinculo.traccar_device_id)
+                pos = posiciones.get(device)
                 if not self._gps_posicion_valida(pos, max_edad_min=5):
                     _logger.info('[GPS-BLOQUEO] llegada device=%s razon=posicion_invalida_o_antigua fix=%s',
-                                 vinculo.traccar_device_id, pos.get('fixTime') if pos else None)
+                                 device, pos.get('fixTime') if pos else None)
                     continue
-                lat = pos.get('latitude')
-                lon = pos.get('longitude')
-                if lat is None or lon is None:
+                lat, lon = pos.get('latitude'), pos.get('longitude')
+                if not Visita._coordenadas_validas(lat, lon):
+                    _logger.warning('[GPS-BLOQUEO] llegada device=%s razon=coordenadas_gps_invalidas', device)
                     continue
                 lat, lon = float(lat), float(lon)
-                if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-                    continue
                 precision = pos.get('accuracy')
                 if precision is None:
                     precision = (pos.get('attributes') or {}).get('accuracy')
-                if precision is not None and float(precision) > 100:
+                if precision is not None and (not math.isfinite(float(precision))
+                                              or not 0 <= float(precision) <= 100):
+                    _logger.info('[GPS-BLOQUEO] llegada device=%s razon=precision_insuficiente accuracy=%s', device, precision)
                     continue
                 fix = datetime.fromisoformat(str(pos['fixTime']).replace('Z', '+00:00'))
                 fix_utc = fix.astimezone(timezone.utc).replace(tzinfo=None)
                 if fix_utc > ahora + timedelta(minutes=2):
+                    _logger.info('[GPS-BLOQUEO] llegada device=%s razon=fix_futuro', device)
                     continue
                 desde, hasta = self._get_rango_hoy()
                 visita = Visita._gps_siguiente_visita_principal(vinculo.user_id, desde, hasta)
                 if not visita or visita.estado not in ('programada', 'en_ruta'):
+                    provision = visita.id if visita else False
+                    _logger.info('[GPS-BLOQUEO] llegada device=%s razon=sin_visita_principal_elegible visita=%s estado=%s',
+                                 device, provision, visita.estado if visita else False)
                     continue
-                clave = 'sat.gps.presencia.%s.%s' % (vinculo.traccar_device_id, visita.id)
-                if (not visita.ticket_ids or not visita._coordenadas_validas(visita.latitud, visita.longitud)
-                        or self._haversine_metros(lat, lon, visita.latitud, visita.longitud) > 100
-                        or not any(t.traccar_geofence_id for t in visita.ticket_ids)):
-                    parametros.set_param(clave, '')
-                    continue
-                # Verificar además la geocerca efectiva del ticket (no otro círculo).
-                gids = (pos.get('geofenceIds') if isinstance(pos.get('geofenceIds'), list) else None)
+                clave = 'sat.gps.presencia.%s.%s' % (device, visita.id)
                 ids_visita = {t.traccar_geofence_id for t in visita.ticket_ids if t.traccar_geofence_id}
-                if gids is not None and not ids_visita.intersection(set(gids)):
-                    _logger.info('[GPS-BLOQUEO] llegada visita=%s razon=geocerca_no_corresponde gps_ids=%s visita_ids=%s',
-                                 visita.id, gids, sorted(ids_visita))
+                if not visita.ticket_ids:
+                    razon = 'visita_sin_tickets'
+                elif not visita._coordenadas_validas(visita.latitud, visita.longitud):
+                    razon = 'coordenadas_visita_invalidas'
+                elif not ids_visita:
+                    razon = 'visita_sin_geocerca'
+                else:
+                    razon = False
+                if razon:
+                    _logger.warning('[GPS-BLOQUEO] llegada device=%s visita=%s razon=%s',
+                                    device, visita.id, razon)
                     parametros.set_param(clave, '')
                     continue
-                clave = 'sat.gps.presencia.%s.%s' % (vinculo.traccar_device_id, visita.id)
-                anterior = parametros.get_param(clave, default='')
-                # Los puntos deben ser distintos y separados al menos 20 segundos.
-                if not anterior:
-                    parametros.set_param(clave, fix_utc.isoformat())
-                    _logger.info('[GPS-DIAG] llegada visita=%s primera_observacion=%s', visita.id, fix_utc)
+                metros = self._haversine_metros(lat, lon, visita.latitud, visita.longitud)
+                gids = pos.get('geofenceIds')
+                gids = set(gids) if isinstance(gids, list) else set()
+                _logger.info('[GPS-DIAG] llegada device=%s visita=%s estado=%s distancia=%.1fm '
+                             'radio=%.1fm precision=%s gps_ids=%s visita_ids=%s fix=%s',
+                             device, visita.id, visita.estado, metros, radio, precision,
+                             sorted(gids), sorted(ids_visita), fix_utc)
+                if metros > radio:
+                    _logger.info('[GPS-BLOQUEO] llegada visita=%s razon=fuera_radio distancia=%.1fm radio=%.1fm',
+                                 visita.id, metros, radio)
+                    parametros.set_param(clave, '')
                     continue
-                try:
-                    primera = datetime.fromisoformat(anterior)
-                except (ValueError, TypeError):
-                    primera = False
-                if not primera or (fix_utc - primera).total_seconds() > 300 or fix_utc < primera:
-                    parametros.set_param(clave, fix_utc.isoformat())
+                # Una geocerca explícitamente distinta sigue siendo un bloqueo.
+                # Una lista vacía/no informada no invalida la evidencia por distancia.
+                if gids and not ids_visita.intersection(gids):
+                    _logger.info('[GPS-BLOQUEO] llegada visita=%s razon=geocerca_no_corresponde gps_ids=%s visita_ids=%s',
+                                 visita.id, sorted(gids), sorted(ids_visita))
+                    parametros.set_param(clave, '')
                     continue
-                if (fix_utc - primera).total_seconds() < 20:
-                    _logger.info('[GPS-BLOQUEO] llegada visita=%s razon=segunda_observacion_menor_20s', visita.id)
-                    continue
+                if not gids:
+                    _logger.info('[GPS-DIAG] llegada visita=%s geocerca_no_informada; verificación por distancia', visita.id)
                 if visita.fecha_en_ruta and fix_utc < visita.fecha_en_ruta:
                     _logger.info('[GPS-BLOQUEO] llegada visita=%s razon=fix_anterior_inicio_ruta', visita.id)
+                    parametros.set_param(clave, '')
                     continue
-                referencia = 'traccar-position:%s@%s' % (pos.get('id'), fix_utc.isoformat())
-                _logger.info('[GPS-TRANSICION] llegada intento visita=%s fecha=%s referencia=%s',
-                             visita.id, fix_utc, referencia)
-                if visita.registrar_llegada_verificada(fix_utc, referencia, 'traccar'):
-                    visita.ticket_ids.filtered(lambda t: t.responsable == visita.tecnico_id and
-                        t.estado in ('proceso', 'en_ruta')).action_en_sitio(
-                            notificar=False, fecha_evento=fix_utc)
+                pos_id = str(pos.get('id') or '')
+                if not pos_id:
+                    _logger.info('[GPS-BLOQUEO] llegada visita=%s razon=posicion_sin_id', visita.id)
+                    continue
+                actual = {'ts': fix_utc.isoformat(), 'pos_id': pos_id, 'radio': radio}
+                try:
+                    previo = json.loads(parametros.get_param(clave, default='') or '{}')
+                    primera = datetime.fromisoformat(previo['ts']) if isinstance(previo, dict) and previo.get('ts') else None
+                except (ValueError, TypeError, KeyError):
+                    previo, primera = {}, None
+                # Reinicia evidencias antiguas del formato previo y cambios de radio.
+                if (not primera or primera.tzinfo is not None
+                        or not previo.get('pos_id') or previo.get('radio') != radio
+                        or (visita.fecha_en_ruta and primera < visita.fecha_en_ruta)
+                        or (fix_utc - primera).total_seconds() > 300):
+                    parametros.set_param(clave, json.dumps(actual))
+                    _logger.info('[GPS-DIAG] llegada visita=%s primera_observacion=%s pos_id=%s',
+                                 visita.id, fix_utc, pos_id)
+                    continue
+                intervalo = (fix_utc - primera).total_seconds()
+                if intervalo <= 0 or pos_id == previo.get('pos_id'):
+                    _logger.info('[GPS-BLOQUEO] llegada visita=%s razon=posicion_repetida_o_anterior', visita.id)
+                    continue
+                if intervalo < 20:
+                    _logger.info('[GPS-BLOQUEO] llegada visita=%s razon=segunda_observacion_menor_20s intervalo=%.1fs',
+                                 visita.id, intervalo)
+                    continue
+                referencia = 'traccar-position:%s@%s' % (pos_id, fix_utc.isoformat())
+                _logger.info('[GPS-TRANSICION] llegada intento visita=%s fecha=%s referencia=%s intervalo=%.1fs',
+                             visita.id, fix_utc, referencia, intervalo)
+                # La visita y los tickets deben quedar consistentes ante un error.
+                with self.env.cr.savepoint():
+                    llegada = visita.registrar_llegada_verificada(fix_utc, referencia, 'traccar')
+                    if llegada:
+                        visita.ticket_ids.filtered(lambda t: t.responsable == visita.tecnico_id and
+                            t.estado in ('proceso', 'en_ruta')).action_en_sitio(
+                                notificar=False, fecha_evento=fix_utc)
+                if llegada:
+                    confirmadas += 1
                     grupo = visita.ticket_ids.filtered(lambda t: t.responsable == visita.tecnico_id and t.estado == 'en_sitio')
                     if grupo:
                         try:
@@ -1221,10 +1309,12 @@ class TicketAlquilerTracking(models.Model):
                         except Exception:
                             _logger.exception('[GPS] Error avisando llegada visita=%s', visita.id)
                     _logger.info('[CRON-LLEGADA] Llegada observada por doble posición: visita=%s tecnico=%s', visita.id, vinculo.user_id.id)
+                else:
+                    _logger.warning('[GPS-BLOQUEO] llegada visita=%s razon=registro_llegada_rechazado', visita.id)
                 parametros.set_param(clave, '')
             except Exception:
                 _logger.exception('[CRON-LLEGADA] Error verificando técnico %s; no se modificó llegada por esta observación', vinculo.user_id.id)
-        _logger.info('[CRON-LLEGADA] FIN')
+        _logger.info('[CRON-LLEGADA] FIN confirmadas=%s', confirmadas)
         return True
 
     @api.model
