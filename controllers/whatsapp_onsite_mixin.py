@@ -854,7 +854,7 @@ class WhatsAppOnsiteMixin:
                     and session.active_company_id == partner.whatsapp_active_company_id):
                 media = request.env["whatsapp.media"].sudo().browse(
                     context.get("openwa_draft_media_id") or 0).exists()
-                saved = self._onsite_owned_photo(media, partner, session)
+                saved = self._onsite_owned_photo(media, partner, session) and media.company_id == partner.whatsapp_active_company_id
                 session.advance_state("awaiting_service_photo", {
                     "machine_id": machine.id, "machine_label": machine_label,
                     "form_url": link, "service_description": context["openwa_draft_description"],
@@ -968,7 +968,8 @@ class WhatsAppOnsiteMixin:
             if self._onsite_gateway_verified(partner) and context.get("openwa_preloaded_photo"):
                 if self._is_yes(text_clean) and (payload or {}).get("message_type") == "text":
                     media = request.env["whatsapp.media"].sudo().browse(context.get("media_id") or 0).exists()
-                    if not self._onsite_owned_photo(media, partner, session):
+                    if (not self._onsite_owned_photo(media, partner, session)
+                            or media.company_id != partner.whatsapp_active_company_id):
                         return "No pude recuperar la foto anterior. Reenvíala o escribe *NO* para continuar sin foto."
                 elif self._is_no(text_clean) and (payload or {}).get("message_type") == "text":
                     media = False

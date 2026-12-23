@@ -659,6 +659,79 @@ class WhatsAppProcessMixin:
             "select_company", "chat", "resume", "human", "thanks", "goodbye",
         }
 
+    def _openwa_company_operation(self, partner, session, incoming_message, payload):
+        # Borrador privado mientras se elige empresa. No registrar operaciones.
+        gateway = getattr(self, '_gateway_context', None)
+        if not callable(gateway) or gateway() != partner.id:
+            return {}
+        ctx = request.env.context
+        chat_id = ctx.get('sat_openwa_chat_id')
+        if not chat_id:
+            return {}
+        saved = self._get_session_context_safe(session).get('openwa_pending_company_operation') or {}
+        if (saved.get('chat_id') != chat_id or saved.get('partner_id') != partner.id
+                or saved.get('session_id') != session.id):
+            saved = {}
+        intent = ctx.get('sat_openwa_deferred_intent')
+        if intent not in ('onsite_service', 'toner'):
+            return saved
+        if saved and saved.get('intent') != intent:
+            return saved
+        description = self._onsite_customer_description(payload.get('message')) if intent == 'onsite_service' else False
+        if description:
+            saved['description'] = saved.get('description') or description
+        if intent == 'onsite_service' and ctx.get('sat_openwa_photo_data'):
+            # El adjunto entrante ya fue registrado junto al mensaje.
+            for media in incoming_message.media_ids:
+                if (self._onsite_owned_photo(media, partner, session)
+                        and not media.related_model and not media.related_res_id
+                        and media.message_id == incoming_message):
+                    media.write({'company_id': False})
+                    saved['media_id'] = media.id
+                    saved['media_message_id'] = incoming_message.id
+                    break
+        saved.update(intent=intent, chat_id=chat_id, partner_id=partner.id,
+                     session_id=session.id)
+        return saved
+
+    def _openwa_resume_company_operation(self, pending, partner, session, identifiers, prefix):
+        # Tras una elección válida, iniciar solo el borrador original.
+        gateway = getattr(self, '_gateway_context', None)
+        company = partner.whatsapp_active_company_id
+        if (not pending or not callable(gateway) or gateway() != partner.id
+                or pending.get('chat_id') != request.env.context.get('sat_openwa_chat_id')
+                or pending.get('partner_id') != partner.id or pending.get('session_id') != session.id
+                or session.current_flow != 'none'
+                or not company or company not in self._ai_authorized_companies(partner)
+                or session.active_company_id != company
+                or partner.whatsapp_requires_company_selection
+                or not partner.whatsapp_can_create_ticket_effective):
+            return prefix
+        heading = '✅ *Empresa seleccionada*\n\n🏢 ' + company.name + '\n\n'
+        if pending.get('intent') == 'toner':
+            return heading + self._start_toner_flow(partner, session, identifiers)
+        if pending.get('intent') != 'onsite_service':
+            return prefix
+        old_initial = request.env.context.get('sat_openwa_initial_onsite')
+        old_data = request.env.context.get('sat_openwa_photo_data')
+        old_mime = request.env.context.get('sat_openwa_photo_mime')
+        request.update_context(sat_openwa_initial_onsite=True, sat_openwa_photo_data=False,
+                               sat_openwa_photo_mime=False)
+        try:
+            reply = self._start_onsite_flow(partner, session, identifiers,
+                                            payload={'message': pending.get('description') or ''})
+        finally:
+            request.update_context(sat_openwa_initial_onsite=old_initial,
+                                   sat_openwa_photo_data=old_data, sat_openwa_photo_mime=old_mime)
+        if pending.get('media_id') and session.current_flow == 'onsite':
+            media = request.env['whatsapp.media'].sudo().browse(pending['media_id']).exists()
+            if (self._onsite_owned_photo(media, partner, session)
+                    and not media.company_id and not media.related_model and not media.related_res_id
+                    and media.message_id.id == pending.get('media_message_id')):
+                media.write({'company_id': company.id})
+                session.update_context({'openwa_draft_media_id': media.id})
+        return heading + reply
+
     def _process_whatsapp_conversation(self, endpoint, payload, identifiers, start_ts=False):
         payload = payload or {}
         identifiers = identifiers or {}
@@ -1219,11 +1292,23 @@ class WhatsAppProcessMixin:
                 "[omitido]",
             )
 
-            reply = self._continue_company_selection(
-                partner,
-                session,
-                message_text,
-            )
+            pending = self._openwa_company_operation(partner, session, incoming_message, payload)
+            options = self._get_session_context_safe(session).get('company_options') or []
+            gateway = getattr(self, '_gateway_context', None)
+            verified = callable(gateway) and gateway() == partner.id
+            index = self._parse_menu_index(message_text) if verified else False
+            selected_id = options[index - 1].get('id') if index and 1 <= index <= len(options) else False
+            if selected_id and selected_id not in self._ai_authorized_companies(partner).ids:
+                reply = 'Esa empresa ya no está autorizada. Selecciona otra empresa o escribe CANCELAR.'
+                selected_id = False
+            elif request.env.context.get('sat_openwa_deferred_intent') and pending:
+                reply = self._company_selection_message(partner, session=session)
+            else:
+                reply = self._continue_company_selection(partner, session, message_text)
+            if pending and session.current_flow == 'registration' and session.conversation_state == 'awaiting_company_selection':
+                session.update_context({'openwa_pending_company_operation': pending})
+            elif pending and selected_id and partner.whatsapp_active_company_id.id == selected_id:
+                reply = self._openwa_resume_company_operation(pending, partner, session, identifiers, reply)
 
             emitted = self._emit_bot_reply(
                 session=session,
@@ -1263,10 +1348,13 @@ class WhatsAppProcessMixin:
                 session.id if session else False,
             )
 
-            reply = self._company_selection_message(
-                partner,
-                session=session,
-            )
+            pending = self._openwa_company_operation(partner, session, incoming_message, payload)
+            reply = self._company_selection_message(partner, session=session)
+            if pending and session.current_flow == 'registration' and session.conversation_state == 'awaiting_company_selection':
+                session.update_context({'openwa_pending_company_operation': pending})
+                reply = 'Entendido. Para continuar con tu solicitud, selecciona la empresa.\n\n' + reply
+            elif pending and session.current_flow == 'none':
+                reply = self._openwa_resume_company_operation(pending, partner, session, identifiers, reply)
 
             emitted = self._emit_bot_reply(
                 session=session,
@@ -1723,6 +1811,14 @@ class WhatsAppProcessMixin:
                 "found": True, "intent": "onsite_service", "action": "start_flow_onsite",
                 "target_flow": "onsite", "source": "verified_onsite_caption",
             }
+
+        verified_operation = request.env.context.get('sat_openwa_verified_operation')
+        if (callable(gateway) and gateway() == partner.id and session.current_flow == 'none'
+                and verified_operation in ('onsite_service', 'toner', 'remote_service')):
+            target = {'onsite_service': 'onsite', 'toner': 'toner', 'remote_service': 'remote'}[verified_operation]
+            intent_result = {'found': True, 'intent': verified_operation,
+                             'action': 'start_flow_' + target, 'target_flow': target,
+                             'source': 'verified_menu_option'}
 
         _logger.info(
             "[WA-HOURS] Intención detectada antes de validar disponibilidad | "

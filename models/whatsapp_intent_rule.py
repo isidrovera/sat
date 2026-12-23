@@ -837,6 +837,8 @@ class WhatsappIntentRule(models.Model):
             "menu": "menu", "inicio": "menu", "opciones": "menu", "ayuda": "menu",
             "atras": "back", "volver": "back", "regresar": "back", "retroceder": "back",
             "cancelar": "cancel", "cancela": "cancel", "anular": "cancel",
+            "continuar": "resume", "retomar": "resume", "continuemos": "resume",
+            "cambiar empresa": "select_company", "ver empresa": "select_company",
         }
         if text in commands:
             return dict(result, route="command", intent=commands[text])

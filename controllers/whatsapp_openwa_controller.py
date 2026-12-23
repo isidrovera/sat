@@ -46,6 +46,11 @@ class OpenWAGateway(WhatsAppPartnerApiController):
     def _emit_bot_reply(self, *args, **kwargs):
         if self._gateway_context():
             kwargs['create_outbox'] = False  # Un único emisor: n8n, nunca el outbox anterior.
+            if isinstance(kwargs.get('payload'), dict):
+                kwargs['payload'] = {k: v for k, v in kwargs['payload'].items()
+                                     if k not in ('media_type', 'media_id', 'external_media_id', 'media_url',
+                                                  'url', 'media_mimetype', 'mimetype', 'caption', 'filename', 'file_name')}
+                kwargs['payload']['message_type'] = 'text'
         return super()._emit_bot_reply(*args, **kwargs)
 
     def _allowed_machines(self, partner):
@@ -772,13 +777,32 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                             +str(partner.whatsapp_active_company_id.id if partner.whatsapp_active_company_id and partner.whatsapp_active_company_id in self._ai_authorized_companies(partner) else 0),
                 'conversationContext': self._agent_conversation_context(partner, active, event)}
 
+    @staticmethod
+    def _is_main_attention_menu(text):
+        # Recognize actual numbered menu options, not a particular heading.
+        labels = {1: r'\btoner\b', 2: r'\bservicio tecnico\b',
+                  3: r'\basistencia remota\b', 4: r'\bhablar\b.*\btecnico\b',
+                  5: r'\bempresa\b'}
+        found = set()
+        for line in str(text or '').splitlines():
+            line = ''.join(c for c in unicodedata.normalize('NFKD', line.casefold())
+                           if not unicodedata.combining(c))
+            match = re.match(r'^\s*\*?([1-5])[.)]?\*?\s+(.+)$', line)
+            if match and re.search(labels[int(match.group(1))], match.group(2)):
+                found.add(int(match.group(1)))
+        return found == set(labels)
+
     def _conversation_route(self, event, session):
         previous = request.env['sat.openwa.event'].sudo().search([
             ('chat_id','=',event.chat_id.id), ('direction','=','in'),
             ('id','<',event.id), ('status','=','sent')], order='id desc', limit=1)
-        menu_active = bool(previous and previous.response and
-                           previous.response.startswith('*Menú de atención*') and
-                           previous.write_date and previous.write_date >= fields.Datetime.now()-timedelta(minutes=15))
+        menu_active = bool(previous and previous.identity_status == 'registered'
+                           and previous.session_key == event.session_key
+                           and previous.outbound_key
+                           and (not previous.context_partner_id or previous.context_partner_id == event.chat_id.partner_id)
+                           and (not previous.context_company_id or previous.context_company_id == event.chat_id.partner_id.whatsapp_active_company_id)
+                           and self._is_main_attention_menu(previous.response)
+                           and previous.write_date and previous.write_date >= fields.Datetime.now()-timedelta(minutes=15))
         context = self._get_session_context_safe(session)
         result = request.env['whatsapp.intent.rule'].sudo()._conversation_route(
             event.message or '', current_flow=session.current_flow if session else 'none',
@@ -870,6 +894,20 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                   'companySelectionRequired': bool(partner.whatsapp_requires_company_selection),
                   'canCreateRequest': bool(partner.whatsapp_can_create_ticket_effective),
                   'canRequestHuman': bool(partner.whatsapp_allow_human_transfer)}
+        if (session and event and session.partner_id == partner
+                and session.conversation_state == 'awaiting_company_selection'
+                and not session.is_conversation_expired()):
+            pending = self._get_session_context_safe(session).get('openwa_pending_company_operation') or {}
+            if (pending.get('chat_id') == event.chat_id.id and pending.get('partner_id') == partner.id
+                    and pending.get('session_id') == session.id
+                    and pending.get('intent') in ('onsite_service', 'toner')):
+                pending_description = pending.get('description') or ''
+                result['pendingRequest'] = {
+                    'flow': 'onsite' if pending['intent'] == 'onsite_service' else 'toner',
+                    'step': 'awaiting_company_selection',
+                    'description': pending_description[:600] if self._history_text_safe(pending_description) else '',
+                    'hasPhoto': bool(pending.get('media_id')),
+                }
         if company and company in authorized:
             if event:
                 result['history'] = request.env['sat.openwa.event'].sudo()._agent_history(
@@ -911,6 +949,15 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             return 'No tienes una solicitud en curso. ¿En qué puedo ayudarte?'
         partner = partner or event.chat_id.partner_id
         step = session.conversation_state
+        if step == 'awaiting_company_selection' and partner and session.partner_id == partner:
+            options = self._get_session_context_safe(session).get('company_options') or []
+            allowed = self._ai_authorized_companies(partner)
+            lines = ['🏢 *Seleccionar empresa*', 'Elige la empresa para continuar:']
+            for idx, option in enumerate(options, 1):
+                if isinstance(option, dict) and option.get('id') in allowed.ids:
+                    lines.append('*%s.* %s' % (idx, option.get('name') or 'Empresa'))
+            lines.append('Responde con el número correspondiente o escribe CANCELAR.')
+            return '\n'.join(lines)
         if step in ('awaiting_machine_selection_toner', 'awaiting_machine_selection_onsite'):
             options = self._machine_selection_options(partner, session) if partner else []
             if not options:
@@ -1089,7 +1136,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                           'buenas noches', 'area tecnica', 'servicio tecnico', 'soporte tecnico',
                           'tecnico', 'confirmo', 'continuar', 'retomar', 'continuemos'}:
             return False
-        if re.fullmatch(r'(?:por favor |quiero |necesito |quisiera |solicito |deseo |me gustaria )?(?:un |una |el |la )?(?:servicio tecnico|visita tecnica|tecnico|mantenimiento|soporte tecnico)(?: por favor)?', normalized):
+        if re.fullmatch(r'(?:por favor |quiero |necesito |quisiera |solicito |deseo |me gustaria )?(?:registrar |solicitar |pedir )?(?:un |una |el |la )?(?:servicio tecnico|visita tecnica|tecnico|mantenimiento|soporte tecnico)(?: por favor)?', normalized):
             return False
         if re.match(r'^(?:no quiero|no necesito|no deseo|no solicito|no registrar)\b', normalized):
             return False
@@ -1105,7 +1152,8 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         print_topic = re.search(r'\b(?:impresion(?:es)?|imprim\w*|impresora\w*|fotocopia\w*|copia\w*|hoja\w*|papel|equipo|maquina)\b', normalized)
         defect = re.search(r'\b(?:manch\w*|ray\w*|borros\w*|suci\w*|lineas?|bandas?|palid\w*|atasc\w*|arrug\w*|defect\w*|falla\w*|error\w*|no funciona|no sale\w*)\b', normalized)
         direct = re.search(r'\b(?:no imprime|no copia|no escanea|atasco de papel|atasca papel|impresiones manchadas)\b', normalized)
-        if direct or (print_topic and defect):
+        quality = re.search(r'\b(?:negro|color|colores|toner|impresion(?:es)?)\b.{0,50}\b(?:palid\w*|muy clar\w*|mas clar\w*|desvanecid\w*|tenue\w*|sin intensidad|no sale\w*)\b', normalized)
+        if (direct or (print_topic and defect) or quality) and self._onsite_customer_description(original):
             return original
         return False
 
@@ -1138,8 +1186,28 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                        and self._is_yes(event.message or '') and self._recent_service_offer(event, partner))
         initial_issue = original_description if (explicit_issue or intent == 'onsite_service') else False
         initial_onsite = bool(can_start and (initial_issue or offered))
+        company_wait = bool(active and current.current_flow == 'registration'
+                            and current.conversation_state == 'awaiting_company_selection')
+        needs_company = bool(company_wait or partner.whatsapp_requires_company_selection
+                             or not partner.whatsapp_active_company_id)
+        deferred_intent = False
+        if (needs_company and (not active or company_wait) and not pending_human
+                and partner.whatsapp_can_create_ticket_effective
+                and event.message_type in ('text', 'image')):
+            if initial_issue and route['route'] not in ('command','menu_option','social'):
+                deferred_intent = 'onsite_service'
+            elif event.message_type == 'text':
+                candidate = route.get('intent') if route['route'] == 'menu_option' else intent
+                if candidate in ('onsite_service','toner') and route['route'] not in ('command','social'):
+                    deferred_intent = candidate
+            pending = context.get('openwa_pending_company_operation') or {}
+            if (deferred_intent and pending.get('intent') and pending['intent'] != deferred_intent
+                    and pending.get('chat_id') == chat.id):
+                return self._ready(event, 'Tenemos una solicitud pendiente de selección de empresa. Elige la empresa o escribe CANCELAR para iniciar otra.')
         if initial_onsite:
             intent = 'onsite_service'
+        elif deferred_intent:
+            intent = deferred_intent
         if (active and current.current_flow in ('onsite', 'toner')
                 and current.active_company_id == partner.whatsapp_active_company_id
                 and partner.whatsapp_active_company_id in companies
@@ -1172,8 +1240,8 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                     and context.get('openwa_preloaded_photo')
                     and (self._is_yes(event.message or '') or self._is_no(event.message or ''))):
                 intent = 'flow_input'
-            elif initial_onsite:
-                intent = 'onsite_service'
+            elif initial_onsite or deferred_intent:
+                intent = deferred_intent or 'onsite_service'
             elif route['route'] in ('command','menu_option','social'):
                 intent = route['intent']
             elif route['route'] == 'flow_input':
@@ -1181,9 +1249,12 @@ class OpenWAGateway(WhatsAppPartnerApiController):
             elif (active or pending_human) and (self._is_yes(event.message) or self._is_no(event.message)):
                 intent = 'flow_input'
             if intent == 'menu':
-                if active or pending_human:
+                if company_wait:
+                    intent = 'flow_input'
+                elif active or pending_human:
                     return self._ready(event, 'Tienes una solicitud pendiente. Puedes continuarla, escribir CANCELAR o preguntar directamente por otro tema.')
-                return self._ready(event, '*Menú de atención*\n\n*1.* 🖨️ Solicitar tóner\n*2.* 🛠️ Servicio técnico\n*3.* 💻 Asistencia remota\n*4.* 👨‍🔧 Hablar con un técnico\n*5.* 🏢 Consultar o cambiar empresa\n\nSelecciona una opción o cuéntame qué necesitas.')
+                else:
+                    return self._ready(event, '*Menú de atención*\n\n*1.* 🖨️ Solicitar tóner\n*2.* 🛠️ Servicio técnico\n*3.* 💻 Asistencia remota\n*4.* 👨‍🔧 Hablar con un técnico\n*5.* 🏢 Consultar o cambiar empresa\n\nSelecciona una opción o cuéntame qué necesitas.')
             if intent == 'business_hours':
                 return self._ready(event, self._calendar_answer(calendar))
             if intent in ('sales','billing'):
@@ -1214,7 +1285,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                 return self._ready(event, 'Por el momento no contamos con atención inmediata. Puedes registrar una solicitud de servicio técnico.\n\n'+self._format_conversation_calendar(calendar_now))
             if intent == 'remote_service' and active and current.current_flow == 'remote':
                 return self._ready(event, self._remote_missing_reply(context))
-            if intent in ('toner','onsite_service','remote_service') and (active or pending_human):
+            if intent in ('toner','onsite_service','remote_service') and (active or pending_human) and not deferred_intent:
                 same_flow = {'toner': 'toner', 'onsite_service': 'onsite',
                              'remote_service': 'remote'}.get(intent)
                 if active and current.current_flow == same_flow and not pending_human:
@@ -1254,7 +1325,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
         remote_photo_step=bool(current and current.current_flow=='remote' and current.conversation_state=='awaiting_anydesk_code' and context.get('remote_provider')=='rustdesk' and not current.is_conversation_expired())
         photo_ok=False
         mime=encoded=None
-        if (photo_step or remote_photo_step or initial_onsite) and event.message_type=='image' and isinstance(photo,dict):
+        if (photo_step or remote_photo_step or initial_onsite or deferred_intent == 'onsite_service') and event.message_type=='image' and isinstance(photo,dict):
             mime=photo.get('mime'); encoded=photo.get('data')
             if mime in ('image/jpeg','image/png','image/webp') and isinstance(encoded,str) and len(encoded)<=7_000_000:
                 try:
@@ -1276,7 +1347,7 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                 return self._ready(event, '📷 Envíanos una captura legible de RustDesk o escribe los datos de conexión.')
             # Un archivo no autoriza otras operaciones; solo continúa el flujo remoto activo.
             intent = 'flow_input'
-        if event.message_type != 'text' and not photo_ok and not initial_onsite:
+        if event.message_type != 'text' and not photo_ok and not initial_onsite and not deferred_intent:
             info = analysis.strip()[:650] if isinstance(analysis,str) else ''
             if active and current.current_flow == 'onsite':
                 return self._ready(event, self._pending_prompt(current, event, partner))
@@ -1344,13 +1415,13 @@ class OpenWAGateway(WhatsAppPartnerApiController):
                     verified_rustdesk = {'is_rustdesk': True, 'readable': True,
                                          'id': self._remote_valid_id(rustdesk.get('id')) or None,
                                          'password': self._remote_valid_password(rustdesk.get('password')) or None}
-        request.update_context(sat_openwa_conversation=True, sat_openwa_verified_partner=partner.id, sat_openwa_photo_data=encoded if photo_ok else False, sat_openwa_photo_mime=mime if photo_ok else False, sat_openwa_rustdesk_analysis=verified_rustdesk, sat_openwa_created_toner=False, sat_openwa_customer_id=False, sat_openwa_initial_onsite=initial_onsite, sat_openwa_selection_index=selection_index if intent == "flow_input" else False)
+        request.update_context(sat_openwa_conversation=True, sat_openwa_verified_partner=partner.id, sat_openwa_photo_data=encoded if photo_ok else False, sat_openwa_photo_mime=mime if photo_ok else False, sat_openwa_rustdesk_analysis=verified_rustdesk, sat_openwa_created_toner=False, sat_openwa_customer_id=False, sat_openwa_initial_onsite=bool(initial_onsite or deferred_intent == 'onsite_service'), sat_openwa_deferred_intent=deferred_intent, sat_openwa_chat_id=chat.id, sat_openwa_verified_operation=(intent if route['route'] == 'menu_option' and intent in ('toner','onsite_service','remote_service') else False), sat_openwa_selection_index=selection_index if intent == "flow_input" else False)
         created_toner=False
         try:
             result=self._process_whatsapp_conversation('/sat/whatsapp/process',payload,identifiers,start_ts=time.time())
             created_toner=request.env.context.get('sat_openwa_created_toner')
         finally:
-            request.update_context(sat_openwa_conversation=False, sat_openwa_verified_partner=False, sat_openwa_photo_data=False, sat_openwa_photo_mime=False, sat_openwa_rustdesk_analysis=False, sat_openwa_customer_id=False, sat_openwa_created_toner=False, sat_openwa_initial_onsite=False, sat_openwa_selection_index=False)
+            request.update_context(sat_openwa_conversation=False, sat_openwa_verified_partner=False, sat_openwa_photo_data=False, sat_openwa_photo_mime=False, sat_openwa_rustdesk_analysis=False, sat_openwa_customer_id=False, sat_openwa_created_toner=False, sat_openwa_initial_onsite=False, sat_openwa_deferred_intent=False, sat_openwa_chat_id=False, sat_openwa_verified_operation=False, sat_openwa_selection_index=False)
         if not isinstance(result,dict) or result.get('ok') is not True or result.get('duplicate') or result.get('blocked'):
             event.write({'status':'ignored'})
             return {'ok':True,'route':'stop'}
