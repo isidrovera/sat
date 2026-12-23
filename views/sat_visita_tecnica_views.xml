@@ -235,9 +235,9 @@
                             invisible="not gps_link_cliente"/>
 
                     <field name="estado"
-                           widget="statusbar"
-                           statusbar_visible="programada,en_ruta,en_sitio,salida_pendiente,salida_confirmada"/>
-
+                        widget="statusbar"
+                        statusbar_visible="programada,en_ruta,en_sitio,salida_pendiente,salida_confirmada"
+                        options="{'clickable': True}"/>
                 </header>
 
                 <sheet>
