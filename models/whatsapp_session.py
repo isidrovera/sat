@@ -491,20 +491,24 @@ class WhatsappSession(models.Model):
     # ==========================================================
     # Máquina de estados: API pública
     # ==========================================================
-    def _get_conversation_timeout_minutes(self):
+    def _get_conversation_timeout_minutes(self, flow_name=None):
         """
         Timeout EXCLUSIVO de un flujo activo.
 
         No debe confundirse con el timeout general de res.partner.
-        Se conserva el valor por defecto existente de 15 minutos.
+        Registro/remoto: 15 minutos por defecto. Tóner/servicio: 120 minutos.
         """
-        param = self.env["ir.config_parameter"].sudo().get_param(
-            "sat.whatsapp_conversation_state_timeout_minutes",
-            "15",
-        )
+        params = self.env["ir.config_parameter"].sudo()
+        flow = flow_name or self.current_flow
+        if flow in ("onsite", "toner"):
+            # Un borrador de servicio/suministros dura dos horas por defecto;
+            # los flujos de registro y datos de conexión conservan su timeout.
+            param = params.get_param("sat.whatsapp_service_draft_timeout_minutes", "120")
+        else:
+            param = params.get_param("sat.whatsapp_conversation_state_timeout_minutes", "15")
 
         try:
-            timeout_minutes = int(param)
+            timeout_minutes = max(1, min(1440, int(param)))
         except Exception:
             _logger.warning(
                 "[WA-SESSION] Parámetro de timeout de flujo inválido | "
@@ -543,7 +547,7 @@ class WhatsappSession(models.Model):
             )
             raise ValidationError(_("Estado desconocido: %s") % initial_state)
 
-        timeout_minutes = self._get_conversation_timeout_minutes()
+        timeout_minutes = self._get_conversation_timeout_minutes(flow_name)
         now = fields.Datetime.now()
 
         self.write({

@@ -156,6 +156,13 @@ class WhatsAppMessageMixin:
             bool(partner.whatsapp_human_mode),
         )
 
+        if (active_session and active_session.current_flow in ("toner", "onsite", "remote")
+                and active_session.active_company_id != partner.whatsapp_active_company_id
+                and request.env.context.get("sat_openwa_conversation")):
+            gateway = getattr(self, "_gateway_context", None)
+            if callable(gateway) and gateway() == partner.id:
+                active_session.reset_conversation(reason="abandoned")
+
         # ======================================================
         # Si existe una sesión con flujo activo, NO debe expirar
         # por el timeout general del partner. El flujo tiene su

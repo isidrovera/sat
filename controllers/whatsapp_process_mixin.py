@@ -1608,11 +1608,21 @@ class WhatsAppProcessMixin:
                 "[omitido]",
             )
 
+            # El texto original permanece en el mensaje/evento. Solo el dato
+            # operativo se normaliza a un índice previamente verificado.
+            flow_text = message_text
+            selection = request.env.context.get("sat_openwa_selection_index")
+            gateway = getattr(self, "_gateway_context", None)
+            if (type(selection) is int and selection > 0 and callable(gateway)
+                    and request.env.context.get("sat_openwa_conversation")
+                    and gateway() == partner.id and session.conversation_state in
+                    ("awaiting_machine_selection_onsite", "awaiting_machine_selection_toner")):
+                flow_text = str(selection)
             reply = self._continue_active_flow(
                 partner,
                 session,
                 identifiers,
-                message_text,
+                flow_text,
                 payload=payload,
             )
 
@@ -1702,10 +1712,8 @@ class WhatsAppProcessMixin:
         # que el cliente escribió en el mensaje/caption original.
         # No ejecutar esta ruta por una clasificación OCR/Gemini.
         gateway = getattr(self, "_gateway_context", None)
-        issue = getattr(self, "_onsite_issue_description", None)
         if (request.env.context.get("sat_openwa_initial_onsite")
                 and callable(gateway) and gateway() == partner.id
-                and callable(issue) and issue(message_text)
                 and session.current_flow == "none"
                 and not self._get_session_context_safe(session).get("pending_human_confirmation")
                 and partner.whatsapp_can_create_ticket_effective

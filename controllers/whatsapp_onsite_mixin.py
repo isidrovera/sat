@@ -606,6 +606,8 @@ class WhatsAppOnsiteMixin:
         if self._onsite_gateway_verified(partner) and company:
             original = (payload or {}).get("message") or ""
             issue = self._onsite_issue_description(original)
+            if request.env.context.get("sat_openwa_initial_onsite"):
+                issue = issue or self._onsite_customer_description(original)
             if issue:
                 draft = {"openwa_draft_description": issue,
                          "openwa_draft_company_id": company.id}
