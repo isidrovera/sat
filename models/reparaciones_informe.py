@@ -2,6 +2,7 @@
 from odoo import _, models, fields, api
 from odoo.exceptions import UserError
 import logging
+import time
 import re
 import unicodedata
 import json
@@ -1253,19 +1254,35 @@ class ReparacionesInforme(models.Model):
         try:
             # Usar la configuración y contador existentes del módulo.
             with self.env.cr.savepoint():
+                _logger.info('[INFORME] Consultando configuración Gemini. Reparación %s', self.id)
                 config_gemini = self.env['gemini.configuracion'].get_config_activa()
-                gemini_setup = self._init_gemini_model(config_gemini)
                 datos = self._preparar_datos_para_ia(data=data, calidad=calidad)
                 prompt = self._construir_prompt_ia(datos)
+                gemini_setup = self._init_gemini_model(config_gemini)
 
-                response = gemini_setup['client'].models.generate_content(
-                    model=gemini_setup['modelo'],
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        temperature=gemini_setup['temperature'],
-                        max_output_tokens=gemini_setup['max_tokens'],
-                        response_mime_type='application/json',
-                    ),
+                # No usar esperas/reintentos prolongados en una petición de
+                # Odoo. Cerrar el cliente incluso si Gemini devuelve un error.
+                inicio_ia = time.monotonic()
+                _logger.info(
+                    '[INFORME] Solicitud Gemini. Reparación %s; modelo=%s; timeout=15s',
+                    self.id, gemini_setup['modelo'],
+                )
+                with gemini_setup['client'] as cliente:
+                    response = cliente.models.generate_content(
+                        model=gemini_setup['modelo'],
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            temperature=gemini_setup['temperature'],
+                            max_output_tokens=gemini_setup['max_tokens'],
+                            response_mime_type='application/json',
+                            automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                                disable=True,
+                            ),
+                        ),
+                    )
+                _logger.info(
+                    '[INFORME] Respuesta Gemini recibida. Reparación %s; duración=%.2fs',
+                    self.id, time.monotonic() - inicio_ia,
                 )
                 resultado = self._parsear_respuesta_ia(response.text)
                 # Una respuesta válida en JSON no basta si repite literalmente
@@ -1297,7 +1314,13 @@ class ReparacionesInforme(models.Model):
 
     def _init_gemini_model(self, config):
         """Inicializa el cliente con la configuración Gemini existente."""
-        client = genai.Client(api_key=config.api_key)
+        client = genai.Client(
+            api_key=config.api_key,
+            http_options=types.HttpOptions(
+                timeout=15_000,  # milisegundos
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
         return {
             'client': client,
             'modelo': config.modelo,
