@@ -363,7 +363,8 @@
             <body>
                 <div class="container"
                      id="evidencia-app"
-                     t-att-data-token="token">
+                     t-att-data-token="token"
+                     t-att-data-requiere-control-externo="'1' if ticket.requiere_control_externo else '0'">
 
                     <div class="header">
                         <h1>📸 Evidencia Fotográfica</h1>
@@ -411,8 +412,11 @@
                     </div>
 
                     <div class="upload-section">
-                        <div id="gps-status" class="gps-status">
-                            ⏳ Iniciando GPS...
+                        <div id="gps-status"
+                             t-att-class="'gps-status' if ticket.requiere_control_externo else 'gps-status ok'"
+                             aria-live="polite">
+                            <t t-if="ticket.requiere_control_externo">⏳ Iniciando GPS...</t>
+                            <t t-else="">GPS no requerido para esta atención.</t>
                         </div>
 
                         <button id="btn-tomar" type="button" class="btn-tomar-foto">
@@ -424,7 +428,15 @@
                         </button>
 
                         <div class="nota-marca">
-                            La foto se guardará con fecha, hora, GPS, mini mapa y marca Andes Solution Copiers.
+                            <t t-if="ticket.requiere_control_externo">
+                                Se requieren al menos 3 fotos antes y 3 después.
+                                La foto se guardará con fecha, hora y marca Andes Solution Copiers;
+                                incluirá la ubicación y el mini mapa cuando el GPS esté disponible.
+                            </t>
+                            <t t-else="">
+                                Las fotos son opcionales. Se guardarán con fecha, hora y marca
+                                Andes Solution Copiers, sin exigir ubicación GPS.
+                            </t>
                         </div>
 
                         <input
@@ -496,7 +508,7 @@
 
                 <div id="toast" class="toast"></div>
 
-                <script type="text/javascript" src="/sat/static/src/js/evidencia_publicv1.js?v=20260505_1915"></script>
+                <script type="text/javascript" src="/sat/static/src/js/evidencia_publicv1.js?v=20261228_modalidad"></script>
             </body>
         </html>
     </template>

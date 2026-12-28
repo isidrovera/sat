@@ -2,8 +2,11 @@
 
 import base64
 import logging
+import math
 import mimetypes
 import requests
+from markupsafe import Markup
+from urllib.parse import quote
 
 from odoo import http, fields
 from odoo.http import request
@@ -28,7 +31,7 @@ class EvidenciaController(http.Controller):
         ], limit=1)
 
         if not ticket:
-            _logger.warning("[EVIDENCIA] Token inválido/no encontrado: %s", token)
+            _logger.warning("[EVIDENCIA] Token inválido/no encontrado")
             return None
 
         _logger.info(
@@ -43,10 +46,11 @@ class EvidenciaController(http.Controller):
     def _float_safe(self, value, default=0.0):
         """Convierte valor a float sin romper."""
         try:
-            if value in (None, '', False):
+            if isinstance(value, bool) or value in (None, ''):
                 return default
-            return float(value)
-        except Exception:
+            number = float(value)
+            return number if math.isfinite(number) else default
+        except (TypeError, ValueError, OverflowError):
             return default
 
     def _get_ticket_company(self, ticket):
@@ -134,6 +138,7 @@ class EvidenciaController(http.Controller):
                     resp.status_code,
                     resp.text[:300],
                 )
+                session.close()
                 return None, cfg
 
             return session, cfg
@@ -172,7 +177,7 @@ class EvidenciaController(http.Controller):
 
         return address[:180]
 
-    def _direccion_desde_traccar_positions(self, lat, lng):
+    def _direccion_desde_traccar_positions(self, lat, lng, device_id=None):
         """
         Primer intento:
         Usar /api/positions de Traccar y buscar una posición cercana con address.
@@ -180,6 +185,8 @@ class EvidenciaController(http.Controller):
         Esto aprovecha que Traccar ya guarda/muestra address en posiciones.
         Sirve especialmente porque tus técnicos ya están reportando desde celular.
         """
+        if not device_id:
+            return False
         session, cfg = self._get_traccar_session()
 
         if not session:
@@ -188,6 +195,7 @@ class EvidenciaController(http.Controller):
         try:
             resp = session.get(
                 "%s/api/positions" % cfg['url'],
+                params={'deviceId': device_id},
                 timeout=cfg['timeout'],
             )
 
@@ -210,6 +218,8 @@ class EvidenciaController(http.Controller):
             mejor_distancia = None
 
             for pos in positions:
+                if str(pos.get('deviceId')) != str(device_id):
+                    continue
                 pos_lat = pos.get('latitude')
                 pos_lng = pos.get('longitude')
                 address = pos.get('address')
@@ -249,6 +259,8 @@ class EvidenciaController(http.Controller):
                 e,
             )
             return False
+        finally:
+            session.close()
 
     def _direccion_desde_nominatim_directo(self, lat, lng):
         """
@@ -347,12 +359,12 @@ class EvidenciaController(http.Controller):
     )
     def evidencia_page(self, token, **kw):
         """Página pública para subir fotos de evidencia."""
-        _logger.info("[EVIDENCIA PAGE] Solicitud recibida | token=%s", token)
+        _logger.info("[EVIDENCIA PAGE] Solicitud recibida")
 
         ticket = self._buscar_ticket_por_token(token)
 
         if not ticket:
-            _logger.warning("[EVIDENCIA PAGE] Token inválido | token=%s", token)
+            _logger.warning("[EVIDENCIA PAGE] Token inválido")
             return request.render('sat.evidencia_token_invalido', {})
 
         if ticket.estado == 'finalizado':
@@ -380,6 +392,8 @@ class EvidenciaController(http.Controller):
             'token': token,
             'fotos_antes': fotos_antes,
             'fotos_despues': fotos_despues,
+            # La plantilla puede distinguir GPS presencial de evidencia opcional.
+            'requiere_control_externo': ticket.requiere_control_externo,
         })
 
     # -------------------------------------------------------------------------
@@ -400,8 +414,7 @@ class EvidenciaController(http.Controller):
         - La foto pertenezca al ticket del token.
         """
         _logger.info(
-            "[EVIDENCIA FOTO] Solicitud imagen | token=%s | foto_id=%s",
-            token,
+            "[EVIDENCIA FOTO] Solicitud imagen | foto_id=%s",
             foto_id,
         )
 
@@ -409,8 +422,7 @@ class EvidenciaController(http.Controller):
 
         if not ticket:
             _logger.warning(
-                "[EVIDENCIA FOTO] Token inválido | token=%s | foto_id=%s",
-                token,
+                "[EVIDENCIA FOTO] Token inválido | foto_id=%s",
                 foto_id,
             )
             return request.not_found()
@@ -428,16 +440,15 @@ class EvidenciaController(http.Controller):
             )
             return request.not_found()
 
-        if not foto.imagen_original:
-            _logger.warning(
-                "[EVIDENCIA FOTO] Foto sin imagen_original | ticket_id=%s | foto_id=%s",
-                ticket.id,
-                foto.id,
-            )
-            return request.not_found()
-
         try:
-            image_data = base64.b64decode(foto.imagen_original)
+            original = foto.imagen_original
+            if not original:
+                _logger.warning(
+                    "[EVIDENCIA FOTO] Foto sin imagen_original | ticket_id=%s | foto_id=%s",
+                    ticket.id, foto.id,
+                )
+                return request.not_found()
+            image_data = base64.b64decode(original)
         except Exception:
             _logger.exception(
                 "[EVIDENCIA FOTO] Error decodificando imagen | ticket_id=%s | foto_id=%s",
@@ -448,6 +459,8 @@ class EvidenciaController(http.Controller):
 
         filename = foto.imagen_original_filename or 'evidencia.jpg'
         mimetype = mimetypes.guess_type(filename)[0] or 'image/jpeg'
+        if mimetype not in ('image/jpeg', 'image/png', 'image/webp', 'image/gif'):
+            return request.not_found()
 
         _logger.info(
             "[EVIDENCIA FOTO] Imagen servida OK | ticket_id=%s | foto_id=%s | mimetype=%s",
@@ -460,7 +473,8 @@ class EvidenciaController(http.Controller):
             image_data,
             headers=[
                 ('Content-Type', mimetype),
-                ('Content-Disposition', 'inline; filename="%s"' % filename),
+                ('Content-Disposition', "inline; filename*=UTF-8''%s" % quote(filename, safe='')),
+                ('X-Content-Type-Options', 'nosniff'),
                 ('Cache-Control', 'private, max-age=3600'),
             ]
         )
@@ -480,12 +494,12 @@ class EvidenciaController(http.Controller):
         """
         Devuelve logo de la empresa para dibujarlo sobre la foto.
         """
-        _logger.info("[EVIDENCIA LOGO] Solicitud logo | token=%s", token)
+        _logger.info("[EVIDENCIA LOGO] Solicitud logo")
 
         ticket = self._buscar_ticket_por_token(token)
 
         if not ticket:
-            _logger.warning("[EVIDENCIA LOGO] Token inválido | token=%s", token)
+            _logger.warning("[EVIDENCIA LOGO] Token inválido")
             return request.not_found()
 
         company = self._get_ticket_company(ticket)
@@ -544,15 +558,13 @@ class EvidenciaController(http.Controller):
         3) Coordenadas si no hay dirección.
         """
         _logger.info(
-            "[EVIDENCIA GEOCODE] Solicitud recibida | token=%s | kw=%s",
-            token,
-            kw,
+            "[EVIDENCIA GEOCODE] Solicitud recibida",
         )
 
         ticket = self._buscar_ticket_por_token(token)
 
         if not ticket:
-            _logger.warning("[EVIDENCIA GEOCODE] Token inválido | token=%s", token)
+            _logger.warning("[EVIDENCIA GEOCODE] Token inválido")
             return {
                 'success': False,
                 'provider': False,
@@ -563,7 +575,7 @@ class EvidenciaController(http.Controller):
         lat = self._float_safe(kw.get('lat'))
         lng = self._float_safe(kw.get('lng'))
 
-        if not lat or not lng:
+        if not (lat and lng and -90 <= lat <= 90 and -180 <= lng <= 180):
             _logger.warning(
                 "[EVIDENCIA GEOCODE] Coordenadas inválidas | ticket_id=%s | lat=%s | lng=%s",
                 ticket.id,
@@ -584,7 +596,13 @@ class EvidenciaController(http.Controller):
             lng,
         )
 
-        direccion = self._direccion_desde_traccar_positions(lat, lng)
+        # El token público no autoriza a consultar posiciones de todos los técnicos.
+        dispositivo = request.env['tecnico.dispositivo.gps'].sudo().search([
+            ('user_id', '=', ticket.responsable.id),
+            ('activo', '=', True),
+        ], limit=2) if ticket.responsable else False
+        device_id = dispositivo.traccar_device_id if dispositivo and len(dispositivo) == 1 else None
+        direccion = self._direccion_desde_traccar_positions(lat, lng, device_id=device_id)
 
         if direccion:
             _logger.info(
@@ -639,13 +657,13 @@ class EvidenciaController(http.Controller):
     )
     def evidencia_upload(self, token, **kw):
         """Recibe la foto marcada en base64 desde el cliente."""
-        _logger.info("[EVIDENCIA UPLOAD] Solicitud recibida | token=%s", token)
+        _logger.info("[EVIDENCIA UPLOAD] Solicitud recibida")
         _logger.info("[EVIDENCIA UPLOAD] KW keys=%s", list(kw.keys()))
 
         ticket = self._buscar_ticket_por_token(token)
 
         if not ticket:
-            _logger.warning("[EVIDENCIA UPLOAD] Token inválido | token=%s", token)
+            _logger.warning("[EVIDENCIA UPLOAD] Token inválido")
             return {
                 'success': False,
                 'error': 'Token inválido',
@@ -691,7 +709,7 @@ class EvidenciaController(http.Controller):
                 'error': 'Momento inválido. Debe ser antes o después.',
             }
 
-        if not imagen_base64:
+        if not isinstance(imagen_base64, str) or not imagen_base64:
             _logger.warning(
                 "[EVIDENCIA UPLOAD] No se recibió imagen | ticket_id=%s",
                 ticket.id,
@@ -701,9 +719,15 @@ class EvidenciaController(http.Controller):
                 'error': 'No se recibió imagen.',
             }
 
+        max_size_mb = 10
+        max_base64 = ((max_size_mb * 1024 * 1024 + 2) // 3) * 4
+        if len(imagen_base64) > max_base64 + 512:
+            return {'success': False, 'error': 'La imagen es demasiado grande. Máximo permitido: 10 MB.'}
         if ',' in imagen_base64:
             _logger.info("[EVIDENCIA UPLOAD] Imagen dataURL detectada, separando cabecera")
             imagen_base64 = imagen_base64.split(',', 1)[1]
+        if len(imagen_base64) > max_base64:
+            return {'success': False, 'error': 'La imagen es demasiado grande. Máximo permitido: 10 MB.'}
 
         try:
             decoded = base64.b64decode(imagen_base64, validate=True)
@@ -729,8 +753,10 @@ class EvidenciaController(http.Controller):
             size_mb,
         )
 
-        max_size_mb = 10
-
+        if not (decoded.startswith(b'\xff\xd8\xff')
+                or decoded.startswith(b'\x89PNG\r\n\x1a\n')
+                or (decoded.startswith(b'RIFF') and decoded[8:12] == b'WEBP')):
+            return {'success': False, 'error': 'Solo se admiten imágenes JPEG, PNG y WebP.'}
         if size_bytes > max_size_mb * 1024 * 1024:
             _logger.warning(
                 "[EVIDENCIA UPLOAD] Imagen muy grande | ticket_id=%s | size_mb=%s | max_mb=%s",
@@ -745,9 +771,14 @@ class EvidenciaController(http.Controller):
 
         lat_float = self._float_safe(latitud)
         lng_float = self._float_safe(longitud)
-        precision_float = self._float_safe(precision)
-        sin_gps = not (lat_float and lng_float)
-
+        precision_float = max(0.0, self._float_safe(precision))
+        sin_gps = not (lat_float and lng_float
+                       and -90 <= lat_float <= 90 and -180 <= lng_float <= 180)
+        if sin_gps:
+            # No atribuir una coordenada parcial/incorrecta a la fotografía.
+            lat_float = lng_float = precision_float = 0.0
+        # La dirección que acompañó la captura no se inventa a partir de otra posición.
+        direccion = (self._normalizar_direccion(direccion) or '')[:300] if direccion else False
         _logger.info(
             "[EVIDENCIA UPLOAD] GPS procesado | ticket_id=%s | lat=%s | lng=%s | precision=%s | sin_gps=%s",
             ticket.id,
@@ -758,6 +789,14 @@ class EvidenciaController(http.Controller):
         )
 
         try:
+            # Serializar con action_finalizar para no crear fotos tras el cierre.
+            request.env.cr.execute('SELECT id FROM ticket_alquiler WHERE id = %s FOR UPDATE', (ticket.id,))
+            ticket.invalidate_recordset()
+            if not ticket.exists() or ticket.evidencia_token != token:
+                return {'success': False, 'error': 'Token inválido'}
+            if ticket.estado == 'finalizado':
+                return {'success': False, 'error': 'El ticket ya fue finalizado, no se aceptan más fotos.'}
+            requiere_control = ticket.requiere_control_externo
             vals = {
                 'ticket_id': ticket.id,
                 'momento': momento,
@@ -766,6 +805,7 @@ class EvidenciaController(http.Controller):
                 'latitud': lat_float,
                 'longitud': lng_float,
                 'precision_gps': precision_float,
+                'direccion_capturada': direccion or False,
                 'timestamp_captura': fields.Datetime.now(),
                 'user_agent': request.httprequest.headers.get('User-Agent', ''),
                 'ip_origen': request.httprequest.remote_addr,
@@ -777,7 +817,8 @@ class EvidenciaController(http.Controller):
                 list(vals.keys()),
             )
 
-            foto = request.env['ticket.evidencia.foto'].sudo().create(vals)
+            with request.env.cr.savepoint():
+                foto = request.env['ticket.evidencia.foto'].sudo().create(vals)
 
             _logger.info(
                 "[EVIDENCIA UPLOAD] Foto creada OK | foto_id=%s | ticket_id=%s | momento=%s",
@@ -786,23 +827,29 @@ class EvidenciaController(http.Controller):
                 momento,
             )
 
-            msg = "📸 Nueva foto de evidencia (%s) subida desde el link público.<br/>" % momento
+            msg = Markup("📸 Nueva foto de evidencia (%s) subida desde el link público.<br/>") % momento
 
             if sin_gps:
-                msg += "⚠️ Sin coordenadas GPS.<br/>"
+                if requiere_control:
+                    # La visita física exige tracking al cerrar, no otro GPS obligatorio por foto.
+                    msg += Markup("⚠️ Foto sin coordenadas GPS; la llegada se valida mediante tracking.<br/>")
+                else:
+                    msg += Markup("Evidencia opcional sin coordenadas GPS.<br/>")
             else:
-                msg += "📍 Coordenadas: %s, %s<br/>" % (lat_float, lng_float)
-                msg += "🎯 Precisión GPS: %s m<br/>" % round(precision_float, 2)
+                msg += Markup("📍 Coordenadas: %s, %s<br/>") % (lat_float, lng_float)
+                msg += Markup("🎯 Precisión GPS: %s m<br/>") % round(precision_float, 2)
 
             if direccion:
-                msg += "🗺️ Dirección: %s<br/>" % direccion
+                msg += Markup("🗺️ Dirección informada: %s<br/>") % direccion
 
-            msg += "🖼️ Foto ID: %s" % foto.id
+            msg += Markup("🖼️ Foto ID: %s") % foto.id
 
-            ticket.sudo().message_post(
-                body=msg,
-                message_type='notification',
-            )
+            # Si falla el chatter no reportar una subida fallida de una foto ya guardada.
+            try:
+                with request.env.cr.savepoint():
+                    ticket.sudo().message_post(body=msg, message_type='notification')
+            except Exception:
+                _logger.exception('[EVIDENCIA UPLOAD] Foto %s guardada; no se pudo registrar aviso', foto.id)
 
             _logger.info(
                 "[EVIDENCIA UPLOAD] Upload finalizado OK | ticket_id=%s | foto_id=%s",
@@ -824,5 +871,5 @@ class EvidenciaController(http.Controller):
             )
             return {
                 'success': False,
-                'error': 'Error guardando la foto: %s' % str(e),
+                'error': 'No se pudo guardar la foto. Intente nuevamente o comuníquese con soporte técnico.',
             }

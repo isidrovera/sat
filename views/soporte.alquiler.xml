@@ -10,12 +10,13 @@
             <field name="arch" type="xml">
                 <form string="Gestión de Tickets" class="o_mobile_ticket_form sat_ticket_form">
                     <header class="sat_ticket_header">
-                        <field name="estado" widget="statusbar" options="{'clickable': '1'}"/>
-                        <button name="action_regenerar_informe" type="object" string="Regenerar informe" class="btn-primary"/>
-                        <button name="action_limpiar_informe" type="object" string="Limpiar informe" class="btn-primary"/>
-                        <button name="action_en_ruta" string="🚗 En Ruta" type="object" class="btn-primary" invisible="estado != 'proceso'" confirm="¿Confirmar que está en ruta hacia el cliente?" groups="base.group_system"/>
-                        <button name="action_en_sitio" string="📍 Llegué al sitio" type="object" class="btn-primary" invisible="estado not in ('proceso', 'en_ruta')" confirm="¿Confirmar llegada al sitio del cliente?" groups="base.group_system"/>
-                        <button name="action_en_revision" string="🔧 Iniciar Revisión" type="object" class="btn-warning" invisible="estado != 'en_sitio'" groups="base.group_system"/>
+                        <field name="estado" widget="statusbar" options="{'clickable': False}"/>
+                        <button name="action_regenerar_informe" type="object" string="Generar informe" class="btn-primary" invisible="estado == 'finalizado' or conformidad_registrada"/>
+                        <button name="action_limpiar_informe" type="object" string="Limpiar informe" class="btn-secondary" invisible="estado == 'finalizado' or conformidad_registrada or not (informe_generado or informe_id)" confirm="Se eliminará el texto visible del informe. Si existe un respaldo de generación, se conservará. ¿Continuar?"/>
+                        <button name="action_en_ruta" string="🚗 En Ruta" type="object" class="btn-primary" invisible="not requiere_control_externo or estado != 'proceso'" confirm="¿Confirmar que está en ruta hacia el cliente?" groups="base.group_system"/>
+                        <button name="action_en_sitio" string="📍 Llegué al sitio" type="object" class="btn-primary" invisible="not requiere_control_externo or estado not in ('proceso', 'en_ruta')" confirm="¿Confirmar llegada al sitio del cliente?" groups="base.group_system"/>
+                        <button name="action_en_revision" string="🔧 Iniciar Revisión" type="object" class="btn-warning" invisible="not requiere_control_externo or estado != 'en_sitio'" groups="base.group_system"/>
+                        <button name="action_en_revision" string="🔧 Iniciar Revisión" type="object" class="btn-warning" invisible="requiere_control_externo or estado != 'proceso'"/>
                         <button string="Cerrar" name="action_finalizar" type="object" class="btn btn-info" icon="fa-wrench" invisible="estado not in ['proceso', 'en_ruta', 'en_sitio', 'en_revision']"/>
                         <button name="action_cargar_contadores" type="object" string="🔄 Cargar Contadores" class="btn-primary" icon="fa-download" options="{'no_required_fields_validation': true}" confirm="¿Está seguro de que desea cargar los contadores desde el equipo?" help="Carga automáticamente los contadores desde el equipo"/>
                         <button class="oe_highlight" name="action_asignar_ticket" type="object" icon="fa-paper-plane" string="Asignar Ticket" invisible="estado != 'nuevo'" groups="base.group_system"/>
@@ -62,6 +63,10 @@
                         <button name="action_crear_pedido_manual" type="object" string="Crear Pedido Manual" class="btn-primary"/>
                     </header>
                     <sheet>
+                        <field name="requiere_control_externo" invisible="1"/>
+                        <field name="informe_generado" invisible="1"/>
+                        <field name="informe_generado_por_ia" invisible="1"/>
+                        <field name="conformidad_registrada" invisible="1"/>
                         <field name="name" widget="mobile_layout" class="o_mobile_ticket_anchor" invisible="0" nolabel="1"/>
                         <div name="button_box" class="oe_button_box sat_ticket_button_box">
                             <button class="oe_stat_button" type="object" name="get_pedidos" icon="fa-cart-plus">
@@ -222,13 +227,19 @@
                                 </group>
                             </page>
                             <page string="Informe técnico" class="sat_ticket_page">
-                                <field name="informe_id" widget="html"/>
+                                <div class="mb-3" invisible="not informe_generado">
+                                    <span class="badge rounded-pill" style="background-color: #198754; color: #fff;" invisible="not informe_generado_por_ia">Generado</span>
+                                    <span class="badge rounded-pill" style="background-color: #0d6efd; color: #fff;" invisible="informe_generado_por_ia">Generado</span>
+                                </div>
+                                <div class="text-muted mb-2" invisible="informe_generado or estado == 'finalizado' or conformidad_registrada">
+                                    Escriba aquí lo observado y el trabajo realizado; después pulse Generar informe.
+                                </div>
+                                <field name="informe_id" widget="html" class="w-100" nolabel="1" readonly="estado == 'finalizado' or conformidad_registrada"/>
                             </page>
                             <page string="Visto bueno"
       name="conformidad_servicio"
-      class="sat_ticket_page">
-
-    <field name="conformidad_registrada" invisible="1"/>
+      class="sat_ticket_page"
+      invisible="not requiere_control_externo and not conformidad_registrada">
 
     <div class="alert alert-success"
          role="alert"
@@ -407,7 +418,7 @@
                                 </field>
                             </page>
                            
-                            <page string="Ubicación" name="ubicacion_ticket_page" class="sat_ticket_page">
+                            <page string="Ubicación" name="ubicacion_ticket_page" class="sat_ticket_page" invisible="not requiere_control_externo">
                                 <group invisible="not equipo_tiene_coordenadas">
                                     <group string="Dirección del equipo">
                                         <field name="equipo_nombre_establecimiento" invisible="not equipo_nombre_establecimiento"/>
@@ -433,39 +444,39 @@
                                     El equipo no tiene coordenadas registradas.
                                 </div>
                             </page>
-                            <page string="Tracking GPS" name="tracking_gps_page" class="sat_ticket_page">
+                            <page string="Tiempos y GPS" name="tracking_gps_page" class="sat_ticket_page">
                                 <group>
                                     <group string="Tiempos registrados">
-                                        <button name="action_crear_geocerca_manual" string="📡 Crear / Recrear Geocerca" type="object" class="btn-primary"/>
-                                        <button name="action_crear_vincular_visita_gps" string="Crear / Vincular visita GPS" type="object" icon="fa-map-marker" class="btn-secondary" groups="base.group_system"/>
-                                        <field name="gps_visita_id" readonly="1" options="{'no_create': True}"/>
+                                        <button name="action_crear_geocerca_manual" string="📡 Crear / Recrear Geocerca" type="object" class="btn-primary" invisible="not requiere_control_externo"/>
+                                        <button name="action_crear_vincular_visita_gps" string="Crear / Vincular visita GPS" type="object" icon="fa-map-marker" class="btn-secondary" groups="base.group_system" invisible="not requiere_control_externo"/>
+                                        <field name="gps_visita_id" readonly="1" options="{'no_create': True}" invisible="not requiere_control_externo"/>
                                         <field name="fecha_asignacion"/>
-                                        <field name="fecha_en_ruta"/>
-                                        <field name="fecha_llegada"/>
+                                        <field name="fecha_en_ruta" invisible="not requiere_control_externo"/>
+                                        <field name="fecha_llegada" invisible="not requiere_control_externo"/>
                                         <field name="fecha_inicio_revision"/>
-                                        <field name="fecha_salida_sitio"/>
+                                        <field name="fecha_salida_sitio" invisible="not requiere_control_externo"/>
                                         <field name="fecha_finalizacion"/>
                                     </group>
                                     <group string="Métricas de atención">
-                                        <field name="tiempo_traslado_minutos"
+                                        <field name="tiempo_traslado_minutos" invisible="not requiere_control_externo"
        string="Tiempo traslado (min)"
        readonly="1"/>
 
-<field name="tiempo_en_sitio_minutos"
+<field name="tiempo_en_sitio_minutos" invisible="not requiere_control_externo"
        string="Tiempo en sitio (min)"
        readonly="1"/>
 
 <field name="tiempo_total_atencion_minutos"
        string="Tiempo total (min)"
        readonly="1"/>
-                                        <field name="diferencia_puntualidad_minutos" string="Puntualidad (min)"/>
-                                        <field name="es_puntual" widget="boolean_toggle"/>
+                                        <field name="diferencia_puntualidad_minutos" invisible="not requiere_control_externo" string="Puntualidad (min)"/>
+                                        <field name="es_puntual" invisible="not requiere_control_externo" widget="boolean_toggle"/>
                                     </group>
                                 </group>
-                                <group string="Log de eventos GPS">
+                                <group string="Log de eventos GPS" invisible="not requiere_control_externo">
                                     <field name="tracking_log" nolabel="1" readonly="1"/>
                                 </group>
-                                <group invisible="not traccar_geofence_id">
+                                <group invisible="not requiere_control_externo or not traccar_geofence_id">
                                     <field name="traccar_geofence_id" readonly="1"/>
                                 </group>
                             </page>

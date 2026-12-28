@@ -1612,21 +1612,132 @@ class UnidadAlquiler(models.Model):
 
 
     def action_estado_sin_revisar(self):
+        """Devuelve el equipo al taller y elimina su asignación anterior.
 
-        """Regresa el equipo a sin revisar."""
+        No elimina tickets, inspecciones, repuestos, planificaciones históricas
+        ni contadores; conserva la identidad y los datos de adquisición.
+        """
+        if not self:
+            return
 
-        for record in self:
+        self.check_access('write')
 
-            record.write({'estado_alquiler_id': 'sin_revisar'})
+        # Mantener el orden de bloqueo usado por el planificador existente.
+        self.env['mantenimiento.planificador']._bloquear_planificacion_mantenimiento(esperar=True)
+        self.env.cr.execute(
+            'SELECT id FROM alquiler WHERE id IN %s ORDER BY id FOR UPDATE',
+            (tuple(sorted(self.ids)),),
+        )
+        self.invalidate_recordset()
 
+        Ticket = self.env['ticket.alquiler'].sudo().with_context(active_test=False)
+        Linea = self.env['mantenimiento.planificador.linea']
+        lineas_a_cancelar = {}
+
+        # Validar toda la selección antes de efectuar cambios.
+        for record in self.sorted('id'):
+            # El modelo ticket.alquiler no tiene estado Cancelado. No se
+            # finalizan, eliminan ni reasignan tickets automáticamente.
+            pendientes = Ticket.search_count([
+                ('product_alquiler', '=', record.id),
+                ('estado', '!=', 'finalizado'),
+            ])
+            if pendientes:
+                raise UserError(_(
+                    "No se puede restablecer el equipo %s: tiene %s ticket(s) "
+                    "sin finalizar. Resuelva esos tickets antes de continuar."
+                ) % (record.serie or record.display_name, pendientes))
+
+            # No cancelar planes completos ni líneas de servicios ya realizados.
+            lineas = Linea.sudo().with_context(active_test=False).search([
+                ('equipo_id', '=', record.id),
+                ('estado', '!=', 'cancelado'),
+                ('planificador_id.estado', 'in', ('borrador', 'generado', 'en_proceso')),
+            ])
+            lineas.invalidate_recordset()
+            if any(linea.ticket_id and linea.ticket_id.estado != 'finalizado' for linea in lineas):
+                raise UserError(_(
+                    "El equipo %s tiene una planificación vinculada a un ticket "
+                    "sin finalizar. Revise la planificación antes de continuar."
+                ) % (record.serie or record.display_name))
+            if any(linea.estado == 'ticket_creado' and not linea.ticket_id for linea in lineas):
+                raise UserError(_(
+                    "El equipo %s tiene una planificación con vínculo de ticket "
+                    "inconsistente. Revise la planificación antes de continuar."
+                ) % (record.serie or record.display_name))
+            ids = lineas.filtered(lambda linea: not linea.ticket_id).ids
+            # La cancelación usa los permisos del usuario, no sudo.
+            lineas_a_cancelar[record.id] = Linea.browse(ids)
+            if ids:
+                lineas_a_cancelar[record.id].check_access('write')
+
+        for record in self.sorted('id'):
+            lineas = lineas_a_cancelar[record.id]
+            for linea in lineas:
+                nota = _("Cancelado por restablecimiento del equipo a Sin revisar.")
+                linea.write({
+                    'estado': 'cancelado',
+                    'notificacion_automatica_pendiente': False,
+                    'nota': "%s\n%s" % (linea.nota, nota) if linea.nota else nota,
+                })
+
+            # Campos reales de alquiler, alquiler_geo, alquiler_maintenance
+            # y alquiler_inherit. No escribir directamente campos computados.
+            record.write({
+                'estado_alquiler_id': 'sin_revisar',
+                'cliente_id': False,
+                'contacto_id': False,
+                'celular': False,
+                'correo_': False,
+                'cargo': False,
+                'direccion': False,
+                'ubicacion_instalacion': False,
+                'ubicacion_id': False,
+                'observaciones': False,
+                'direccion_calle': False,
+                'direccion_referencia': False,
+                'nombre_establecimiento': False,
+                'distrito': False,
+                'provincia': False,
+                'departamento': False,
+                'codigo_postal': False,
+                'pais': False,
+                'latitud': 0.0,
+                'longitud': 0.0,
+                'google_place_id': False,
+                'ubicacion_manual': False,
+                'custom_location': False,
+                'token': False,
+                'control_mantenimiento': False,
+                'fecha_inicio': False,
+                'intervalo_meses': '1',
+                'patron_recurrencia': 'fecha_exacta',
+                'semana_mes': False,
+                'dia_semana': False,
+                'estado_programacion': 'pendiente',
+                'fecha_confirmacion': False,
+                'motivo_reprogramacion': False,
+                'usar_fecha_recurrente_como_base': False,
+                'mantenimiento_aviso_ciclo': False,
+                'mantenimiento_aviso_cliente_id': False,
+                'zona_mantenimiento_id': False,
+                'tecnico_mantenimiento_id': False,
+                'fecha_programada_mantenimiento': False,
+                'hora_programada_mantenimiento': 0.0,
+                'duracion_mantenimiento_horas': 2.0,
+                'cantidad_tecnicos_mantenimiento': 1,
+                'ignorar_zona_mantenimiento': False,
+            })
+
+            # write() conserva el envío de notificaciones por cambio de estado.
             record.message_post(
-
-                body=_("🔄 Estado cambiado manualmente a 'Sin revisar'."),
-
+                body=_(
+                    "🔄 Equipo restablecido a Sin revisar: cliente, ubicación y "
+                    "programación de mantenimiento limpiados. Se conservaron "
+                    "contadores e historial. Planificaciones canceladas: %s."
+                ) % len(lineas),
                 message_type='notification',
-
             )
-
 
 
     def action_estado_revisada(self):

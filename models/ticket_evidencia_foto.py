@@ -77,8 +77,13 @@ class TicketEvidenciaFoto(models.Model):
     @api.depends('latitud', 'longitud')
     def _compute_tiene_coordenadas(self):
         for rec in self:
-            rec.tiene_coordenadas = (rec.latitud not in (False, None)
-                                     and rec.longitud not in (False, None))
+            # No presentar coordenadas ausentes o fuera de rango como evidencia GPS.
+            # Se mantiene la distinción anterior entre 0.0 (sin dato) y una posición.
+            lat, lon = rec.latitud, rec.longitud
+            rec.tiene_coordenadas = bool(
+                lat not in (False, None) and lon not in (False, None)
+                and -90 <= lat <= 90 and -180 <= lon <= 180
+            )
 
     @api.depends('momento', 'timestamp_captura', 'ticket_id')
     def _compute_nombre_display(self):
@@ -190,29 +195,38 @@ class TicketEvidenciaFoto(models.Model):
                 ticket = self.env['ticket.alquiler'].browse(values.get('ticket_id')).exists()
                 moment = values.get('momento')
                 vals, service, uploaded = self._upload_values(values, ticket, moment)
+                # Registrar la subida antes de cualquier validación posterior.
+                # Si solo llegó la foto procesada, también se debe limpiar el archivo.
+                if service and uploaded:
+                    completed.append((service, uploaded))
                 if not vals.get('microsoft_original_item_id'):
                     raise UserError(_('Se requiere una fotografía original para crear la evidencia.'))
                 cleaned.append(vals)
-                if service and uploaded:
-                    completed.append((service, uploaded))
-            return super().create(cleaned)
+            with self.env.cr.savepoint():
+                return super().create(cleaned)
         except Exception:
-            for service, uploaded in completed:
+            for service, uploaded in reversed(completed):
                 self._cleanup_uploaded(service, uploaded)
             raise
 
     def write(self, vals):
         if not any(name in vals for name in ('imagen_original', 'imagen_procesada')):
             return super().write(vals)
-        for rec in self:
-            clean, service, uploaded = rec._upload_values(
-                vals, rec.ticket_id, vals.get('momento') or rec.momento)
-            try:
-                super(TicketEvidenciaFoto, rec).write(clean)
-            except Exception:
-                if service and uploaded:
-                    self._cleanup_uploaded(service, uploaded)
-                raise
+        completed = []
+        try:
+            # Si falla un registro del lote, revertir todas las escrituras del
+            # lote antes de limpiar sus archivos remotos recién subidos.
+            with self.env.cr.savepoint():
+                for rec in self:
+                    clean, service, uploaded = rec._upload_values(
+                        vals, rec.ticket_id, vals.get('momento') or rec.momento)
+                    if service and uploaded:
+                        completed.append((service, uploaded))
+                    super(TicketEvidenciaFoto, rec).write(clean)
+        except Exception:
+            for service, uploaded in reversed(completed):
+                self._cleanup_uploaded(service, uploaded)
+            raise
         return True
 
     def _legacy_image(self, field_name):
@@ -313,12 +327,11 @@ class TicketAlquilerEvidencia(models.Model):
             rec.evidencia_antes_count = len(rec.evidencia_foto_ids.filtered(lambda f: f.momento == 'antes'))
             rec.evidencia_despues_count = len(rec.evidencia_foto_ids.filtered(lambda f: f.momento == 'despues'))
 
-    @api.model
-    def create(self, vals):
-        record = super().create(vals)
-        if not record.evidencia_token:
-            record.evidencia_token = str(uuid.uuid4())
-        return record
+    @api.model_create_multi
+    def create(self, vals_list):
+        records = super().create(vals_list)
+        records._ensure_evidencia_token()
+        return records
 
     def _ensure_evidencia_token(self):
         for rec in self:

@@ -9,7 +9,12 @@
     }
 
     var TOKEN = app.dataset.token || '';
+    // Compatibilidad con la plantilla anterior: si no existe el atributo,
+    // conservar el comportamiento presencial original.
+    var REQUIERE_CONTROL_EXTERNO = app.dataset.requiereControlExterno !== '0';
 
+    var fotoEnProceso = false;
+    var gpsCancelar = null;
     var coords = null;
     var precision = null;
     var momento = 'antes';
@@ -108,9 +113,9 @@
     }
 
     log('=== Inicializando evidencia pública JS externo ===', 'info');
-    log('TOKEN: ' + TOKEN, 'info');
+    log('Control presencial: ' + REQUIERE_CONTROL_EXTERNO, 'info');
     log('User-Agent: ' + navigator.userAgent.substring(0, 120), 'info');
-    log('URL: ' + window.location.href, 'info');
+    log('Página de evidencia inicializada', 'info');
     log('HTTPS / SecureContext: ' + window.isSecureContext, 'info');
     log('En iframe: ' + (window.self !== window.top), 'info');
     log('Geolocation disponible: ' + !!navigator.geolocation, 'info');
@@ -123,144 +128,191 @@
     }
 
     function pedirGPS() {
-    log('=== Solicitando GPS mejorado ===', 'info');
-
-    coords = null;
-    precision = null;
-    direccionActual = null;
-    direccionProvider = null;
-
-    if (!navigator.geolocation) {
-        log('navigator.geolocation no disponible', 'error');
-        statusEl.className = 'gps-status error';
-        statusEl.textContent = '❌ Tu navegador no soporta GPS. La foto se subirá sin coordenadas.';
-        btnReintentar.style.display = 'block';
-        return;
-    }
-
-    if (!window.isSecureContext) {
-        log('Contexto inseguro. HTTPS requerido para GPS.', 'error');
-        statusEl.className = 'gps-status error';
-        statusEl.textContent = '❌ Se requiere HTTPS para obtener ubicación.';
-        btnReintentar.style.display = 'block';
-        return;
-    }
-
-    var mejorPosicion = null;
-    var watchId = null;
-    var terminado = false;
-
-    function guardarMejorPosicion(pos, origen) {
-        var acc = pos.coords.accuracy || 999999;
-
-        if (!mejorPosicion || acc < mejorPosicion.coords.accuracy) {
-            mejorPosicion = pos;
-
-            coords = {
-                lat: pos.coords.latitude,
-                lng: pos.coords.longitude
-            };
-
-            precision = acc;
-
-            log(
-                'GPS ' + origen + ' | lat=' + coords.lat +
-                ' | lng=' + coords.lng +
-                ' | precision=' + precision + 'm',
-                precision <= 100 ? 'ok' : 'warn'
-            );
-
-            if (precision <= 100) {
-                statusEl.className = 'gps-status ok';
-                statusEl.textContent = '✅ GPS activo | Precisión: ' + Math.round(precision) + ' m';
-            } else {
-                statusEl.className = 'gps-status warning';
-                statusEl.textContent = '⚠️ GPS aproximado | Precisión: ' + Math.round(precision) + ' m. Esperando mejora...';
-            }
-        }
-    }
-
-    function finalizarGPS(motivo) {
-        if (terminado) {
+        if (fotoEnProceso) {
             return;
         }
 
-        terminado = true;
-
-        if (watchId !== null) {
-            navigator.geolocation.clearWatch(watchId);
-            log('watchPosition detenido | motivo=' + motivo, 'info');
+        // Detener la consulta anterior antes de iniciar otra. Los callbacks
+        // tardíos no deben cambiar la ubicación de una foto ya capturada.
+        if (gpsCancelar) {
+            gpsCancelar('reinicio');
         }
 
-        if (coords) {
-            if (precision && precision <= 100) {
-                statusEl.className = 'gps-status ok';
-                statusEl.textContent = '✅ GPS listo | Precisión: ' + Math.round(precision) + ' m';
-            } else {
-                statusEl.className = 'gps-status warning';
-                statusEl.textContent = '⚠️ GPS aproximado | Precisión: ' + Math.round(precision || 0) + ' m. Puedes tomar foto, pero la ubicación puede variar.';
+        coords = null;
+        precision = null;
+        direccionActual = null;
+        direccionProvider = null;
+
+        if (!REQUIERE_CONTROL_EXTERNO) {
+            statusEl.className = 'gps-status ok';
+            statusEl.textContent = 'GPS no requerido para esta atención.';
+            btnReintentar.style.display = 'none';
+            log('Atención no presencial: no se solicitará ubicación.', 'info');
+            return;
+        }
+
+        log('=== Solicitando GPS mejorado ===', 'info');
+        btnReintentar.style.display = 'none';
+
+        if (!navigator.geolocation) {
+            log('navigator.geolocation no disponible', 'error');
+            statusEl.className = 'gps-status error';
+            statusEl.textContent = '❌ Tu navegador no soporta GPS. La foto se subirá sin coordenadas.';
+            btnReintentar.style.display = 'block';
+            return;
+        }
+
+        if (!window.isSecureContext) {
+            log('Contexto inseguro. HTTPS requerido para GPS.', 'error');
+            statusEl.className = 'gps-status error';
+            statusEl.textContent = '⚠️ Se requiere HTTPS para obtener ubicación. Puedes subir la foto sin coordenadas.';
+            btnReintentar.style.display = 'block';
+            return;
+        }
+
+        var mejorPosicion = null;
+        var watchId = null;
+        var terminado = false;
+        var timeoutId = null;
+
+        function guardarMejorPosicion(pos, origen) {
+            if (terminado || fotoEnProceso || !pos || !pos.coords) {
+                return false;
+            }
+            var lat = pos.coords.latitude;
+            var lng = pos.coords.longitude;
+            var acc = pos.coords.accuracy;
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)
+                    || !lat || !lng || Math.abs(lat) > 90 || Math.abs(lng) > 180
+                    || !Number.isFinite(acc) || acc < 0) {
+                return false;
             }
 
-            btnReintentar.style.display = 'block';
-        } else {
-            statusEl.className = 'gps-status error';
-            statusEl.textContent = '❌ No se pudo obtener ubicación. La foto se subirá sin coordenadas.';
-            btnReintentar.style.display = 'block';
+            if (!mejorPosicion || acc < mejorPosicion.coords.accuracy) {
+                mejorPosicion = pos;
+
+                coords = {
+                    lat: lat,
+                    lng: lng
+                };
+
+                precision = acc;
+
+                log(
+                    'GPS ' + origen + ' | lat=' + coords.lat +
+                    ' | lng=' + coords.lng +
+                    ' | precision=' + precision + 'm',
+                    precision <= 100 ? 'ok' : 'warn'
+                );
+
+                if (precision <= 100) {
+                    statusEl.className = 'gps-status ok';
+                    statusEl.textContent = '✅ GPS activo | Precisión: ' + Math.round(precision) + ' m';
+                } else {
+                    statusEl.className = 'gps-status warning';
+                    statusEl.textContent = '⚠️ GPS aproximado | Precisión: ' + Math.round(precision) + ' m. Esperando mejora...';
+                }
+            }
+            return true;
+        }
+
+        function finalizarGPS(motivo) {
+            if (terminado) {
+                return;
+            }
+
+            terminado = true;
+            if (timeoutId !== null) {
+                clearTimeout(timeoutId);
+            }
+            if (gpsCancelar === finalizarGPS) {
+                gpsCancelar = null;
+            }
+
+            if (watchId !== null) {
+                navigator.geolocation.clearWatch(watchId);
+                log('watchPosition detenido | motivo=' + motivo, 'info');
+            }
+
+            if (coords) {
+                if (precision !== null && precision <= 100) {
+                    statusEl.className = 'gps-status ok';
+                    statusEl.textContent = '✅ GPS listo | Precisión: ' + Math.round(precision) + ' m';
+                } else {
+                    statusEl.className = 'gps-status warning';
+                    statusEl.textContent = '⚠️ GPS aproximado | Precisión: ' + Math.round(precision || 0) + ' m. Puedes tomar foto, pero la ubicación puede variar.';
+                }
+
+                btnReintentar.style.display = 'block';
+            } else {
+                statusEl.className = 'gps-status error';
+                statusEl.textContent = '❌ No se pudo obtener ubicación. La foto se subirá sin coordenadas.';
+                btnReintentar.style.display = 'block';
+            }
+        }
+
+        gpsCancelar = finalizarGPS;
+        statusEl.className = 'gps-status warning';
+        statusEl.textContent = '⏳ Buscando ubicación precisa...';
+
+        try {
+            navigator.geolocation.getCurrentPosition(
+                function (pos) {
+                    if (guardarMejorPosicion(pos, 'getCurrentPosition') && pos.coords.accuracy <= 80) {
+                        finalizarGPS('precision_suficiente_getCurrentPosition');
+                    }
+                },
+                function (err) {
+                    log('GPS getCurrentPosition error | code=' + err.code + ' | message=' + err.message, 'warn');
+                },
+                {
+                    enableHighAccuracy: true,
+                    timeout: 15000,
+                    maximumAge: 0
+                }
+            );
+
+            watchId = navigator.geolocation.watchPosition(
+                function (pos) {
+                    if (guardarMejorPosicion(pos, 'watchPosition') && pos.coords.accuracy <= 80) {
+                        finalizarGPS('precision_suficiente_watchPosition');
+                    }
+                },
+                function (err) {
+                    log('GPS watchPosition error | code=' + err.code + ' | message=' + err.message, 'error');
+                    finalizarGPS('error_watchPosition');
+                },
+                {
+                    enableHighAccuracy: true,
+                    timeout: 20000,
+                    maximumAge: 0
+                }
+            );
+
+        } catch (err) {
+            log('No se pudo iniciar la búsqueda GPS.', 'warn');
+            finalizarGPS('error_inicio_gps');
+            return;
+        }
+
+        // Si un callback inmediato cerró la búsqueda, no dejar un watch/timer abierto.
+        if (terminado && watchId !== null) {
+            navigator.geolocation.clearWatch(watchId);
+        }
+        if (!terminado) {
+            timeoutId = setTimeout(function () {
+                finalizarGPS('timeout_12s');
+            }, 12000);
         }
     }
-
-    statusEl.className = 'gps-status warning';
-    statusEl.textContent = '⏳ Buscando ubicación precisa...';
-
-    navigator.geolocation.getCurrentPosition(
-        function (pos) {
-            guardarMejorPosicion(pos, 'getCurrentPosition');
-
-            if (pos.coords.accuracy <= 80) {
-                finalizarGPS('precision_suficiente_getCurrentPosition');
-            }
-        },
-        function (err) {
-            log('GPS getCurrentPosition error | code=' + err.code + ' | message=' + err.message, 'warn');
-        },
-        {
-            enableHighAccuracy: true,
-            timeout: 15000,
-            maximumAge: 0
-        }
-    );
-
-    watchId = navigator.geolocation.watchPosition(
-        function (pos) {
-            guardarMejorPosicion(pos, 'watchPosition');
-
-            if (pos.coords.accuracy <= 80) {
-                finalizarGPS('precision_suficiente_watchPosition');
-            }
-        },
-        function (err) {
-            log('GPS watchPosition error | code=' + err.code + ' | message=' + err.message, 'error');
-            finalizarGPS('error_watchPosition');
-        },
-        {
-            enableHighAccuracy: true,
-            timeout: 20000,
-            maximumAge: 0
-        }
-    );
-
-    setTimeout(function () {
-        finalizarGPS('timeout_12s');
-    }, 12000);
-}
 
     function obtenerDireccionPorGPS() {
         return new Promise(function (resolve) {
             direccionActual = null;
             direccionProvider = null;
 
-            if (!coords) {
-                log('No hay coordenadas. No se consultará dirección.', 'warn');
+            if (!REQUIERE_CONTROL_EXTERNO || !coords) {
+                log('No se consultará dirección sin ubicación aplicable.', 'info');
                 resolve(null);
                 return;
             }
@@ -270,8 +322,20 @@
                 'info'
             );
 
+            var finalizado = false;
+            var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            var limite = setTimeout(function () {
+                finalizado = true;
+                if (controller) {
+                    controller.abort();
+                }
+                log('Tiempo de consulta de dirección agotado; se conservarán las coordenadas.', 'warn');
+                resolve(null);
+            }, 25000);
+
             fetch('/evidencia/' + TOKEN + '/geocode', {
                 method: 'POST',
+                signal: controller ? controller.signal : undefined,
                 headers: {
                     'Content-Type': 'application/json'
                 },
@@ -289,9 +353,13 @@
                     return r.json();
                 })
                 .then(function (data) {
-                    log('Respuesta geocode JSON: ' + JSON.stringify(data).substring(0, 500), 'info');
+                    if (finalizado) {
+                        return;
+                    }
+                    finalizado = true;
+                    clearTimeout(limite);
 
-                    var result = data.result || {};
+                    var result = (data && data.result) || {};
 
                     if (result.success && result.address) {
                         direccionActual = result.address;
@@ -313,6 +381,11 @@
                     }
                 })
                 .catch(function (err) {
+                    if (finalizado) {
+                        return;
+                    }
+                    finalizado = true;
+                    clearTimeout(limite);
                     log('Error consultando dirección: ' + err.message, 'warn');
                     resolve(null);
                 });
@@ -320,6 +393,9 @@
     }
 
     function setMomento(nuevoMomento) {
+        if (fotoEnProceso) {
+            return;
+        }
         log('Cambio de momento: ' + nuevoMomento, 'info');
 
         momento = nuevoMomento;
@@ -360,14 +436,29 @@
             var img = new Image();
 
             img.crossOrigin = 'anonymous';
+            // No transmitir la URL del ticket como Referer al proveedor del mapa.
+            img.referrerPolicy = 'no-referrer';
+            var terminado = false;
+            var limite = setTimeout(function () {
+                terminado = true;
+                img.onload = img.onerror = null;
+                log('Tiempo de carga de imagen externa agotado.', 'warn');
+                resolve(null);
+            }, 10000);
 
             img.onload = function () {
-                log('Imagen externa cargada correctamente: ' + src.substring(0, 80), 'ok');
+                if (terminado) return;
+                terminado = true;
+                clearTimeout(limite);
+                log('Imagen externa cargada correctamente.', 'ok');
                 resolve(img);
             };
 
             img.onerror = function () {
-                log('No se pudo cargar imagen externa: ' + src.substring(0, 120), 'warn');
+                if (terminado) return;
+                terminado = true;
+                clearTimeout(limite);
+                log('No se pudo cargar imagen externa.', 'warn');
                 resolve(null);
             };
 
@@ -440,6 +531,10 @@
     }
 
     function obtenerTextoUbicacion(ctx, maxWidth) {
+        // La marca del taller/remoto no contiene información GPS.
+        if (!REQUIERE_CONTROL_EXTERNO) {
+            return [];
+        }
         if (!coords) {
             return [
                 'Ubicación GPS no disponible',
@@ -466,7 +561,7 @@
     }
 
     function obtenerUrlMapaMini() {
-        if (!coords) {
+        if (!REQUIERE_CONTROL_EXTERNO || !coords) {
             return null;
         }
 
@@ -675,7 +770,7 @@
                     var urlLogo = obtenerUrlLogoEmpresa();
 
                     if (!urlMapa) {
-                        log('No hay coordenadas. Se generará foto sin mapa, pero con logo.', 'warn');
+                        log('Se generará foto sin mapa, pero con logo.', REQUIERE_CONTROL_EXTERNO ? 'warn' : 'info');
 
                         cargarImagenExterna(urlLogo).then(function (logoImg) {
                             try {
@@ -690,8 +785,7 @@
                         return;
                     }
 
-                    log('URL mini mapa: ' + urlMapa, 'info');
-                    log('URL logo empresa: ' + urlLogo, 'info');
+                    log('Cargando mini mapa y logo de empresa.', 'info');
 
                     Promise.all([
                         cargarImagenExterna(urlMapa),
@@ -740,11 +834,12 @@
     function subirFoto(base64, filename) {
         log('=== Iniciando subida a Odoo ===', 'info');
 
-        var lat = coords ? coords.lat : 0;
-        var lng = coords ? coords.lng : 0;
-        var prec = precision || 0;
+        var lat = REQUIERE_CONTROL_EXTERNO && coords ? coords.lat : 0;
+        var lng = REQUIERE_CONTROL_EXTERNO && coords ? coords.lng : 0;
+        var prec = REQUIERE_CONTROL_EXTERNO && coords ? (precision || 0) : 0;
+        var subidaExitosa = false;
 
-        log('Endpoint: /evidencia/' + TOKEN + '/upload', 'info');
+        log('Enviando foto al controlador de evidencia.', 'info');
         log(
             'Payload | momento=' + momento +
             ' | lat=' + lat +
@@ -769,7 +864,7 @@
                     latitud: lat,
                     longitud: lng,
                     precision: prec,
-                    direccion: direccionActual || '',
+                    direccion: REQUIERE_CONTROL_EXTERNO && coords ? (direccionActual || '') : '',
                     filename: filename || 'evidencia.jpg'
                 }
             })
@@ -781,15 +876,24 @@
             .then(function (data) {
                 log('Respuesta JSON recibida: ' + JSON.stringify(data).substring(0, 300), 'info');
 
-                var result = data.result || {};
+                var result = (data && data.result) || {};
 
                 if (result.success) {
+                    subidaExitosa = true;
                     log('Upload OK | foto_id=' + result.foto_id, 'ok');
                     showToast('✅ Foto subida correctamente', 'ok');
 
                     setProgress('Foto subida. Actualizando galería...');
 
                     setTimeout(function () {
+                        // Al guardar varias fotos DESPUÉS, no volver a la pestaña ANTES.
+                        try {
+                            var url = new URL(window.location.href);
+                            url.searchParams.set('momento', momento);
+                            window.history.replaceState(window.history.state, '', url.toString());
+                        } catch (err) {
+                            log('No se pudo conservar la pestaña de evidencia.', 'warn');
+                        }
                         location.reload();
                     }, 1500);
                 } else {
@@ -811,6 +915,13 @@
             })
             .finally(function () {
                 inputFoto.value = '';
+                if (!subidaExitosa) {
+                    fotoEnProceso = false;
+                    btnTomar.disabled = false;
+                    btnAntes.disabled = false;
+                    btnDespues.disabled = false;
+                    btnReintentar.disabled = false;
+                }
             });
     }
 
@@ -824,6 +935,9 @@
 
     btnTomar.addEventListener('click', function (e) {
         e.preventDefault();
+        if (fotoEnProceso) {
+            return;
+        }
 
         log('=== Click en botón tomar foto ===', 'info');
         log('Momento actual: ' + momento, 'info');
@@ -843,11 +957,17 @@
     });
 
     btnReintentar.addEventListener('click', function () {
+        if (!REQUIERE_CONTROL_EXTERNO || fotoEnProceso) {
+            return;
+        }
         log('=== Reintento GPS solicitado ===', 'info');
         pedirGPS();
     });
 
     inputFoto.addEventListener('change', function (e) {
+        if (fotoEnProceso) {
+            return;
+        }
         log('=== Input file change ===', 'info');
 
         var file = e.target.files[0];
@@ -879,6 +999,17 @@
             return;
         }
 
+        fotoEnProceso = true;
+        btnTomar.disabled = true;
+        btnAntes.disabled = true;
+        btnDespues.disabled = true;
+        btnReintentar.disabled = true;
+        // Fijar las coordenadas y el momento antes de geocodificar o dibujar.
+        // No permitir que una respuesta GPS posterior cambie la foto.
+        if (gpsCancelar) {
+            gpsCancelar('captura_foto');
+        }
+
         showProgress('Leyendo foto...');
 
         var reader = new FileReader();
@@ -890,11 +1021,15 @@
                 'ok'
             );
 
-            showProgress('Obteniendo dirección desde Traccar...');
+            showProgress(REQUIERE_CONTROL_EXTERNO && coords
+                ? 'Obteniendo dirección desde Traccar...'
+                : 'Preparando evidencia...');
 
             obtenerDireccionPorGPS()
                 .then(function () {
-                    showProgress('Agregando logo, fecha, dirección y mapa...');
+                    showProgress(REQUIERE_CONTROL_EXTERNO && coords
+                        ? 'Agregando logo, fecha, dirección y mapa...'
+                        : 'Agregando logo y fecha...');
                     return crearFotoConMarca(ev.target.result, file.name);
                 })
                 .then(function (imagenMarcada) {
@@ -922,13 +1057,31 @@
             log('FileReader error', 'error');
             showToast('Error leyendo la imagen', 'error');
             inputFoto.value = '';
+            fotoEnProceso = false;
+            btnTomar.disabled = false;
+            btnAntes.disabled = false;
+            btnDespues.disabled = false;
+            btnReintentar.disabled = false;
         };
 
-        reader.readAsDataURL(file);
+        try {
+            reader.readAsDataURL(file);
+        } catch (err) {
+            reader.onerror();
+        }
     });
 
     pedirGPS();
-    setMomento('antes');
+    var momentoInicial = 'antes';
+    try {
+        var momentoUrl = new URLSearchParams(window.location.search).get('momento');
+        if (momentoUrl === 'despues') {
+            momentoInicial = 'despues';
+        }
+    } catch (err) {
+        log('Se utilizará la pestaña inicial ANTES.', 'info');
+    }
+    setMomento(momentoInicial);
 
     log('Inicialización completa. Esperando foto del usuario.', 'ok');
 

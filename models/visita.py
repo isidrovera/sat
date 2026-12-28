@@ -1,4 +1,3 @@
-
 # -*- coding: utf-8 -*-
 """
 SAT - Gestión de visitas físicas GPS
@@ -343,10 +342,11 @@ class SatVisitaTecnica(models.Model):
         altera registros con evidencia de llegada o retiro.
         """
         self.ensure_one()
-        if not self.ticket_ids:
+        tickets = self.ticket_ids.filtered('requiere_control_externo')
+        if not tickets:
             return False
         puntos = []
-        for ticket in self.ticket_ids:
+        for ticket in tickets:
             if (ticket.partner_id != self.partner_id
                     or ticket.responsable not in self.participante_ids.mapped('tecnico_id')
                     or not self._coordenadas_validas(ticket.equipo_latitud, ticket.equipo_longitud)):
@@ -376,7 +376,7 @@ class SatVisitaTecnica(models.Model):
             self._registrar_evento('incidencia', 'odoo', detalle=(
                 'Ubicación GPS sincronizada desde tickets %s: %s → (%s, %s). '
                 'No se modificaron fechas ni estados físicos.' %
-                (', '.join(self.ticket_ids.mapped('name')), anterior, lat, lon)))
+                (', '.join(tickets.mapped('name')), anterior, lat, lon)))
             _logger.info('[GPS-SEDE] visita=%s centro corregido distancia_anterior=%s',
                          self.id, distancia)
         return True
@@ -384,15 +384,19 @@ class SatVisitaTecnica(models.Model):
     def _validar_tickets(self):
         self.ensure_one()
 
-        if not self.ticket_ids:
-            raise UserError(_(
-                "La visita necesita al menos un ticket."
-            ))
+        if self.estado == 'programada':
+            # Regularizar únicamente vínculos pendientes sin eventos físicos.
+            self.ticket_ids.filtered(lambda t: not t.requiere_control_externo)._gps_vincular_visita_si_corresponde()
+        tickets = self.ticket_ids.filtered('requiere_control_externo')
+        if not tickets:
+            raise UserError(_('La visita necesita al menos un ticket de atención presencial en cliente.'))
+        if self.estado == 'programada' and tickets != self.ticket_ids:
+            raise UserError(_('La visita contiene tickets no presenciales con historial. Revise sus vínculos antes de iniciar la ruta.'))
         if not self._gps_sincronizar_ubicacion_desde_tickets():
             raise UserError(_('No se puede verificar una sede única para los tickets de la visita. '
                               'Revise las coordenadas y el cliente antes de continuar.'))
 
-        for ticket in self.ticket_ids:
+        for ticket in tickets:
             if ticket.responsable not in self.participante_ids.mapped('tecnico_id'):
                 raise UserError(_(
                     "El técnico responsable del ticket %s no participa en esta visita."
@@ -444,7 +448,7 @@ class SatVisitaTecnica(models.Model):
     )
     def _check_tickets(self):
         for visita in self:
-            for ticket in visita.ticket_ids:
+            for ticket in visita.ticket_ids.filtered('requiere_control_externo'):
                 if (
                     ticket.responsable not in visita.participante_ids.mapped('tecnico_id')
                     or ticket.partner_id != visita.partner_id
@@ -505,8 +509,7 @@ class SatVisitaTecnica(models.Model):
         pendientes = self.env['ticket.alquiler'].sudo().search([
             ('responsable', '=', tecnico.id), ('estado', '=', 'proceso'),
             ('agenda', '>=', desde), ('agenda', '<=', hasta),
-            ('tipo_servicio_id', '!=', 'remoto'),
-        ], order='agenda asc, id asc')
+        ], order='agenda asc, id asc').filtered('requiere_control_externo')
         for ticket in pendientes:
             _logger.info('[GPS-SECUENCIA] tecnico=%s ticket=%s agenda=%s visita=%s estado_visita=%s geocerca=%s',
                          tecnico.id, ticket.name, ticket.agenda, ticket.gps_visita_id.id,
@@ -520,6 +523,9 @@ class SatVisitaTecnica(models.Model):
             _logger.warning('[GPS-SECUENCIA] tecnico=%s ticket=%s bloqueado_vinculo_o_estado visita=%s estado=%s principal=%s',
                             tecnico.id, primero.name, visita.id, visita.estado, visita.tecnico_id.id)
             return visitas.browse()
+        # Una visita programada antigua puede contener un ticket de taller.
+        # Solo desvincular si no existe ningún evento físico; el historial se conserva.
+        visita.ticket_ids.filtered(lambda t: not t.requiere_control_externo)._gps_vincular_visita_si_corresponde()
         return visita
 
     def _validar_siguiente_ruta(self):
@@ -642,7 +648,7 @@ class SatVisitaTecnica(models.Model):
                 ),
             )
 
-            for ticket in visita.ticket_ids.filtered(lambda t: t.responsable == visita.tecnico_id):
+            for ticket in visita.ticket_ids.filtered(lambda t: t.requiere_control_externo and t.responsable == visita.tecnico_id):
                 if ticket.estado == 'proceso':
                     ticket.with_context(
                         sat_gps_visita_operacion=visita.id
@@ -653,7 +659,8 @@ class SatVisitaTecnica(models.Model):
 
             # La visita agrupa varios tickets: emitir UN aviso en ruta.
             # Solo incluir mapa cuando Traccar devuelva posición reciente y válida.
-            principal = visita.ticket_ids[:1]
+            tickets_presenciales = visita.ticket_ids.filtered('requiere_control_externo')
+            principal = tickets_presenciales[:1]
             if principal:
                 ubicacion = None
                 try:
@@ -671,7 +678,7 @@ class SatVisitaTecnica(models.Model):
                     _logger.exception('[TRACKING-WA] No se pudo consultar mapa para inicio de ruta visita=%s', visita.id)
                 try:
                     aceptado = principal.notificar_en_ruta(
-                        tickets_grupo=visita.ticket_ids,
+                        tickets_grupo=tickets_presenciales,
                         ubicacion_actual=ubicacion,
                     )
                     visita._registrar_evento(
@@ -701,7 +708,7 @@ class SatVisitaTecnica(models.Model):
         if self.estado != 'programada':
             return False
         tickets_proceso = self.ticket_ids.filtered(
-            lambda t: t.estado == 'proceso' and t.responsable == self.tecnico_id)
+            lambda t: t.requiere_control_externo and t.estado == 'proceso' and t.responsable == self.tecnico_id)
         if not tickets_proceso:
             return False
         self.write({
@@ -721,7 +728,7 @@ class SatVisitaTecnica(models.Model):
             })
         try:
             aceptado = tickets_proceso[0].notificar_en_ruta(
-                tickets_grupo=self.ticket_ids,
+                tickets_grupo=self.ticket_ids.filtered('requiere_control_externo'),
                 ubicacion_actual=ubicacion_actual,
             )
             self._registrar_evento(
@@ -794,7 +801,7 @@ class SatVisitaTecnica(models.Model):
             referencia,
         )
 
-        for ticket in self.ticket_ids.filtered(lambda t: t.responsable == self.tecnico_id):
+        for ticket in self.ticket_ids.filtered(lambda t: t.requiere_control_externo and t.responsable == self.tecnico_id):
             if ticket.estado in ('proceso', 'en_ruta'):
                 ticket.with_context(
                     sat_gps_visita_operacion=self.id
@@ -930,7 +937,9 @@ class SatVisitaTecnica(models.Model):
             referencia=referencia,
         )
 
-        for ticket in self.ticket_ids.filtered(lambda t: t.responsable == self.tecnico_id):
+        for ticket in self.ticket_ids.filtered(
+                lambda t: t.responsable == self.tecnico_id
+                and (t.requiere_control_externo or t.fecha_llegada)):
             if not ticket.fecha_salida_sitio:
                 ticket.with_context(
                     sat_gps_visita_operacion=self.id
@@ -940,12 +949,13 @@ class SatVisitaTecnica(models.Model):
 
         # Una notificación para todos los tickets
         # correspondientes a la misma visita.
-        if self.ticket_ids:
-            principal = self.ticket_ids[0]
+        tickets_presenciales = self.ticket_ids.filtered('requiere_control_externo')
+        if tickets_presenciales:
+            principal = tickets_presenciales[0]
 
             try:
                 enviado = principal.notificar_salida_sitio(
-                    tickets_grupo=self.ticket_ids,
+                    tickets_grupo=self.ticket_ids.filtered('requiere_control_externo'),
                     ubicacion_actual=ubicacion_actual,
                 )
 
@@ -1120,7 +1130,7 @@ class TicketAlquilerVisita(models.Model):
         """Vincula al responsable con su visita, sin duplicar otros participantes."""
         Participante = self.env['sat.visita.tecnico'].sudo()
         for ticket in self:
-            if not ticket.gps_visita_id or not ticket.responsable:
+            if not ticket.requiere_control_externo or not ticket.gps_visita_id or not ticket.responsable:
                 continue
             visita = ticket.gps_visita_id
             participante = Participante.search([
@@ -1145,6 +1155,7 @@ class TicketAlquilerVisita(models.Model):
         """No agrupar tickets históricos, sin programación o sin ubicación."""
         return bool(
             ticket
+            and ticket.requiere_control_externo
             and not ticket.gps_visita_id
             and ticket.responsable
             and ticket.partner_id
@@ -1159,6 +1170,49 @@ class TicketAlquilerVisita(models.Model):
         """Vincula sin cambiar estado ni crear fecha GPS para el ticket."""
         Visita = self.env['sat.visita.tecnica'].sudo()
         for ticket in self.sudo():
+            if not ticket.requiere_control_externo:
+                visita = ticket.gps_visita_id
+                if visita and visita.estado == 'programada' and ticket.estado in ('nuevo', 'proceso'):
+                    # No competir con el inicio de ruta del principal ni de sus apoyos.
+                    # Si algún técnico está procesando un evento, se reintenta después.
+                    usuarios = sorted(set((visita.tecnico_id | visita.participante_ids.mapped('tecnico_id')).ids))
+                    if usuarios:
+                        self.env.cr.execute(
+                            'SELECT id FROM res_users WHERE id IN %s ORDER BY id FOR UPDATE SKIP LOCKED',
+                            (tuple(usuarios),),
+                        )
+                        if len(self.env.cr.fetchall()) != len(usuarios):
+                            continue
+                    visita.invalidate_recordset()
+                    visita.participante_ids.invalidate_recordset()
+                    visita.ticket_ids.invalidate_recordset()
+                    ticket.invalidate_recordset()
+                    if ticket.gps_visita_id != visita or ticket.requiere_control_externo:
+                        continue
+                # Solo desvincular una programación errónea sin recorrido.
+                # No eliminar visitas, participantes, geocercas ni auditoría.
+                if (visita and ticket.estado in ('nuevo', 'proceso')
+                        and visita.estado == 'programada'
+                        and not any((visita.fecha_en_ruta, visita.fecha_llegada, visita.fecha_salida))
+                        and not any((ticket.fecha_en_ruta, ticket.fecha_llegada,
+                                     ticket.fecha_salida_sitio, ticket.fecha_inicio_revision,
+                                     ticket.fecha_finalizacion))
+                        and not any(p.estado != 'programada' or p.fecha_en_ruta or p.fecha_llegada or p.fecha_salida
+                                    for p in visita.participante_ids)
+                        and not visita.evento_ids.filtered(
+                            lambda e: e.tipo in ('ruta', 'llegada', 'salida_detectada', 'salida', 'regreso'))
+                        and not any(t.fecha_en_ruta or t.fecha_llegada or t.fecha_salida_sitio
+                                    for t in visita.ticket_ids)):
+                    ticket.with_context(sat_gps_vinculacion_interna=True).write({
+                        'gps_visita_id': False, 'gps_participante_ids': [(5, 0, 0)],
+                    })
+                    visita._registrar_evento(
+                        'incidencia', 'odoo',
+                        detalle='Ticket %s desvinculado de la programación GPS por modalidad no presencial; sin eventos físicos.' % ticket.name,
+                    )
+                elif visita and ticket.estado in ('nuevo', 'proceso'):
+                    _logger.warning('[SAT-GPS-VINCULO] ticket=%s visita=%s no presencial con historial; conservar vínculo', ticket.name, visita.id)
+                continue
             if not self._gps_ticket_elegible_para_visita(ticket):
                 continue
 
@@ -1169,7 +1223,7 @@ class TicketAlquilerVisita(models.Model):
                 [ticket.partner_id.id],
             )
             ticket.invalidate_recordset(['gps_visita_id'])
-            if ticket.gps_visita_id:
+            if not self._gps_ticket_elegible_para_visita(ticket):
                 continue
 
             from datetime import datetime, time, timezone
@@ -1187,6 +1241,10 @@ class TicketAlquilerVisita(models.Model):
 
             visita = False
             for candidata in candidatas:
+                # No reutilizar una visita de taller ni añadir tickets a una mezcla histórica.
+                presenciales = candidata.ticket_ids.filtered('requiere_control_externo')
+                if candidata.ticket_ids and presenciales != candidata.ticket_ids:
+                    continue
                 if not Visita._coordenadas_validas(candidata.latitud, candidata.longitud):
                     continue
                 distancia = Visita._distancia_metros(
@@ -1208,7 +1266,7 @@ class TicketAlquilerVisita(models.Model):
                         ('id', '!=', ticket.id), ('id', 'not in', candidata.ticket_ids.ids),
                         ('agenda', '>=', min(agendas)), ('agenda', '<=', max(agendas)),
                         ('estado', 'in', ['nuevo', 'proceso', 'en_ruta', 'en_sitio', 'en_revision']),
-                    ])
+                    ]).filtered('requiere_control_externo')
                     if any(t.partner_id != ticket.partner_id or not Visita._coordenadas_validas(t.equipo_latitud, t.equipo_longitud)
                            or Visita._distancia_metros(candidata.latitud, candidata.longitud, t.equipo_latitud, t.equipo_longitud) > DISTANCIA_SEDE_MAXIMA
                            for t in intermedios):
@@ -1265,6 +1323,8 @@ class TicketAlquilerVisita(models.Model):
         """Botón manual: vincula/reutiliza y abre la visita sin cambiar estados."""
         self.ensure_one()
         ticket = self.sudo()
+        if not ticket.requiere_control_externo and not ticket.gps_visita_id:
+            raise UserError(_('La atención de taller o remota no requiere una visita GPS.'))
         if not ticket.gps_visita_id:
             faltantes = []
             if not ticket.responsable:
@@ -1311,7 +1371,7 @@ class TicketAlquilerVisita(models.Model):
             ('agenda', '>=', desde),
             ('agenda', '<=', hasta),
             ('estado', 'in', ['proceso', 'en_ruta', 'en_sitio', 'en_revision']),
-        ], order='responsable, partner_id, agenda, id')
+        ], order='responsable, partner_id, agenda, id').filtered('requiere_control_externo')
         previos = len(tickets)
         tickets._gps_vincular_visita_si_corresponde()
         vinculados = len(tickets.filtered(lambda t: t.gps_visita_id))
@@ -1322,6 +1382,9 @@ class TicketAlquilerVisita(models.Model):
     @api.model_create_multi
     def create(self, vals_list):
         tickets = super().create(vals_list)
+        if any(not t.requiere_control_externo and (t.gps_visita_id or t.gps_participante_ids)
+               for t in tickets):
+            raise ValidationError(_('No se puede asignar una visita GPS a un ticket de taller o remoto.'))
         if not self.env.context.get('sat_gps_vinculacion_interna'):
             tickets._gps_vincular_visita_si_corresponde()
             tickets._gps_asegurar_responsable_participante()
@@ -1337,7 +1400,7 @@ class TicketAlquilerVisita(models.Model):
         for ticket in self:
             visita = ticket.gps_visita_id
 
-            if not visita:
+            if not visita or not ticket.requiere_control_externo:
                 continue
 
             if ticket.responsable not in visita.participante_ids.mapped('tecnico_id'):
@@ -1357,9 +1420,22 @@ class TicketAlquilerVisita(models.Model):
                 ))
 
     def write(self, vals):
-        if vals.get('responsable'):
+        # Bloquear solamente vínculos nuevos no presenciales; las relaciones
+        # históricas se conservan y pueden consultarse.
+        anteriores = {}
+        if 'gps_visita_id' in vals or 'gps_participante_ids' in vals:
+            anteriores = {t.id: (t.gps_visita_id.id, set(t.gps_participante_ids.ids)) for t in self}
+        if vals.get('responsable') and vals.get('gps_visita_id', True):
             Participante = self.env['sat.visita.tecnico'].sudo()
             for ticket in self.filtered('gps_visita_id'):
+                modalidad = ticket._get_modalidad_atencion()
+                if ticket.estado in ('nuevo', 'proceso') and {'product_alquiler', 'tipo_servicio_id'} & vals.keys():
+                    equipo_id = vals.get('product_alquiler', ticket.product_alquiler.id)
+                    equipo = self.env['alquiler'].browse(equipo_id) if equipo_id else self.env['alquiler']
+                    modalidad = ticket._modalidad_segun_equipo(
+                        equipo, vals.get('tipo_servicio_id', ticket.tipo_servicio_id))
+                if modalidad != 'cliente':
+                    continue
                 if not Participante.search([
                     ('visita_id', '=', ticket.gps_visita_id.id),
                     ('tecnico_id', '=', vals['responsable']),
@@ -1393,13 +1469,20 @@ class TicketAlquilerVisita(models.Model):
                         ) % anterior.name)
 
         result = super().write(vals)
+        if anteriores:
+            for ticket in self:
+                anterior, participantes_anteriores = anteriores[ticket.id]
+                if (not ticket.requiere_control_externo
+                        and ((ticket.gps_visita_id and ticket.gps_visita_id.id != anterior)
+                             or set(ticket.gps_participante_ids.ids) - participantes_anteriores)):
+                    raise ValidationError(_('No se puede asignar una visita GPS a un ticket de taller o remoto.'))
         if (not self.env.context.get('sat_gps_vinculacion_interna')
                 and any(k in vals for k in ('responsable', 'gps_visita_id'))):
             self._gps_asegurar_responsable_participante()
         if (not self.env.context.get('sat_gps_vinculacion_interna')
                 and any(clave in vals for clave in (
                     'responsable', 'partner_id', 'agenda', 'estado',
-                    'equipo_latitud', 'equipo_longitud',
+                    'equipo_latitud', 'equipo_longitud', 'product_alquiler', 'tipo_servicio_id',
                 ))):
             self._gps_vincular_visita_si_corresponde()
         if (not self.env.context.get('sat_gps_vinculacion_interna')
@@ -1527,6 +1610,8 @@ class SatVisitaTecnico(models.Model):
             if rec.estado != previo:
                 raise UserError(_('Transición inválida para %s: %s.') % (rec.tecnico_id.name, etapa))
             if etapa == 'ruta':
+                if not rec.visita_id.ticket_ids.filtered('requiere_control_externo'):
+                    raise UserError(_('No hay tickets presenciales para iniciar el recorrido de apoyo.'))
                 abierta = self.sudo().search([
                     ('tecnico_id', '=', rec.tecnico_id.id),
                     ('id', '!=', rec.id),
@@ -1552,7 +1637,8 @@ class SatVisitaTecnico(models.Model):
             )
             # Los tickets de otros técnicos de la misma visita no cambian.
             propios = rec.visita_id.ticket_ids.filtered(
-                lambda t: t.responsable == rec.tecnico_id)
+                lambda t: t.responsable == rec.tecnico_id
+                and (t.requiere_control_externo or (etapa == 'salida' and t.fecha_llegada)))
             if etapa == 'ruta':
                 for ticket in propios.filtered(lambda t: t.estado == 'proceso'):
                     ticket.with_context(sat_gps_visita_operacion=rec.visita_id.id).write({

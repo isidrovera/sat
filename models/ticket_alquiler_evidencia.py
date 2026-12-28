@@ -46,12 +46,11 @@ class TicketAlquilerEvidencia(models.Model):
             ))
 
     # ─── Generación del token al crear el ticket ─────────────────────
-    @api.model
-    def create(self, vals):
-        record = super().create(vals)
-        if not record.evidencia_token:
-            record.evidencia_token = str(uuid.uuid4())
-        return record
+    @api.model_create_multi
+    def create(self, vals_list):
+        records = super().create(vals_list)
+        records._ensure_evidencia_token()
+        return records
 
     def _ensure_evidencia_token(self):
         """Garantiza que el ticket tenga token. Útil para tickets antiguos."""
@@ -139,17 +138,21 @@ class TicketAlquilerEvidencia(models.Model):
             'target': 'new',
         }
 
-
-
     def _validar_evidencia_minima_para_finalizar(self):
         """
-        Valida que el ticket tenga mínimo:
+        Solo para atenciones presenciales en cliente, valida que el
+        ticket tenga mínimo:
         - 3 fotos ANTES
         - 3 fotos DESPUÉS
 
-        Si no cumple, no permite finalizar.
+        Taller y remoto: las evidencias son opcionales para el cierre.
+        Se conserva el requisito para instalaciones y retiros mediante
+        la modalidad definida en soporte_alquiler.py.
         """
         for ticket in self:
+            if not ticket.requiere_control_externo:
+                continue
+
             fotos_antes = ticket.evidencia_foto_ids.filtered(
                 lambda f: f.momento == 'antes' and f.imagen_original
             )

@@ -10,8 +10,16 @@ import json
 import logging
 import base64
 import re
+import hashlib
+
+from odoo.tools import html2plaintext
 
 _logger = logging.getLogger(__name__)
+
+# Marcadores privados de ejecución. Un contexto enviado por RPC no puede
+# reproducir la identidad de estos objetos.
+_TICKET_INFORME_INTERNO = object()
+_TICKET_CIERRE_INTERNO = object()
 
 
 class TicketAlquiler(models.Model):
@@ -92,8 +100,6 @@ class TicketAlquiler(models.Model):
 
         # Validaciones mínimas
         errores = []
-        if not self.informe_id:
-            errores.append("• El Informe Técnico es requerido")
         if not self.product_alquiler:
             errores.append("• El equipo (modelo) es requerido")
         if not self.contometrok_id:
@@ -104,12 +110,19 @@ class TicketAlquiler(models.Model):
                 "No se puede enviar el informe a administración:\n\n%s"
             ) % "\n".join(errores))
 
+        if self.estado != 'finalizado':
+            self._validar_evaluaciones_ticket()
+            if (not self.informe_generado or not self.informe_huella_datos
+                    or self.informe_huella_datos != self._calcular_huella_datos_informe()):
+                self.action_generar_informe()
+        if not html2plaintext(self.informe_id or '').strip():
+            raise UserError(_('El informe técnico es requerido.'))
         try:
             tmpl = self.env.ref('sat.email_template_ticket_admin_decision')
-            tmpl.send_mail(self.id, force_send=True)
+            tmpl.send_mail(self.id, force_send=False)
 
             self.message_post(body=_(
-                "📤 <b>Informe técnico enviado a Administración</b><br/>"
+                "📤 <b>Informe técnico programado para envío a Administración</b><br/>"
                 "Equipo: %s (Serie: %s)<br/>"
                 "Pendiente de decisión: alquiler o venta."
             ) % (
@@ -126,8 +139,8 @@ class TicketAlquiler(models.Model):
                 'type': 'ir.actions.client',
                 'tag': 'display_notification',
                 'params': {
-                    'title': _('Informe enviado'),
-                    'message': _('El informe técnico fue enviado a Administración correctamente.'),
+                    'title': _('Informe en cola'),
+                    'message': _('El informe técnico quedó preparado para envío a Administración.'),
                     'type': 'success',
                     'sticky': False,
                 }
@@ -155,6 +168,19 @@ class TicketAlquiler(models.Model):
 
     description = fields.Text(tracking=True)
     informe_id = fields.Html(string='Notas de reparación')
+    modalidad_atencion = fields.Selection([
+        ('cliente', 'Presencial en cliente'),
+        ('taller', 'Taller'),
+        ('remoto', 'Remoto'),
+    ], string='Modalidad de atención', readonly=True, copy=False, index=True,
+       help='Se conserva la modalidad del servicio aunque posteriormente cambie el estado de la máquina.')
+    requiere_control_externo = fields.Boolean(
+        string='Requiere GPS, evidencias y conformidad',
+        compute='_compute_requiere_control_externo',
+    )
+    informe_huella_datos = fields.Char(
+        string='Huella de datos del informe', readonly=True, copy=False,
+    )
 
     # ============================================================
     # AUTOMATIZACIÓN SAT — INTEGRACIÓN NO INVASIVA
@@ -748,6 +774,119 @@ class TicketAlquiler(models.Model):
 
         return False
 
+    @api.model
+    def _modalidad_segun_equipo(self, equipo, tipo_servicio):
+        """Una visita de instalación/retiro sigue siendo externa antes/después
+        del cambio de estado de la unidad. El servicio remoto no exige GPS."""
+        if tipo_servicio == 'remoto':
+            return 'remoto'
+        if tipo_servicio in ('instalacion', 'retiro'):
+            return 'cliente'
+        if equipo:
+            return 'cliente' if equipo.estado_alquiler_id in ('alquilada', 'externo') else 'taller'
+        return False
+
+    def _get_modalidad_atencion(self):
+        self.ensure_one()
+        actual = self._modalidad_segun_equipo(self.product_alquiler, self.tipo_servicio_id)
+        # Hasta iniciar la atención, el estado vigente puede haber cambiado.
+        # Tras iniciar, conservar la modalidad fijada para esta intervención.
+        if self.estado in ('nuevo', 'proceso'):
+            return actual
+        return self.modalidad_atencion or actual
+
+    @api.depends('modalidad_atencion', 'product_alquiler.estado_alquiler_id', 'tipo_servicio_id', 'estado')
+    def _compute_requiere_control_externo(self):
+        for ticket in self:
+            ticket.requiere_control_externo = ticket._get_modalidad_atencion() == 'cliente'
+
+    def _calcular_huella_datos_informe(self):
+        """Identifica cambios de checklist, repuestos y datos técnicos sin
+        modificar ni eliminar el informe original."""
+        self.ensure_one()
+        # Usar códigos/IDs y valores de registro en lugar de nombres traducibles.
+        hallazgos = sorted(
+            (str(f.get('field') or ''), str(f.get('tipo_id') or ''),
+             str(f.get('color') or ''), str(f.get('valor') or ''), bool(f.get('accesorio')))
+            for f in self._get_checklist_state()
+        )
+        componentes = sorted(
+            (e.id, e.componente_tipo_id.id, e.color_id.id or 0, e.estado_id.id or 0,
+             e.observaciones or '')
+            for e in self.ticket_componente_eval_ids
+        )
+        accesorios = sorted(
+            (e.id, e.tipo_id.id, e.estado_id.id or 0, e.observaciones or '')
+            for e in self.ticket_accesorio_eval_ids
+        )
+        subpartes = sorted(
+            (i.componente_code or '', d.subparte_id.id or 0, d.cantidad, d.observacion or '')
+            for i in self.ticket_intervencion_ids for d in i.detalle_ids
+        )
+        datos = {
+            'equipo': self.product_alquiler.id,
+            'cliente': self.partner_id.id,
+            'servicio': self.tipo_servicio_id,
+            'calidad': self.calidad_id,
+            'contador_k': self.contometrok_id,
+            'contador_color': self.contometroc_id,
+            'contador_scanner': self.contometros_id,
+            'retorno': self.retorno_id,
+            'hallazgos': hallazgos,
+            'componentes': componentes,
+            'accesorios': accesorios,
+            'subpartes': subpartes,
+        }
+        return hashlib.sha256(json.dumps(datos, sort_keys=True, ensure_ascii=False,
+                                         default=str).encode('utf-8')).hexdigest()
+
+    def action_generar_informe(self):
+        """Usa el generador unificado y conserva su contrato RPC (True)."""
+        self.check_access('write')
+        for ticket in self.sorted('id'):
+            self.env.cr.execute('SELECT id FROM ticket_alquiler WHERE id = %s FOR UPDATE', (ticket.id,))
+            ticket.invalidate_recordset()
+            ticket._validar_evaluaciones_ticket()
+            interno = ticket.with_context(_sat_ticket_informe_interno=_TICKET_INFORME_INTERNO)
+            # Si otro trabajador cierra o firma durante la generación, el
+            # generador y write vuelven a comprobar el estado del ticket.
+            super(TicketAlquiler, interno).action_generar_informe()
+            interno.write({'informe_huella_datos': interno._calcular_huella_datos_informe()})
+        return True
+
+    def action_limpiar_informe(self):
+        self.check_access('write')
+        interno = self.with_context(_sat_ticket_informe_interno=_TICKET_INFORME_INTERNO)
+        result = super(TicketAlquiler, interno).action_limpiar_informe()
+        interno.write({'informe_huella_datos': False})
+        return result
+
+    def _validar_tracking_para_cierre(self):
+        """Reutiliza la visita y participante reales de ticket_tracking.py.
+        No exige salida GPS previa: la salida puede ocurrir tras finalizar."""
+        self.ensure_one()
+        if not self.requiere_control_externo:
+            return
+        participante = self._gps_participante_responsable() if self.gps_visita_id else False
+        if not self.gps_visita_id or not participante or not participante.fecha_llegada:
+            raise UserError(_('No se puede finalizar: falta una llegada física confirmada del técnico responsable.'))
+        if not self.fecha_inicio_revision:
+            raise UserError(_('No se puede finalizar: falta iniciar la revisión en cliente.'))
+
+    def _preparar_informe_para_cierre(self):
+        """Devuelve False si se debe revisar y firmar un informe recién generado."""
+        self.ensure_one()
+        tiene_texto = bool(html2plaintext(self.informe_id or '').strip())
+        vigente = bool(self.informe_generado and tiene_texto and self.informe_huella_datos
+                       and self.informe_huella_datos == self._calcular_huella_datos_informe())
+        if vigente:
+            return True
+        if self.conformidad_registrada:
+            raise UserError(_('El informe no está generado o sus datos cambiaron después de la generación. '
+                              'Debe revisar el informe y registrar nuevamente la conformidad.'))
+        self.action_generar_informe()
+        return not self.requiere_control_externo
+
     # ============================================================
     # CRUD
     # ============================================================
@@ -759,6 +898,12 @@ class TicketAlquiler(models.Model):
 
         for vals_originales in vals_list:
             vals = vals_originales.copy()
+            # No admitir marcas de generación o cierre directamente por RPC.
+            if vals.get('estado', self.default_get(['estado']).get('estado')) == 'finalizado':
+                raise UserError(_('Cree el ticket y utilice su acción de finalización.'))
+            for campo in ('informe_generado', 'informe_generado_por_ia', 'informe_original',
+                          'informe_texto_tecnico_original', 'informe_huella_datos', 'modalidad_atencion'):
+                vals[campo] = False
 
             # Si el reporte trae sus propios datos y no tiene contacto asignado,
             # conservar juntos el nombre y el celular de quien reporta.
@@ -817,6 +962,9 @@ class TicketAlquiler(models.Model):
         # Mantener el cálculo de URL y la auto-carga por cada ticket creado.
         records._compute_url()
         for record in records:
+            modalidad = record._modalidad_segun_equipo(record.product_alquiler, record.tipo_servicio_id)
+            if modalidad != record.modalidad_atencion:
+                super(TicketAlquiler, record).write({'modalidad_atencion': modalidad})
             try:
                 record._seed_evaluaciones_ticket()
                 _logger.info(
@@ -842,6 +990,41 @@ class TicketAlquiler(models.Model):
         asignación inválida nunca llega a guardarse aunque provenga de API,
         Flutter, importación, wizard o automatización.
         """
+        vals = dict(vals)
+        interno = self.env.context.get('_sat_ticket_informe_interno') is _TICKET_INFORME_INTERNO
+        cierre = self.env.context.get('_sat_ticket_cierre_interno') is _TICKET_CIERRE_INTERNO
+        metadatos = {'informe_generado', 'informe_generado_por_ia', 'informe_original',
+                     'informe_texto_tecnico_original', 'informe_huella_datos'}
+        if metadatos.intersection(vals) and not interno:
+            for record in self:
+                if any(record[campo] != vals[campo] for campo in metadatos.intersection(vals)):
+                    raise UserError(_('Los datos de generación se actualizan mediante Generar informe.'))
+            for campo in metadatos.intersection(vals):
+                vals.pop(campo)
+        if 'modalidad_atencion' in vals:
+            if any(record.modalidad_atencion != vals['modalidad_atencion'] for record in self):
+                raise UserError(_('La modalidad se determina por el equipo y el tipo de servicio.'))
+            vals.pop('modalidad_atencion')
+        if vals.get('estado') == 'finalizado' and not cierre:
+            if any(record.estado != 'finalizado' for record in self):
+                raise UserError(_('Utilice la acción Finalizar para validar el informe y los requisitos del servicio.'))
+        campos_firmados = {'informe_id', 'calidad_id', 'contometrok_id', 'contometroc_id',
+                           'contometros_id', 'retorno_id', 'product_alquiler', 'partner_id',
+                           'tipo_servicio_id'}
+        for record in self:
+            if campos_firmados.intersection(vals) and (
+                    record.estado == 'finalizado' or record.sudo().conformidad_registrada):
+                for campo in campos_firmados.intersection(vals):
+                    anterior = record[campo]
+                    if record._fields[campo].type == 'many2one':
+                        anterior = anterior.id or False
+                    if (anterior or False) != (vals[campo] or False):
+                        raise UserError(_('No se pueden modificar datos técnicos de un informe finalizado o con conformidad registrada.'))
+            if ('product_alquiler' in vals or 'tipo_servicio_id' in vals) and record.estado not in ('nuevo', 'proceso'):
+                if (vals.get('product_alquiler', record.product_alquiler.id) != record.product_alquiler.id
+                    or vals.get('tipo_servicio_id', record.tipo_servicio_id) != record.tipo_servicio_id):
+                    raise UserError(_('No se puede cambiar el equipo o tipo de servicio una vez iniciada la atención.'))
+
         campos_disponibilidad = {
             'responsable',
             'agenda',
@@ -893,6 +1076,20 @@ class TicketAlquiler(models.Model):
                         or 'partner_id' in vals and vals['partner_id'] != record.partner_id.id
                         or 'tipo_servicio_id' in vals and vals['tipo_servicio_id'] != record.tipo_servicio_id):
                     raise UserError(_('No se puede cambiar la identidad de un mantenimiento recurrente.'))
+        # Actualizar la modalidad solo si cambia la identidad antes de iniciar atención.
+        inicio = vals.get('estado') in ('en_ruta', 'en_sitio', 'en_revision')
+        if {'product_alquiler', 'tipo_servicio_id'}.intersection(vals) or inicio:
+            resultado = True
+            for record in self:
+                valores = dict(vals)
+                equipo_id = valores.get('product_alquiler', record.product_alquiler.id)
+                tipo = valores.get('tipo_servicio_id', record.tipo_servicio_id)
+                if (equipo_id != record.product_alquiler.id or tipo != record.tipo_servicio_id
+                        or (inicio and record.estado in ('nuevo', 'proceso'))):
+                    equipo = self.env['alquiler'].browse(equipo_id) if equipo_id else self.env['alquiler']
+                    valores['modalidad_atencion'] = record._modalidad_segun_equipo(equipo, tipo)
+                resultado = super(TicketAlquiler, record).write(valores) and resultado
+            return resultado
         return super(TicketAlquiler, self).write(vals)
 
     # ============================================================
@@ -1557,59 +1754,71 @@ class TicketAlquiler(models.Model):
         _logger.info("=== Iniciando action_finalizar para tickets %s ===", self.ids)
         tickets = self.sudo()
 
-        # ---- VALIDAR VISTO BUENO ANTES DE INICIAR EL CIERRE ----
-        for ticket in tickets:
-            if not ticket.conformidad_registrada:
-                raise ValidationError(
-                    "No se puede finalizar el servicio %s.\n\n"
-                    "Debe registrar primero el visto bueno del cliente "
-                    "con sus datos completos y su firma de conformidad."
-                    % ticket.display_name
-                )
-    
-        for ticket in tickets:
-            _logger.info(
-                "[action_finalizar] Procesando ticket=%s estado=%s "
-                "tipo_servicio=%s pedido_origen=%s pedido_especial=%s",
-                ticket.id,
-                ticket.estado,
-                ticket.tipo_servicio_id,
-                ticket.pedido_origen_id.name if ticket.pedido_origen_id else 'N/A',
-                ticket.pedido_especial,
-            )
-    
-            # ---- VALIDAR ESTADO ----
-            ESTADOS_FINALIZAR = ('proceso', 'en_revision', 'en_sitio', 'en_ruta')
-            if ticket.estado not in ESTADOS_FINALIZAR:
-                raise UserError(_(
-                    "El ticket debe estar en uno de estos estados para finalizar: %s.\n"
-                    "Estado actual: '%s'"
-                ) % (', '.join(ESTADOS_FINALIZAR), ticket.estado))
-    
-            # ---- VALIDAR CAMPOS BÁSICOS ----
-            errors = []
-            if not ticket.contometrok_id:
-                errors.append("• Contador K es requerido")
-            
-            if ticket.tipo_id == 'color' and not ticket.contometroc_id:
-                errors.append("• Contador Color es requerido para equipos a color")
-            if not ticket.informe_id:
-                errors.append("• Informe Técnico es requerido")
-    
-            if errors:
-                raise UserError(
-                    "No se puede finalizar el ticket:\n\n" + "\n".join(errors) +
-                    "\n\nComplete todos los campos requeridos."
-                )
-            # ---- VALIDAR EVIDENCIA FOTOGRÁFICA ----
+        # Comprobaciones completas antes de generar pedidos o mutar equipos.
+        # La acción trabaja individualmente porque puede devolver un wizard,
+        # una vista de informe o una solicitud de conformidad.
+        self.ensure_one()
+        self.check_access('write')
+        ticket = tickets
+        # Serializar dos solicitudes de cierre del mismo ticket.
+        # Se usa el mismo orden equipo -> ticket que el planificador.
+        if ticket.product_alquiler:
+            self.env.cr.execute('SELECT id FROM alquiler WHERE id = %s FOR UPDATE',
+                                (ticket.product_alquiler.id,))
+            ticket.product_alquiler.invalidate_recordset()
+        self.env.cr.execute('SELECT id FROM ticket_alquiler WHERE id = %s FOR UPDATE', (ticket.id,))
+        ticket.invalidate_recordset()
+        if ticket.estado not in ('proceso', 'en_revision', 'en_sitio', 'en_ruta'):
+            raise UserError(_('El ticket no está en un estado válido para finalizar.'))
+        modalidad = ticket._get_modalidad_atencion()
+        if not modalidad:
+            raise UserError(_('Indique el equipo para determinar la modalidad del servicio.'))
+        if ticket.modalidad_atencion != modalidad:
+            # Fijar la modalidad antes de cambiar la unidad.
+            super(TicketAlquiler, ticket).write({'modalidad_atencion': modalidad})
+        if ticket.tipo_servicio_id == 'instalacion' and (
+                not ticket.product_alquiler or ticket.product_alquiler.estado_alquiler_id != 'por_instalar'):
+            raise UserError(_('No se puede finalizar la instalación: el equipo debe estar Por instalar.'))
+
+        errors = []
+        if not ticket.contometrok_id:
+            errors.append("• Contador K es requerido")
+        if ticket.tipo_id == 'color' and not ticket.contometroc_id:
+            errors.append("• Contador Color es requerido para equipos a color")
+        if errors:
+            raise UserError(_("No se puede finalizar el ticket:\n") + "\n".join(errors))
+        if modalidad == 'cliente':
+            ticket._validar_tracking_para_cierre()
             ticket._validar_evidencia_minima_para_finalizar()
-            # ---- VALIDAR CONTÓMETROS ----
-            try:
-                if ticket.estado == 'en_revision':
-                    ticket._check_contometro_values()
-            except Exception:
-                raise
-    
+        if ticket.estado == 'en_revision':
+            ticket._check_contometro_values()
+        ticket._validar_evaluaciones_ticket()
+
+        # Las subpartes forman parte del informe: seleccionarlas antes de generar
+        # y firmar, no después de la conformidad.
+        if not self.env.context.get('skip_subpartes_validation'):
+            pendientes = ticket._get_componentes_requieren_cambio_sin_subpartes()
+            if pendientes:
+                if ticket.conformidad_registrada:
+                    raise UserError(_('Complete las subpartes antes de registrar la conformidad del informe.'))
+                return ticket._abrir_wizard_subpartes(pendientes)
+
+        if not ticket._preparar_informe_para_cierre():
+            # Una excepción revertiría el informe recién generado. Se devuelve
+            # aviso y se conserva el ticket abierto para la firma del cliente.
+            return {
+                'type': 'ir.actions.client', 'tag': 'display_notification',
+                'params': {
+                    'title': _('Informe generado'),
+                    'message': _('Revise el informe, guarde la conformidad del cliente y vuelva a finalizar. '
+                                 'El ticket aún no está finalizado.'),
+                    'type': 'warning', 'sticky': True,
+                },
+            }
+        if modalidad == 'cliente' and not ticket.conformidad_registrada:
+            raise ValidationError(_('Debe registrar el visto bueno del cliente con sus datos y firma de conformidad.'))
+
+        for ticket in tickets:
             # ---- LOG DIAGNÓSTICO: COMPONENTES ----
             _logger.info(
                 "[action_finalizar] ticket=%s | componentes eval=%s",
@@ -1644,8 +1853,6 @@ class TicketAlquiler(models.Model):
                     e.estado_id.code == 'requiere_cambio' if e.estado_id else False,
                 )
     
-            # ---- VALIDAR EVALUACIONES DINÁMICAS ----
-            ticket._validar_evaluaciones_ticket()
     
             # ================================================================
             # BIFURCACIÓN: ticket de instalación de repuestos vs ticket normal
@@ -1842,33 +2049,27 @@ class TicketAlquiler(models.Model):
                         ticket.id
                     )
     
-            # ---- ENVIAR CORREO DE FINALIZACIÓN (todos los tickets) ----
-            try:
-                tmpl_fin = ticket.env.ref('sat.email_template_ticket_cliente_finalizacion')
-                tmpl_fin.send_mail(ticket.id, force_send=True)
-                _logger.info(
-                    "[action_finalizar] correo finalización enviado ticket=%s",
-                    ticket.id
-                )
-            except Exception as e:
-                _logger.error(
-                    "[action_finalizar] Error enviando correo finalización "
-                    "ticket=%s: %s",
-                    ticket.id, e
-                )
-    
+            # Marcar finalizado en la misma transacción que la cola de correo.
+            # Si falla un cambio posterior, ambos se revierten.
+            ticket.with_context(_sat_ticket_cierre_interno=_TICKET_CIERRE_INTERNO).write({
+                'estado': 'finalizado', 'last_pending_notification': False,
+            })
+            # Renderizar antes de restablecer la unidad de un retiro, a fin de
+            # conservar los datos del cliente anterior. No enviar SMTP directo.
+            if modalidad in ('cliente', 'remoto'):
+                try:
+                    with self.env.cr.savepoint():
+                        tmpl_fin = ticket.env.ref('sat.email_template_ticket_cliente_finalizacion')
+                        tmpl_fin.send_mail(ticket.id, force_send=False)
+                except Exception:
+                    _logger.exception("Error preparando correo finalización ticket=%s", ticket.id)
             if ticket.retorno_id == 'no':
                 try:
-                    ticket.env.ref('sat.mail_template_retorno').send_mail(
-                        ticket.id, force_send=True
-                    )
-                except Exception as e:
-                    _logger.error(
-                        "[action_finalizar] Error enviando correo retorno "
-                        "ticket=%s: %s",
-                        ticket.id, e
-                    )
-    
+                    with self.env.cr.savepoint():
+                        ticket.env.ref('sat.mail_template_retorno').send_mail(ticket.id, force_send=False)
+                except Exception:
+                    _logger.exception("Error preparando correo retorno ticket=%s", ticket.id)
+
             # ---- ACTUALIZAR ESTADO DE LA UNIDAD ----
             unidad = ticket.product_alquiler
             if unidad:
@@ -1942,12 +2143,6 @@ class TicketAlquiler(models.Model):
                         unidad.serie
                     )
     
-            # ---- MARCAR COMO FINALIZADO ----
-            ticket.write({
-                'estado':                    'finalizado',
-                'last_pending_notification': False,
-            })
-
             # Cerrar exclusivamente el ciclo preventivo vinculado a este ticket.
             ticket._sincronizar_cierre_mantenimiento_preventivo()
     

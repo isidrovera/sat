@@ -315,7 +315,8 @@ class TicketAlquilerTracking(models.Model):
                 rec._registrar_evento(
                     f"Ticket creado y asignado a {rec.responsable.name}"
                 )
-            if rec.responsable and rec.equipo_tiene_coordenadas and not rec.traccar_geofence_id:
+            if (rec.requiere_control_externo and rec.responsable
+                    and rec.equipo_tiene_coordenadas and not rec.traccar_geofence_id):
                 rec._geocerca_crear()
         return records
 
@@ -337,16 +338,47 @@ class TicketAlquilerTracking(models.Model):
             nuevo_estado = valores.get('estado')
             cambio_estado = 'estado' in valores and nuevo_estado != anterior
             campo = campos_estado.get(nuevo_estado) if cambio_estado else None
-            if campo and not valores.get(campo) and not rec[campo]:
-                if nuevo_estado in ('en_ruta', 'en_sitio') and rec.gps_visita_id:
-                    participante = rec._gps_participante_responsable()
-                    origen = (participante.fecha_en_ruta if nuevo_estado == 'en_ruta'
-                              else participante.fecha_llegada) if participante else False
-                    if not origen:
-                        raise UserError(_('El técnico responsable no tiene evento GPS verificado para este estado.'))
-                    valores[campo] = origen
-                elif nuevo_estado not in ('en_ruta', 'en_sitio'):
-                    valores[campo] = ahora
+            # Evaluar también los cambios simultáneos de equipo/tipo desde RPC.
+            modalidad = False
+            if cambio_estado and nuevo_estado in ('en_ruta', 'en_sitio', 'en_revision'):
+                modalidad = rec._get_modalidad_atencion()
+                if anterior in ('nuevo', 'proceso') and {'product_alquiler', 'tipo_servicio_id'} & valores.keys():
+                    equipo_id = valores.get('product_alquiler', rec.product_alquiler.id)
+                    equipo = self.env['alquiler'].browse(equipo_id) if equipo_id else self.env['alquiler']
+                    modalidad = rec._modalidad_segun_equipo(
+                        equipo, valores.get('tipo_servicio_id', rec.tipo_servicio_id))
+            if cambio_estado and nuevo_estado in ('en_ruta', 'en_sitio'):
+                if modalidad != 'cliente':
+                    raise UserError(_('La atención de taller o remota no utiliza estados de ruta ni llegada.'))
+                if valores.get('responsable', rec.responsable.id) != rec.responsable.id:
+                    raise UserError(_('Guarde primero la asignación del técnico antes de registrar ruta o llegada.'))
+                participante = rec._gps_participante_responsable() if rec.gps_visita_id else False
+                origen = (participante.fecha_en_ruta if nuevo_estado == 'en_ruta'
+                          else participante.fecha_llegada) if participante else False
+                if (not origen or participante.fecha_salida
+                        or participante.estado != nuevo_estado):
+                    raise UserError(_('El técnico responsable no tiene un evento GPS activo verificado para este estado.'))
+                # El origen es siempre el evento del participante, no la fecha enviada por la app.
+                valores[campo] = origen
+            elif cambio_estado and nuevo_estado == 'en_revision':
+                if not modalidad:
+                    raise UserError(_('Indique el equipo antes de iniciar la revisión.'))
+                if modalidad == 'cliente':
+                    if valores.get('responsable', rec.responsable.id) != rec.responsable.id:
+                        raise UserError(_('Guarde primero la asignación del técnico antes de iniciar la revisión.'))
+                    participante = rec._gps_participante_responsable() if rec.gps_visita_id else False
+                    if (anterior != 'en_sitio' or not participante
+                            or participante.estado != 'en_sitio'
+                            or not participante.fecha_llegada or participante.fecha_salida):
+                        raise UserError(_('Debe confirmar la llegada física del técnico responsable antes de iniciar la revisión.'))
+                else:
+                    if anterior != 'proceso':
+                        raise UserError(_('La revisión de taller o remota se inicia desde Asignado.'))
+                    if not valores.get('responsable', rec.responsable.id):
+                        raise UserError(_('Asigne un técnico responsable antes de iniciar la revisión.'))
+                valores[campo] = rec[campo] or ahora
+            elif campo and not valores.get(campo) and not rec[campo]:
+                valores[campo] = ahora
             if (valores.get('responsable') and not rec.fecha_asignacion
                     and not valores.get('fecha_asignacion')):
                 valores['fecha_asignacion'] = ahora
@@ -366,7 +398,8 @@ class TicketAlquilerTracking(models.Model):
                     )
             if (not self.env.context.get('sat_gps_geocerca_interna')
                     and (('responsable' in vals and tecnico_anterior != rec.responsable.id)
-                         or {'equipo_latitud', 'equipo_longitud'} & set(vals))
+                         or {'equipo_latitud', 'equipo_longitud', 'product_alquiler', 'tipo_servicio_id'} & set(vals))
+                    and rec.requiere_control_externo
                     and rec.estado in ('nuevo', 'proceso', 'en_ruta')
                     and rec.responsable and rec.equipo_tiene_coordenadas):
                 vista = rec.gps_visita_id
@@ -381,6 +414,8 @@ class TicketAlquilerTracking(models.Model):
 
     def _geocerca_crear(self):
         self.ensure_one()
+        if not self.requiere_control_externo:
+            return False
         if not self.env['sat.visita.tecnica']._coordenadas_validas(
                 self.equipo_latitud, self.equipo_longitud):
             self._registrar_evento('Geocerca pendiente: coordenadas del equipo inválidas')
@@ -467,6 +502,8 @@ class TicketAlquilerTracking(models.Model):
         """
         self.ensure_one()
         ticket = self.sudo()
+        if not ticket.requiere_control_externo:
+            return False
         if ticket.estado not in ('nuevo', 'proceso', 'en_ruta') or not ticket.responsable:
             return False
         visita = ticket.gps_visita_id
@@ -539,11 +576,19 @@ class TicketAlquilerTracking(models.Model):
     @api.model
     def _gps_preparar_ubicacion_visita(self, visita, cache, tecnico=None):
         """Verificación previa a movimiento/llegada, incluida la recuperación automática."""
+        fisicos = visita.ticket_ids.filtered('requiere_control_externo')
+        if visita.ticket_ids and not fisicos:
+            return False
+        # Una visita antigua mezclada debe regularizarse sin mover su ubicación.
+        if (visita._gps_puede_sincronizar_ubicacion()
+                and fisicos != visita.ticket_ids):
+            _logger.warning('[GPS-GEO] visita=%s contiene tickets no presenciales; revisar vínculos', visita.id)
+            return False
         if not visita._gps_sincronizar_ubicacion_desde_tickets():
             return False
         if not visita._gps_puede_sincronizar_ubicacion():
             return True  # Nunca mover el destino después de una llegada.
-        tickets = visita.ticket_ids.filtered(lambda t: t.estado in ('nuevo', 'proceso', 'en_ruta')
+        tickets = fisicos.filtered(lambda t: t.estado in ('nuevo', 'proceso', 'en_ruta')
                                              and t.responsable and (not tecnico or t.responsable == tecnico))
         # Un apoyo puede participar sin tener un ticket propio.
         if not tickets:
@@ -553,6 +598,8 @@ class TicketAlquilerTracking(models.Model):
 
     def action_crear_geocerca_manual(self):
         self.ensure_one()
+        if not self.requiere_control_externo:
+            raise UserError(_('Esta atención no requiere una geocerca de cliente.'))
         if self.estado not in ('nuevo', 'proceso', 'en_ruta'):
             raise UserError(_('Solo puede regenerar geocercas de tickets pendientes de llegada.'))
         if not self.gps_visita_id and self.estado in ('nuevo', 'proceso'):
@@ -644,13 +691,14 @@ class TicketAlquilerTracking(models.Model):
 
     def _get_tickets_misma_visita(self, tickets_pool):
         self.ensure_one()
-        if not self.agenda or not self.partner_id:
+        if not self.requiere_control_externo or not self.agenda or not self.partner_id:
             return self
         ventana    = timedelta(minutes=30)
         agenda_ini = self.agenda - ventana
         agenda_fin = self.agenda + ventana
         misma_visita = tickets_pool.filtered(lambda t: (
-            t.partner_id.id == self.partner_id.id
+            t.requiere_control_externo
+            and t.partner_id.id == self.partner_id.id
             and t.responsable.id == self.responsable.id
             and t.agenda
             and agenda_ini <= t.agenda <= agenda_fin
@@ -701,7 +749,7 @@ class TicketAlquilerTracking(models.Model):
     def _registrar_deteccion_salida(self, lat=None, lon=None, fecha_evento=None, fuente='cron'):
         """Detección != salida confirmada, != ticket finalizado."""
         self.ensure_one()
-        if self.fecha_salida_sitio:
+        if not self.requiere_control_externo or self.fecha_salida_sitio:
             return
         if self.gps_salida_detectada_utc and fecha_evento and fecha_evento >= self.gps_salida_detectada_utc:
             return
@@ -736,6 +784,8 @@ class TicketAlquilerTracking(models.Model):
         de registrar una salida física. No se envían WhatsApp prematuros.
         """
         self.ensure_one()
+        if not self.requiere_control_externo:
+            return 'no_aplica'
         if self.fecha_salida_sitio:
             return 'salida_ya_registrada'
         _logger.info(
@@ -748,6 +798,8 @@ class TicketAlquilerTracking(models.Model):
     def action_reenviar_aviso_retiro(self):
         """Reintento explícito si el proveedor falló, sin duplicar tokens."""
         for ticket in self:
+            if not ticket.requiere_control_externo:
+                raise UserError(_('Esta acción GPS solo corresponde a una atención presencial en cliente.'))
             token = self.env['ticket.retiro.token'].sudo().search([
                 ('ticket_id', '=', ticket.id), ('estado', '=', 'pendiente')
             ], limit=1)
@@ -794,6 +846,8 @@ class TicketAlquilerTracking(models.Model):
     def action_en_ruta(self, notificar=True):
         """La ruta empieza en la visita; jamás por movimiento genérico."""
         for ticket in self:
+            if not ticket.requiere_control_externo:
+                raise UserError(_('Esta acción GPS solo corresponde a una atención presencial en cliente.'))
             visita = ticket.gps_visita_id
             _logger.info('[GPS-TRANSICION] action_en_ruta ticket=%s estado=%s visita=%s estado_visita=%s',
                          ticket.name, ticket.estado, visita.id if visita else None,
@@ -820,6 +874,8 @@ class TicketAlquilerTracking(models.Model):
     def action_en_sitio(self, notificar=True, fecha_evento=None):
         """La llegada física se registra y notifica UNA VEZ en la visita."""
         for ticket in self:
+            if not ticket.requiere_control_externo:
+                raise UserError(_('Esta acción GPS solo corresponde a una atención presencial en cliente.'))
             visita = ticket.gps_visita_id
             if not visita:
                 raise UserError(_('El ticket no está asociado a una visita física.'))
@@ -837,13 +893,31 @@ class TicketAlquilerTracking(models.Model):
         for ticket in self:
             if ticket in procesados:
                 continue
+            modalidad = ticket._get_modalidad_atencion()
+            if not modalidad:
+                raise UserError(_('Indique el equipo antes de iniciar la revisión.'))
+            if modalidad != 'cliente':
+                if ticket.estado == 'en_revision':
+                    continue
+                if ticket.estado != 'proceso':
+                    raise UserError(_('Solo puede iniciar la revisión desde Asignado.'))
+                if not ticket.responsable:
+                    raise UserError(_('Asigne un técnico responsable antes de iniciar la revisión.'))
+                ticket.write({'estado': 'en_revision', 'fecha_inicio_revision': ahora})
+                ticket._registrar_evento(
+                    'Inicio de revisión en taller' if modalidad == 'taller'
+                    else 'Inicio de asistencia remota')
+                procesados |= ticket
+                continue
             if ticket.estado != 'en_sitio':
                 raise UserError(_('Solo puede iniciar revisión desde En sitio.'))
-            participante = ticket._gps_participante_responsable()
-            if not participante or participante.estado != 'en_sitio' or participante.fecha_salida:
+            participante = ticket._gps_participante_responsable() if ticket.gps_visita_id else False
+            if (not participante or participante.estado != 'en_sitio'
+                    or not participante.fecha_llegada or participante.fecha_salida):
                 raise UserError(_('El técnico no tiene presencia física activa.'))
             grupo = ticket.gps_visita_id.ticket_ids.filtered(
-                lambda t: t.responsable == ticket.responsable and t.estado == 'en_sitio')
+                lambda t: t.requiere_control_externo and t.responsable == ticket.responsable
+                and t.estado == 'en_sitio')
             for miembro in grupo:
                 vals = {'estado': 'en_revision'}
                 if not miembro.fecha_inicio_revision:
@@ -860,6 +934,8 @@ class TicketAlquilerTracking(models.Model):
     def action_registrar_salida_sitio(self, notificar=True, fecha_salida=None, fuente='manual'):
         """La visita confirma la salida; este método no finaliza servicios."""
         for ticket in self:
+            if not ticket.requiere_control_externo:
+                raise UserError(_('Esta acción GPS solo corresponde a una atención presencial en cliente.'))
             visita = ticket.gps_visita_id
             if not visita:
                 raise UserError(_('Vincule el ticket a una visita física.'))
@@ -919,8 +995,10 @@ class TicketAlquilerTracking(models.Model):
             if vals:
                 ticket.write(vals)
             ticket._registrar_evento("Ticket finalizado")
-            if not ticket.gps_visita_id or ticket.gps_visita_id.estado in ('salida_confirmada', 'cancelada'):
+            if (ticket.requiere_control_externo and (not ticket.gps_visita_id
+                    or ticket.gps_visita_id.estado in ('salida_confirmada', 'cancelada'))):
                 ticket._geocerca_borrar()
+            # Mantener el aviso de cierre existente para no perder el envío al cliente.
             try:
                 ticket.notificar_finalizado()
             except Exception as e:
@@ -936,8 +1014,7 @@ class TicketAlquilerTracking(models.Model):
         pendientes = self.sudo().search([
             ('responsable', '=', tecnico.id), ('estado', '=', 'proceso'),
             ('agenda', '>=', desde), ('agenda', '<=', hasta),
-            ('tipo_servicio_id', '!=', 'remoto'),
-        ], order='agenda asc, id asc')
+        ], order='agenda asc, id asc').filtered('requiere_control_externo')
         for ticket in pendientes:
             try:
                 with self.env.cr.savepoint():
@@ -1039,7 +1116,7 @@ class TicketAlquilerTracking(models.Model):
                     Config.set_param(clave, '')
                     _logger.warning('[GPS-BLOQUEO] movimiento visita=%s ubicación/geocerca pendiente', visita.id)
                     continue
-                tickets = visita.ticket_ids.filtered(lambda t: t.responsable == tecnico and t.estado == 'proceso')
+                tickets = visita.ticket_ids.filtered(lambda t: t.requiere_control_externo and t.responsable == tecnico and t.estado == 'proceso')
                 if (not tickets or not any(t.traccar_geofence_id for t in tickets)
                         or not visita._coordenadas_validas(visita.latitud, visita.longitud)):
                     Config.set_param(clave, '')
@@ -1189,6 +1266,10 @@ class TicketAlquilerTracking(models.Model):
         cache_geo = {}
         por_dispositivo = {}
         for participante in candidatos:
+            visita = participante.visita_id
+            if (participante.estado == 'programada' and visita.ticket_ids
+                    and not visita.ticket_ids.filtered('requiere_control_externo')):
+                continue
             if participante.tecnico_id == participante.visita_id.tecnico_id:
                 continue  # El responsable conserva su circuito de GPS original.
             if participante.traccar_device_id:
@@ -1365,7 +1446,8 @@ class TicketAlquilerTracking(models.Model):
                     parametros.set_param(clave, '')
                     continue
                 ids_visita = {t.traccar_geofence_id for t in visita.ticket_ids
-                              if t.traccar_geofence_id and t.responsable == vinculo.user_id}
+                              if t.requiere_control_externo and t.traccar_geofence_id
+                              and t.responsable == vinculo.user_id}
                 if not visita.ticket_ids:
                     razon = 'visita_sin_tickets'
                 elif not visita._coordenadas_validas(visita.latitud, visita.longitud):
@@ -1441,12 +1523,12 @@ class TicketAlquilerTracking(models.Model):
                 with self.env.cr.savepoint():
                     llegada = visita.registrar_llegada_verificada(fix_utc, referencia, 'traccar')
                     if llegada:
-                        visita.ticket_ids.filtered(lambda t: t.responsable == visita.tecnico_id and
+                        visita.ticket_ids.filtered(lambda t: t.requiere_control_externo and t.responsable == visita.tecnico_id and
                             t.estado in ('proceso', 'en_ruta')).action_en_sitio(
                                 notificar=False, fecha_evento=fix_utc)
                 if llegada:
                     confirmadas += 1
-                    grupo = visita.ticket_ids.filtered(lambda t: t.responsable == visita.tecnico_id and t.estado == 'en_sitio')
+                    grupo = visita.ticket_ids.filtered(lambda t: t.requiere_control_externo and t.responsable == visita.tecnico_id and t.estado == 'en_sitio')
                     if grupo:
                         try:
                             grupo[0].notificar_en_sitio(tickets_grupo=grupo, ubicacion_actual={'latitude': lat, 'longitude': lon})
@@ -1535,7 +1617,7 @@ class TicketAlquilerTracking(models.Model):
                         if instante > fecha_detectada and visita.registrar_regreso(
                                 instante, referencia_regreso):
                             for ticket in visita.ticket_ids.filtered(
-                                    lambda t: t.responsable == visita.tecnico_id):
+                                    lambda t: t.requiere_control_externo and t.responsable == visita.tecnico_id):
                                 ticket._cancelar_tokens_retiro_pendientes()
                             _logger.info('[CRON-SALIDA] visita=%s regreso GPS confirmado a %.0fm',
                                          visita.id, metros)
@@ -1628,7 +1710,7 @@ class TicketAlquilerTracking(models.Model):
             ('gps_visita_id', '!=', False),
             ('fecha_llegada', '!=', False),
             ('fecha_llegada', '<=', umbral),
-        ], order='fecha_llegada asc', limit=200)
+        ], order='fecha_llegada asc', limit=200).filtered('requiere_control_externo')
         actualizados = 0
         omitidos = 0
         for ticket in tickets:
@@ -1692,7 +1774,7 @@ class TicketAlquilerTracking(models.Model):
             ('estado', 'in', ['proceso', 'en_ruta', 'en_sitio', 'en_revision']),
             ('agenda', '>=', hoy_inicio),
             ('agenda', '<=', hoy_fin),
-        ], order='agenda asc')
+        ], order='agenda asc').filtered('requiere_control_externo')
 
         _logger.info('[GPS-DIAG] webhook device=%s tecnico=%s ventana_hoy_utc=%s..%s '
                      'tickets_hoy=%s detalle=%s', tecnico_traccar_device_id, tecnico.id,
@@ -1704,7 +1786,7 @@ class TicketAlquilerTracking(models.Model):
             tickets_otros = self.sudo().search([
                 ('responsable', '=', tecnico.id),
                 ('estado', 'in', ['proceso', 'en_ruta', 'en_sitio', 'en_revision']),
-            ], limit=5)
+            ], limit=5).filtered('requiere_control_externo')
             if tickets_otros:
                 detalle = ', '.join(f"{t.name}(agenda:{t.agenda})" for t in tickets_otros)
                 return {
@@ -1751,6 +1833,9 @@ class TicketAlquilerTracking(models.Model):
     def _gps_procesar_llegada(self, tickets_hoy, datos):
         """Solo geofenceEnter explícito con visita y geocerca correspondiente."""
         resultado = self.env['ticket.alquiler']
+        tickets_hoy = tickets_hoy.filtered('requiere_control_externo')
+        if not tickets_hoy:
+            return resultado
         gid = datos.get('geofenceId')
         fecha = datos.get('_fecha_evento_validada')
         if not gid or not fecha:
@@ -1771,7 +1856,7 @@ class TicketAlquilerTracking(models.Model):
                     self.env['ir.config_parameter'].sudo().set_param(
                         'sat.gps.salida.verificacion.%s' % visita_regreso.id, '')
                     _logger.info('[GPS] Regreso geocerca confirmado visita=%s', visita_regreso.id)
-                    return visita_regreso.ticket_ids
+                    return visita_regreso.ticket_ids.filtered('requiere_control_externo')
         candidatos = tickets_hoy.filtered(lambda t: t.gps_visita_id and
             t.gps_visita_id.estado in ('programada', 'en_ruta') and
             t.traccar_geofence_id == gid)
@@ -1816,10 +1901,10 @@ class TicketAlquilerTracking(models.Model):
             _logger.info('[GPS-AGENDA] Llegada ignorada fuera de secuencia visita=%s', visita.id)
             return resultado
         if visita.registrar_llegada_verificada(fecha, ref, 'traccar'):
-            visita.ticket_ids.filtered(lambda t: t.responsable == visita.tecnico_id and
+            visita.ticket_ids.filtered(lambda t: t.requiere_control_externo and t.responsable == visita.tecnico_id and
                 t.estado in ('proceso', 'en_ruta')).action_en_sitio(
                 notificar=False, fecha_evento=fecha)
-            resultado = visita.ticket_ids.filtered(lambda t: t.responsable == visita.tecnico_id)
+            resultado = visita.ticket_ids.filtered(lambda t: t.requiere_control_externo and t.responsable == visita.tecnico_id)
             if resultado:
                 try:
                     aceptado = resultado[0].notificar_en_sitio(
@@ -1837,6 +1922,9 @@ class TicketAlquilerTracking(models.Model):
         y se confirma con una tercera, evitando los falsos retiros por jitter.
         """
         resultado = self.env['ticket.alquiler']
+        tickets_hoy = tickets_hoy.filtered('requiere_control_externo')
+        if not tickets_hoy:
+            return resultado
         gid = datos.get('geofenceId')
         fecha = datos.get('_fecha_evento_validada')
         if not gid or not fecha:
@@ -1869,6 +1957,9 @@ class TicketAlquilerTracking(models.Model):
         La velocidad Traccar se expresa en nudos; 3 nudos son aproximadamente 5.6 km/h.
         """
         resultado = self.env['ticket.alquiler']
+        tickets_hoy = tickets_hoy.filtered('requiere_control_externo')
+        if not tickets_hoy:
+            return resultado
         fecha = datos.get('_fecha_evento_validada')
         ahora = fields.Datetime.now()
         if (not fecha or not datos.get('eventId') or not datos.get('positionId')
@@ -1907,7 +1998,7 @@ class TicketAlquilerTracking(models.Model):
             if not self._gps_preparar_ubicacion_visita(visita, {}, tecnico):
                 _logger.warning('[GPS-MOVING] visita=%s ubicación/geocerca pendiente', visita.id)
                 return resultado
-            tickets = visita.ticket_ids.filtered(lambda t: t.responsable == tecnico and t.estado == 'proceso')
+            tickets = visita.ticket_ids.filtered(lambda t: t.requiere_control_externo and t.responsable == tecnico and t.estado == 'proceso')
             if (not tickets or not any(t.traccar_geofence_id for t in tickets)
                     or not visita._coordenadas_validas(visita.latitud, visita.longitud)):
                 return resultado
