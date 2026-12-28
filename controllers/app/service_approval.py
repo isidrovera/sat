@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 
 import base64
+import hashlib
 import logging
 import re
 
 import requests
+from markupsafe import Markup
 
 from odoo import fields, http
+from odoo.exceptions import UserError
 from odoo.http import request
 
 from .base import AppBaseController
@@ -809,6 +812,12 @@ class AppServiceApprovalController(AppBaseController):
             "conformidad_fecha",
             "conformidad_tecnico_id",
             "conformidad_registrada",
+            "conformidad_informe_huella",
+            "conformidad_firma_item_id",
+            "informe_id",
+            "informe_generado",
+            "informe_huella_datos",
+            "requiere_control_externo",
         }
 
     def _approval_missing_fields(self, ticket):
@@ -884,6 +893,11 @@ class AppServiceApprovalController(AppBaseController):
             )
             return self._clean_text(signed_at)
 
+    def _approval_report_revision(self, ticket):
+        # Misma revisión que devuelve AppServiceController en el detalle.
+        content = "%s:%s" % (int(bool(ticket.informe_generado)), ticket.informe_id or "")
+        return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
     def _serialize_approval(self, ticket):
         _logger.info(
             "[APP APPROVAL] Serializando conformidad ticket_id=%s",
@@ -908,7 +922,43 @@ class AppServiceApprovalController(AppBaseController):
             else False
         )
 
+        registered = bool(ticket.conformidad_registrada)
+        report_ready = False
+        if ticket.informe_generado and ticket.informe_huella_datos and ticket.informe_id:
+            try:
+                report_ready = bool(
+                    ticket._conformidad_huella_actual()
+                    and ticket.informe_huella_datos == ticket._calcular_huella_datos_informe()
+                )
+            except Exception as exc:
+                _logger.warning("[APP APPROVAL] No se verificó la vigencia ticket=%s (%s)",
+                                ticket.id, type(exc).__name__)
+
+        # La conformidad no desaparece si la descarga de SharePoint falla.
+        # Se devuelve el estado registrado y se informa aparte la disponibilidad.
+        signature = ""
+        signature_unavailable = False
+        try:
+            signature = self._approval_signature_text(ticket)
+        except Exception as exc:
+            signature_unavailable = True
+            _logger.warning("[APP APPROVAL] Firma no disponible ticket=%s (%s)",
+                            ticket.id, type(exc).__name__)
+
+        has_signature = bool(
+            ticket.conformidad_firma_item_id or signature or registered
+        )
+
         return {
+            "required": bool(ticket.requiere_control_externo),
+            "report_generated": bool(ticket.informe_generado),
+            "report_ready": report_ready,
+            "report_revision": self._approval_report_revision(ticket),
+            "can_register": bool(
+                report_ready and not has_signature
+                and ticket.estado in ("proceso", "en_ruta", "en_sitio", "en_revision")
+            ),
+            "signature_available": bool(signature) and not signature_unavailable,
             "registered": bool(
                 ticket.conformidad_registrada
                 if "conformidad_registrada" in ticket._fields
@@ -948,14 +998,8 @@ class AppServiceApprovalController(AppBaseController):
                 if technician
                 else False
             ),
-            "has_signature": bool(
-                ticket.conformidad_firma
-                if "conformidad_firma" in ticket._fields
-                else False
-            ),
-            "signature": self._approval_signature_text(
-                ticket
-            ),
+            "has_signature": has_signature,
+            "signature": signature,
             "signature_filename": (
                 ticket.conformidad_firma_filename
                 if (
@@ -1761,332 +1805,212 @@ class AppServiceApprovalController(AppBaseController):
         service_id,
         **kwargs,
     ):
-        _logger.info(
-            "[APP APPROVAL] POST /approval iniciado service_id=%s",
-            service_id,
-        )
-
         user, error = self._require_user()
-
         if error:
             return error
 
         try:
-            ticket = self._approval_get_service(
-                service_id,
-                user,
-            )
-
+            ticket = self._approval_get_service(service_id, user)
             if not ticket:
                 return self._approval_service_not_found_response()
 
-            if ticket.estado == "finalizado":
-                return self._json_response(
-                    {
-                        "success": False,
-                        "code": "SERVICE_READ_ONLY",
-                        "message": (
-                            "No se puede registrar o modificar "
-                            "el visto bueno de un ticket finalizado."
-                        ),
-                    },
-                    status=409,
-                )
-
-            missing_fields = self._approval_missing_fields(
-                ticket
-            )
-
+            missing_fields = self._approval_missing_fields(ticket)
             if missing_fields:
-                return self._json_response(
-                    {
-                        "success": False,
-                        "code": "APPROVAL_MODEL_NOT_READY",
-                        "message": (
-                            "Primero debe actualizarse el módulo "
-                            "SAT con ticket_service_approval.py."
-                        ),
-                        "missing_fields": missing_fields,
-                    },
-                    status=500,
-                )
-
-            company = self._get_ticket_company(
-                ticket
-            )
-
-            if not company:
-                return self._json_response(
-                    {
-                        "success": False,
-                        "code": "SERVICE_WITHOUT_CLIENT",
-                        "message": (
-                            "El ticket no tiene una empresa "
-                            "cliente asociada."
-                        ),
-                    },
-                    status=400,
-                )
+                return self._json_response({
+                    "success": False,
+                    "code": "APPROVAL_MODEL_NOT_READY",
+                    "message": "Primero debe actualizarse el módulo SAT con ticket_service_approval.py.",
+                    "missing_fields": missing_fields,
+                }, status=500)
 
             data = self._get_json_body()
+            if not isinstance(data, dict):
+                return self._json_response({
+                    "success": False, "code": "INVALID_APPROVAL_DATA",
+                    "message": "Debe enviar los datos de conformidad en un objeto JSON.",
+                }, status=400)
 
-            _logger.info(
-                "[APP APPROVAL] Payload recibido "
-                "service_id=%s contact_id=%s dni=%s "
-                "name=%s mobile_present=%s email_present=%s "
-                "signature_present=%s",
-                service_id,
-                data.get("contact_id"),
-                data.get("dni"),
-                data.get("name"),
-                bool(data.get("mobile")),
-                bool(data.get("email")),
-                bool(data.get("signature")),
-            )
-
-            contact = self._get_contact_for_company(
-                company,
-                data.get("contact_id"),
-            )
-
-            if not contact:
-                return self._json_response(
-                    {
-                        "success": False,
-                        "code": "INVALID_APPROVAL_CONTACT",
-                        "message": (
-                            "El contacto seleccionado no existe "
-                            "o no pertenece a la empresa "
-                            "de este ticket."
-                        ),
-                    },
-                    status=400,
+            ticket.check_access("write")
+            equipo_id = ticket.product_alquiler.id
+            # Mismo orden que el cierre y el modelo de firma: equipo -> ticket.
+            if equipo_id:
+                request.env.cr.execute(
+                    "SELECT id FROM alquiler WHERE id = %s FOR UPDATE", (equipo_id,)
                 )
-
-            values = self._validate_contact_payload(
-                data
+                ticket.product_alquiler.invalidate_recordset()
+            request.env.cr.execute(
+                "SELECT id FROM ticket_alquiler WHERE id = %s FOR UPDATE", (ticket.id,)
             )
+            ticket.invalidate_recordset()
+            ticket.check_access("write")
+            if ticket.responsable.id != user.id:
+                return self._approval_service_not_found_response()
+            if ticket.product_alquiler.id != equipo_id:
+                return self._json_response({
+                    "success": False, "code": "SERVICE_CHANGED",
+                    "message": "El equipo del ticket cambió. Actualice el servicio antes de continuar.",
+                }, status=409)
 
+            if ticket.estado == "finalizado":
+                return self._json_response({
+                    "success": False, "code": "SERVICE_READ_ONLY",
+                    "message": "No se puede registrar o modificar el visto bueno de un ticket finalizado.",
+                }, status=409)
+            if ticket.estado not in ("proceso", "en_ruta", "en_sitio", "en_revision"):
+                return self._json_response({
+                    "success": False, "code": "SERVICE_NOT_IN_PROGRESS",
+                    "message": "El servicio debe estar en atención antes de registrar el visto bueno.",
+                }, status=409)
+
+            if not ticket._conformidad_huella_actual():
+                return self._json_response({
+                    "success": False, "code": "REPORT_REQUIRED",
+                    "message": "Primero genere y revise el informe técnico del servicio.",
+                }, status=409)
+
+            # El teléfono debe reenviar la revisión del HTML que se mostró
+            # al cliente. Nunca asociar una firma dibujada a un informe nuevo.
+            expected_revision = data.get("report_revision")
+            if not isinstance(expected_revision, str) or not expected_revision:
+                return self._json_response({
+                    "success": False, "code": "REPORT_REVISION_REQUIRED",
+                    "message": "Actualice la aplicación y vuelva a abrir el informe antes de firmar.",
+                }, status=409)
+            if expected_revision != self._approval_report_revision(ticket):
+                return self._json_response({
+                    "success": False, "code": "REPORT_CHANGED",
+                    "message": "El informe cambió. Vuelva a revisarlo y solicite una nueva firma.",
+                }, status=409)
+            if ticket.informe_huella_datos != ticket._calcular_huella_datos_informe():
+                return self._json_response({
+                    "success": False, "code": "REPORT_OUTDATED",
+                    "message": "Los datos técnicos cambiaron. Genere nuevamente el informe y revíselo antes de firmar.",
+                }, status=409)
+
+            company = self._get_ticket_company(ticket)
+            if not company:
+                return self._json_response({
+                    "success": False, "code": "SERVICE_WITHOUT_CLIENT",
+                    "message": "El ticket no tiene una empresa cliente asociada.",
+                }, status=400)
+
+            contact = self._get_contact_for_company(company, data.get("contact_id"))
+            # Igual que la búsqueda existente: seleccionar una persona, no
+            # modificar el RUC o los datos corporativos al firmar.
+            if not contact or contact.is_company:
+                return self._json_response({
+                    "success": False, "code": "INVALID_APPROVAL_CONTACT",
+                    "message": "Seleccione un contacto personal válido de la empresa del ticket.",
+                }, status=400)
+
+            values = self._validate_contact_payload(data)
             if values["errors"]:
-                return self._json_response(
-                    {
-                        "success": False,
-                        "code": "INVALID_APPROVAL_DATA",
-                        "message": (
-                            "Los datos de quien da conformidad "
-                            "no están completos."
-                        ),
-                        "errors": values["errors"],
-                    },
-                    status=400,
-                )
+                return self._json_response({
+                    "success": False, "code": "INVALID_APPROVAL_DATA",
+                    "message": "Los datos de quien da conformidad no están completos.",
+                    "errors": values["errors"],
+                }, status=400)
 
-            contact_dni = self._clean_dni(
-                contact.vat
-                if "vat" in contact._fields
-                else False
-            )
+            signature_base64, signature_bytes = self._safe_signature_base64(data.get("signature"))
+            if not signature_base64 or not signature_bytes:
+                return self._json_response({
+                    "success": False, "code": "INVALID_SIGNATURE",
+                    "message": "La firma es obligatoria y debe ser una imagen PNG o JPEG válida de hasta 3 MB.",
+                }, status=400)
 
-            if (
-                contact_dni
-                and contact_dni != values["dni"]
-            ):
-                company_document = self._clean_dni(
-                    company.vat
+            if ticket.conformidad_registrada:
+                # Un reintento idéntico no vuelve a subir la firma a SharePoint
+                # ni permite actualizar el contacto asociado al documento.
+                approval = self._serialize_approval(ticket)
+                _, current_bytes = self._safe_signature_base64(approval["signature"])
+                same_person = (
+                    ticket.conformidad_contacto_id == contact
+                    and ticket.conformidad_nombre == values["name"]
+                    and ticket.conformidad_dni == values["dni"]
+                    and ticket.conformidad_celular == values["mobile"]
+                    and ticket.conformidad_correo == values["email"]
                 )
-                same_name = (
-                    self._clean_text(contact.name).casefold()
-                    == values["name"].casefold()
-                )
-                inherited_or_invalid_document = (
-                    contact_dni == company_document
-                    or len(contact_dni) != 8
-                )
+                if (same_person and current_bytes == signature_bytes
+                        and ticket.conformidad_informe_huella == ticket._conformidad_huella_actual()):
+                    return self._json_response({
+                        "success": True, "message": "El visto bueno ya estaba registrado.",
+                        "approval": approval,
+                    })
+                return self._json_response({
+                    "success": False, "code": "APPROVAL_ALREADY_REGISTERED",
+                    "message": "Ya existe una conformidad. Solicite su anulación autorizada antes de registrar otra.",
+                    "approval": approval,
+                }, status=409)
 
-                if (
-                    same_name
-                    and inherited_or_invalid_document
-                ):
-                    repaired_contact = (
-                        self._repair_legacy_contact(
-                            contact,
-                            company,
-                            values,
-                        )
-                    )
+            # Dejar al modelo existente validar checklist, subpartes y, si
+            # corresponde, GPS y evidencias. No generar informes al firmar.
+            ticket._validar_informe_para_conformidad()
 
-                    if repaired_contact:
-                        contact = repaired_contact
-                        contact_dni = self._clean_dni(
-                            contact.vat
-                        )
-
-            if (
-                contact_dni
-                and contact_dni != values["dni"]
-            ):
-                _logger.warning(
-                    "[APP APPROVAL] DNI no coincide "
-                    "service_id=%s contact_id=%s "
-                    "dni_enviado=%s documento_contacto=%s",
-                    service_id,
-                    contact.id,
-                    values["dni"],
-                    contact_dni,
+            contact_dni = self._clean_dni(contact.vat if "vat" in contact._fields else False)
+            repair_contact = False
+            if contact_dni and contact_dni != values["dni"]:
+                company_document = self._clean_dni(company.vat)
+                same_name = self._clean_text(contact.name).casefold() == values["name"].casefold()
+                inherited_or_invalid = contact_dni == company_document or len(contact_dni) != 8
+                repair_contact = bool(
+                    contact.id != company.id and same_name and inherited_or_invalid
                 )
-                return self._json_response(
-                    {
-                        "success": False,
-                        "code": "CONTACT_DNI_MISMATCH",
-                        "message": (
-                            "El DNI enviado no coincide con "
-                            "el contacto seleccionado."
-                        ),
-                    },
-                    status=400,
-                )
+                if not repair_contact:
+                    return self._json_response({
+                        "success": False, "code": "CONTACT_DNI_MISMATCH",
+                        "message": "El DNI enviado no coincide con el contacto seleccionado.",
+                    }, status=400)
 
-            (
-                signature_base64,
-                signature_bytes,
-            ) = self._safe_signature_base64(
-                data.get("signature")
-            )
+            # Garantizar atomicidad local: si falla la firma, también se
+            # revierten las correcciones o modificaciones del contacto.
+            with request.env.cr.savepoint():
+                if repair_contact:
+                    repaired = self._repair_legacy_contact(contact, company, values)
+                    if not repaired or self._clean_dni(repaired.vat) != values["dni"]:
+                        raise UserError("No se pudo corregir el documento del contacto.")
+                    contact = repaired
 
-            if (
-                not signature_base64
-                or not signature_bytes
-            ):
-                _logger.warning(
-                    "[APP APPROVAL] Firma inválida "
-                    "service_id=%s",
-                    service_id,
-                )
-
-                return self._json_response(
-                    {
-                        "success": False,
-                        "code": "INVALID_SIGNATURE",
-                        "message": (
-                            "La firma es obligatoria y debe "
-                            "ser una imagen PNG o JPEG válida "
-                            "de hasta 3 MB."
-                        ),
-                    },
-                    status=400,
-                )
-
-            filename = self._clean_text(
-                data.get(
-                    "signature_filename"
-                )
-            )
-
-            if not filename:
-                extension = (
-                    "jpg"
-                    if signature_bytes.startswith(
-                        b"\xff\xd8\xff"
-                    )
-                    else "png"
-                )
-                filename = (
-                    f"firma_{ticket.name or ticket.id}.{extension}"
-                )
-
-            if data.get("update_contact") is True:
-                contact.write(
-                    {
+                if data.get("update_contact") is True:
+                    contact.write({
                         "name": values["name"],
                         "phone": values["mobile"] or False,
                         "email": values["email"] or False,
-                    }
-                )
+                    })
 
-                _logger.info(
-                    "[APP APPROVAL] Datos del contacto actualizados "
-                    "service_id=%s contact_id=%s",
-                    service_id,
-                    contact.id,
-                )
-
-            _logger.info(
-                "[APP APPROVAL] Guardando visto bueno "
-                "service_id=%s contact_id=%s user_id=%s "
-                "signature_bytes=%s",
-                service_id,
-                contact.id,
-                user.id,
-                len(signature_bytes),
-            )
-
-            ticket.write(
-                {
+                # El modelo genera el nombre del archivo, fecha, técnico,
+                # huella y metadatos de Microsoft 365. No duplicar esa lógica.
+                ticket.write({
                     "conformidad_contacto_id": contact.id,
                     "conformidad_nombre": values["name"],
                     "conformidad_dni": values["dni"],
                     "conformidad_celular": values["mobile"],
                     "conformidad_correo": values["email"],
                     "conformidad_firma": signature_base64,
-                    "conformidad_firma_filename": filename,
-                    "conformidad_fecha": fields.Datetime.now(),
-                    "conformidad_tecnico_id": user.id,
-                }
-            )
+                })
+                ticket.invalidate_recordset()
+                if not ticket.conformidad_registrada:
+                    raise UserError("El visto bueno no quedó completo. No se guardaron cambios locales.")
 
-            _logger.info(
-                "[APP APPROVAL] Escritura completada "
-                "service_id=%s conformidad_registrada=%s",
-                service_id,
-                ticket.conformidad_registrada,
-            )
-
-            if not ticket.conformidad_registrada:
-                return self._json_response(
-                    {
-                        "success": False,
-                        "code": "APPROVAL_INCOMPLETE",
-                        "message": (
-                            "El visto bueno fue guardado, "
-                            "pero no quedó completo."
-                        ),
-                        "approval": self._serialize_approval(
-                            ticket
-                        ),
-                    },
-                    status=409,
+                ticket.message_post(
+                    body=Markup(
+                        "✅ <b>Visto bueno del servicio registrado desde Copier OS App</b><br/>"
+                        "Persona: %s<br/>Técnico: %s"
+                    ) % (values["name"], user.name or "N/A"),
+                    message_type="notification",
                 )
+                approval = self._serialize_approval(ticket)
 
-            ticket.message_post(
-                body=(
-                    "✅ <b>Visto bueno del servicio "
-                    "registrado desde Copier OS App</b><br/>"
-                    f"Persona: {values['name']}<br/>"
-                    f"DNI: {values['dni']}<br/>"
-                    f"Celular: {values['mobile']}<br/>"
-                    f"Correo: {values['email']}<br/>"
-                    f"Técnico: {user.name or 'N/A'}"
-                ),
-                message_type="notification",
-            )
+            return self._json_response({
+                "success": True,
+                "message": "Visto bueno registrado correctamente.",
+                "approval": approval,
+            })
 
-            return self._json_response(
-                {
-                    "success": True,
-                    "message": (
-                        "Visto bueno registrado correctamente."
-                    ),
-                    "approval": self._serialize_approval(
-                        ticket
-                    ),
-                }
-            )
-
+        except UserError as exc:
+            return self._json_response({
+                "success": False, "code": "APPROVAL_VALIDATION_ERROR",
+                "message": str(exc),
+            }, status=400)
         except Exception as exc:
-            _logger.exception(
-                "[APP APPROVAL] ERROR POST /approval "
-                "service_id=%s error=%s",
-                service_id,
-                exc,
-            )
+            _logger.exception("[APP APPROVAL] ERROR POST /approval service_id=%s", service_id)
             return self._error_response(exc)

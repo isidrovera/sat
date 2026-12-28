@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import base64
+import hashlib
 import logging
 import math
 import mimetypes
@@ -656,6 +657,13 @@ class AppServiceController(AppBaseController):
                 or False
             ),
 
+            "service_modality": ticket._get_modalidad_atencion() or False,
+            "requires_external_control": bool(ticket.requiere_control_externo),
+            "requires_gps": bool(ticket.requiere_control_externo),
+            "requires_evidence": bool(ticket.requiere_control_externo),
+            "requires_approval": bool(ticket.requiere_control_externo),
+            "approval_registered": bool(ticket.conformidad_registrada),
+
             # ----------------------------------------------------
             # VISITA
             # ----------------------------------------------------
@@ -975,6 +983,10 @@ class AppServiceController(AppBaseController):
             ),
         }
 
+    def _service_report_revision(self, ticket):
+        content = "%s:%s" % (int(bool(ticket.informe_generado)), ticket.informe_id or "")
+        return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
     def _service_serialize_service_detail(
         self,
         ticket,
@@ -1050,6 +1062,14 @@ class AppServiceController(AppBaseController):
                 )
             )
 
+        external = bool(ticket.requiere_control_externo)
+        minimum = 3 if external else 0
+        # La misma condición que utiliza el modelo al finalizar.
+        evidence_before = evidence_before.filtered(lambda photo: bool(photo.imagen_original))
+        evidence_after = evidence_after.filtered(lambda photo: bool(photo.imagen_original))
+        report_generated = bool(ticket.informe_generado)
+        report_editable = ticket.estado != "finalizado" and not ticket.conformidad_registrada
+
         counter_preview = (
             self._service_counter_preview(
                 ticket
@@ -1083,6 +1103,12 @@ class AppServiceController(AppBaseController):
                 "technical_report_html": (
                     True
                 ),
+                "report_generated": report_generated,
+                "report_generated_by_ai": bool(report_generated and ticket.informe_generado_por_ia),
+                "report_editable": report_editable,
+                "report_revision": self._service_report_revision(ticket),
+                "report_can_generate": report_editable,
+
 
                 # ------------------------------------------------
                 # DATOS DE QUIEN REPORTÓ
@@ -1349,51 +1375,14 @@ class AppServiceController(AppBaseController):
                 # ------------------------------------------------
 
                 "evidences": {
-                    "before_count": (
-                        len(
-                            evidence_before
-                        )
-                    ),
-
-                    "after_count": (
-                        len(
-                            evidence_after
-                        )
-                    ),
-
-                    "minimum_before": (
-                        3
-                    ),
-
-                    "minimum_after": (
-                        3
-                    ),
-
-                    "before_complete": (
-                        len(
-                            evidence_before
-                        )
-                        >= 3
-                    ),
-
-                    "after_complete": (
-                        len(
-                            evidence_after
-                        )
-                        >= 3
-                    ),
-
-                    "complete": (
-                        len(
-                            evidence_before
-                        )
-                        >= 3
-                        and
-                        len(
-                            evidence_after
-                        )
-                        >= 3
-                    ),
+                    "required": external,
+                    "before_count": len(evidence_before),
+                    "after_count": len(evidence_after),
+                    "minimum_before": minimum,
+                    "minimum_after": minimum,
+                    "before_complete": len(evidence_before) >= minimum,
+                    "after_complete": len(evidence_after) >= minimum,
+                    "complete": len(evidence_before) >= minimum and len(evidence_after) >= minimum,
                 },
             }
         )
@@ -1677,6 +1666,34 @@ class AppServiceController(AppBaseController):
                 self._get_json_body()
             )
 
+            if not isinstance(data, dict):
+                return self._json_response({
+                    "success": False, "code": "INVALID_DATA",
+                    "message": "Debe enviar un objeto JSON.",
+                }, status=400)
+
+            generate_report = data.get("generate_report", False)
+            if not isinstance(generate_report, bool):
+                return self._json_response({
+                    "success": False, "code": "INVALID_GENERATE_REPORT",
+                    "message": "generate_report debe ser verdadero o falso.",
+                }, status=400)
+
+            # Serializar guardados móviles con la generación del modelo.
+            ticket.check_access("write")
+            request.env.cr.execute(
+                "SELECT id FROM ticket_alquiler WHERE id = %s FOR UPDATE",
+                (ticket.id,),
+            )
+            ticket.invalidate_recordset()
+            if ticket.responsable.id != user.id:
+                return self._service_not_found_response()
+            if ticket.estado == "finalizado":
+                return self._json_response({
+                    "success": False, "code": "SERVICE_FINALIZED",
+                    "message": "El servicio ya está finalizado.",
+                }, status=409)
+
             # ----------------------------------------------------
             # description NO está permitido.
             # Es el problema reportado por el cliente.
@@ -1710,7 +1727,34 @@ class AppServiceController(AppBaseController):
                         ]
                     )
 
-            if not vals:
+            if "informe_id" in vals:
+                if vals["informe_id"] is not False and not isinstance(vals["informe_id"], str):
+                    return self._json_response({
+                        "success": False, "code": "INVALID_REPORT",
+                        "message": "El informe debe ser texto o HTML.",
+                    }, status=400)
+                # Un cliente antiguo puede reenviar el HTML idéntico.
+                if (vals["informe_id"] or "") == (ticket.informe_id or ""):
+                    vals.pop("informe_id")
+
+            if "informe_id" in vals or generate_report:
+                if ticket.conformidad_registrada:
+                    return self._json_response({
+                        "success": False, "code": "REPORT_READ_ONLY",
+                        "message": "El informe ya tiene conformidad del cliente.",
+                    }, status=409)
+                expected = data.get("report_revision")
+                current = self._service_report_revision(ticket)
+                if (expected is not None and expected != current) or (
+                    ticket.informe_generado and expected != current
+                ):
+                    return self._json_response({
+                        "success": False, "code": "REPORT_CHANGED",
+                        "message": "El informe cambió. Actualiza el ticket antes de editarlo o generarlo.",
+                        "service": self._service_serialize_service_detail(ticket),
+                    }, status=409)
+
+            if not vals and not generate_report and "informe_id" not in data:
                 return self._json_response(
                     {
                         "success": False,
@@ -1841,26 +1885,24 @@ class AppServiceController(AppBaseController):
                         status=400,
                     )
 
-            ticket.write(
-                vals
-            )
+            with request.env.cr.savepoint():
+                if vals:
+                    ticket.write(vals)
+                if generate_report:
+                    ticket.action_generar_informe()
+                ticket.invalidate_recordset()
+                service = self._service_serialize_service_detail(ticket)
+            return self._json_response({
+                "success": True,
+                "message": "Informe generado correctamente." if generate_report else "Servicio actualizado correctamente.",
+                "service": service,
+            })
 
-            return self._json_response(
-                {
-                    "success": True,
-
-                    "message": (
-                        "Servicio actualizado "
-                        "correctamente."
-                    ),
-
-                    "service": (
-                        self._service_serialize_service_detail(
-                            ticket
-                        )
-                    ),
-                }
-            )
+        except UserError as exc:
+            return self._json_response({
+                "success": False, "code": "SERVICE_VALIDATION_ERROR",
+                "message": str(exc),
+            }, status=400)
 
         except Exception as exc:
             return self._error_response(
@@ -3463,60 +3505,19 @@ class AppServiceController(AppBaseController):
                 )
             )
 
-            before = (
-                photos.filtered(
-                    lambda photo: (
-                        photo.momento
-                        == "antes"
-                    )
-                )
-            )
-
-            after = (
-                photos.filtered(
-                    lambda photo: (
-                        photo.momento
-                        == "despues"
-                    )
-                )
-            )
+            minimum = 3 if ticket.requiere_control_externo else 0
+            before = photos.filtered(lambda photo: photo.momento == "antes" and photo.imagen_original)
+            after = photos.filtered(lambda photo: photo.momento == "despues" and photo.imagen_original)
 
             return self._json_response(
                 {
                     "success": True,
-
-                    "before_count": (
-                        len(
-                            before
-                        )
-                    ),
-
-                    "after_count": (
-                        len(
-                            after
-                        )
-                    ),
-
-                    "minimum_before": (
-                        3
-                    ),
-
-                    "minimum_after": (
-                        3
-                    ),
-
-                    "complete": (
-                        len(
-                            before
-                        )
-                        >= 3
-                        and
-                        len(
-                            after
-                        )
-                        >= 3
-                    ),
-
+                    "required": bool(ticket.requiere_control_externo),
+                    "before_count": len(before),
+                    "after_count": len(after),
+                    "minimum_before": minimum,
+                    "minimum_after": minimum,
+                    "complete": len(before) >= minimum and len(after) >= minimum,
                     "items": [
                         self._service_serialize_evidence(
                             photo,
@@ -3572,6 +3573,12 @@ class AppServiceController(AppBaseController):
                 return (
                     self._service_not_found_response()
                 )
+
+            if ticket.conformidad_registrada:
+                return self._json_response({
+                    "success": False, "code": "APPROVAL_REGISTERED",
+                    "message": "No se pueden modificar evidencias de un servicio con conformidad registrada.",
+                }, status=409)
 
             if (
                 ticket.estado
@@ -3806,6 +3813,26 @@ class AppServiceController(AppBaseController):
                 )
             )
 
+            if ticket.requiere_control_externo:
+                try:
+                    raw_lat = data.get("latitude", data.get("latitud"))
+                    raw_lng = data.get("longitude", data.get("longitud"))
+                    if isinstance(raw_lat, bool) or isinstance(raw_lng, bool):
+                        raise ValueError("GPS inválido")
+                    latitude, longitude = float(raw_lat), float(raw_lng)
+                    if not (
+                        math.isfinite(latitude) and math.isfinite(longitude)
+                        and -90 <= latitude <= 90 and -180 <= longitude <= 180
+                        and not (latitude == 0.0 and longitude == 0.0)
+                        and math.isfinite(gps_accuracy) and gps_accuracy >= 0
+                    ):
+                        raise ValueError("GPS inválido")
+                except (TypeError, ValueError, OverflowError):
+                    return self._json_response({
+                        "success": False, "code": "EVIDENCE_GPS_REQUIRED",
+                        "message": "La evidencia de atención en cliente requiere coordenadas GPS válidas.",
+                    }, status=400)
+
             address = (
                 data.get(
                     "address"
@@ -3993,6 +4020,12 @@ class AppServiceController(AppBaseController):
                 return (
                     self._service_not_found_response()
                 )
+
+            if ticket.conformidad_registrada:
+                return self._json_response({
+                    "success": False, "code": "APPROVAL_REGISTERED",
+                    "message": "No se pueden modificar evidencias de un servicio con conformidad registrada.",
+                }, status=409)
 
             if (
                 ticket.estado
@@ -4908,64 +4941,33 @@ class AppServiceController(AppBaseController):
                 ).strip()
             )
 
+            external = bool(ticket.requiere_control_externo)
             transitions = {
-                "proceso": {
-                    "en_ruta",
-                },
+                "proceso": {"en_ruta", "en_sitio"},
+                "en_ruta": {"en_sitio"},
+                "en_sitio": {"en_revision"},
+            } if external else {"proceso": {"en_revision"}}
 
-                "en_ruta": {
-                    "en_sitio",
-                },
-
-                "en_sitio": {
-                    "en_revision",
-                },
-            }
-
-            allowed_next = (
-                transitions.get(
-                    ticket.estado,
-                    set(),
-                )
-            )
-
-            if (
-                new_state
-                not in allowed_next
-            ):
-                return self._json_response(
-                    {
-                        "success": False,
-                        "code": (
-                            "INVALID_STATE_TRANSITION"
-                        ),
-                        "message": (
-                            "No se puede cambiar "
-                            f"de {ticket.estado} "
-                            f"a {new_state}."
-                        ),
-                    },
-                    status=400,
-                )
-
-            ticket.write(
-                {
-                    "estado": (
-                        new_state
-                    ),
-                }
-            )
-
-            ticket.message_post(
-                body=(
-                    "Estado actualizado desde "
-                    "Copier OS App: "
-                    f"{self._selection_label(ticket, 'estado')}"
-                ),
-                message_type=(
-                    "notification"
-                ),
-            )
+            if new_state != ticket.estado:
+                if new_state not in transitions.get(ticket.estado, set()):
+                    return self._json_response({
+                        "success": False, "code": "INVALID_STATE_TRANSITION",
+                        "message": f"No se puede cambiar de {ticket.estado} a {new_state}.",
+                    }, status=400)
+                with request.env.cr.savepoint():
+                    # Las acciones existentes verifican la visita física y registran fechas.
+                    if new_state == "en_ruta":
+                        ticket.action_en_ruta()
+                    elif new_state == "en_sitio":
+                        ticket.action_en_sitio()
+                    elif new_state == "en_revision":
+                        ticket.action_en_revision()
+                    ticket.invalidate_recordset()
+                    if ticket.estado != new_state:
+                        raise UserError("No se confirmó el cambio de estado solicitado.")
+                    service = self._service_serialize_service_detail(ticket)
+            else:
+                service = self._service_serialize_service_detail(ticket)
 
             return self._json_response(
                 {
@@ -4982,14 +4984,15 @@ class AppServiceController(AppBaseController):
                         )
                     ),
 
-                    "service": (
-                        self._service_serialize_service_detail(
-                            ticket
-                        )
-                    ),
+                    "service": service,
                 }
             )
 
+        except UserError as exc:
+            return self._json_response({
+                "success": False, "code": "SERVICE_VALIDATION_ERROR",
+                "message": str(exc),
+            }, status=400)
         except Exception as exc:
             return self._error_response(
                 exc
@@ -5104,40 +5107,28 @@ class AppServiceController(AppBaseController):
                     "de action_finalizar()."
                 )
 
-            ticket.action_finalizar()
-
-            try:
+            with request.env.cr.savepoint():
+                action = ticket.action_finalizar()
                 ticket.invalidate_recordset()
-            except Exception:
-                pass
+                service = self._service_serialize_service_detail(ticket)
 
-            if (
-                ticket.estado
-                != "finalizado"
-            ):
-                return self._json_response(
-                    {
+            if ticket.estado != "finalizado":
+                # El modelo devuelve una notificación y conserva el borrador
+                # generado cuando el cliente aún debe revisarlo y firmarlo.
+                params = action.get("params", {}) if isinstance(action, dict) else {}
+                if isinstance(action, dict) and action.get("tag") == "display_notification":
+                    return self._json_response({
                         "success": False,
-
-                        "code": (
-                            "SERVICE_NOT_FINALIZED"
-                        ),
-
-                        "message": (
-                            "Odoo ejecutó la "
-                            "validación pero el "
-                            "servicio todavía no "
-                            "quedó finalizado."
-                        ),
-
-                        "service": (
-                            self._service_serialize_service_detail(
-                                ticket
-                            )
-                        ),
-                    },
-                    status=400,
-                )
+                        "code": "REPORT_REVIEW_REQUIRED",
+                        "message": params.get("message") or "Revise el informe y registre el visto bueno antes de finalizar.",
+                        "service": service,
+                        "requires_approval": bool(ticket.requiere_control_externo),
+                    }, status=409)
+                return self._json_response({
+                    "success": False, "code": "SERVICE_NOT_FINALIZED",
+                    "message": "El servicio aún no quedó finalizado. Revise las validaciones pendientes.",
+                    "service": service,
+                }, status=400)
 
             return self._json_response(
                 {
@@ -5147,15 +5138,15 @@ class AppServiceController(AppBaseController):
                         "Servicio finalizado "
                         "correctamente."
                     ),
-
-                    "service": (
-                        self._service_serialize_service_detail(
-                            ticket
-                        )
-                    ),
+                    "service": service,
                 }
             )
 
+        except UserError as exc:
+            return self._json_response({
+                "success": False, "code": "SERVICE_VALIDATION_ERROR",
+                "message": str(exc),
+            }, status=400)
         except Exception as exc:
             return self._error_response(
                 exc
