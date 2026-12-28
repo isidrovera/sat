@@ -7,7 +7,7 @@ from datetime import datetime, time, timedelta
 import pytz
 
 from odoo import fields, http
-from odoo.exceptions import UserError, ValidationError
+from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.http import request
 
 from .base import AppBaseController
@@ -4095,14 +4095,30 @@ class AppRepairController(AppBaseController):
                     "action_finalizar_reparacion()."
                 )
 
+            # Capturar únicamente el resumen que el técnico ya podía leer.
+            # Las reglas pueden retirar el acceso cuando cambia el estado.
+            resumen_autorizado = self._repair_serialize_repair(
+                repair, detail=False,
+            )
             with request.env.cr.savepoint():
+                # Ejecutar el método con los permisos normales del usuario.
                 result = method()
-                repair.invalidate_recordset()
                 requires_action = (
                     isinstance(result, dict) and result.get("target") == "new"
                 )
-                if not requires_action and repair.estado_id != "finalizado":
-                    raise UserError("No se pudo finalizar la reparación.")
+                if not requires_action:
+                    # El registro ya fue autorizado por _repair_or_error.
+                    # Elevar solo para verificar el resultado de esta operación,
+                    # nunca para ejecutar la finalización o leer el informe HTML.
+                    confirmado = repair.sudo()
+                    confirmado.invalidate_recordset()
+                    datos_finales = confirmado.read([
+                        "estado_id", "fecha_finalizacion",
+                        "informe_generado", "informe_generado_por_ia",
+                        "informe_desactualizado", "informe_editado",
+                    ])[0]
+                    if datos_finales["estado_id"] != "finalizado":
+                        raise UserError("No se pudo finalizar la reparación.")
 
             if (
                 isinstance(result, dict)
@@ -4153,21 +4169,59 @@ class AppRepairController(AppBaseController):
                     status=409,
                 )
 
-            repair.invalidate_recordset()
+            # La finalización ya fue verificada. Intentar devolver el detalle
+            # solo con los permisos normales y aislar cualquier AccessError
+            # para que no revierta la operación que acaba de completarse.
+            try:
+                with request.env.cr.savepoint():
+                    repair.invalidate_recordset()
+                    detalle = self._repair_serialize_repair(repair, detail=True)
+                detalle_disponible = True
+            except AccessError:
+                _logger.info(
+                    "[REPARACION API] Finalización confirmada; detalle restringido "
+                    "por reglas de acceso. Reparación %s, usuario %s",
+                    repair_id, user.id,
+                )
+                # No usar sudo para serializar datos técnicos, clientes,
+                # fotografías o documentos. El cliente Flutter actual requiere
+                # un objeto repair incluso cuando no puede consultar el detalle.
+                detalle = dict(resumen_autorizado)
+                detalle.update({
+                    "state": "finalizado",
+                    "state_label": "Finalizado",
+                    "finalized": True,
+                    "finish_date": (
+                        datos_finales["fecha_finalizacion"]
+                        if isinstance(datos_finales["fecha_finalizacion"], str)
+                        else fields.Datetime.to_string(datos_finales["fecha_finalizacion"])
+                        if datos_finales["fecha_finalizacion"]
+                        else False
+                    ),
+                    "report_generated": bool(datos_finales["informe_generado"]),
+                    "report_generated_by_ai": bool(
+                        datos_finales["informe_generado"]
+                        and datos_finales["informe_generado_por_ia"]
+                    ),
+                    "report_outdated": bool(datos_finales["informe_desactualizado"]),
+                    "report_edited": bool(datos_finales["informe_editado"]),
+                    "actions": {
+                        "can_request_parts": False,
+                        "can_generate_report": False,
+                        "can_edit_report": False,
+                        "can_edit_technician_observations": False,
+                        "can_print_report": False,
+                        "can_print_qr": False,
+                    },
+                })
+                detalle_disponible = False
 
-            return self._json_response(
-                {
-                    "success": True,
-                    "message": (
-                        "Reparación finalizada "
-                        "correctamente."
-                    ),
-                    "repair": self._repair_serialize_repair(
-                        repair,
-                        detail=True,
-                    ),
-                }
-            )
+            return self._json_response({
+                "success": True,
+                "message": "Reparación finalizada correctamente.",
+                "repair": detalle,
+                "detail_available": detalle_disponible,
+            })
 
         except (ValidationError, UserError) as exc:
             return self._json_response(
