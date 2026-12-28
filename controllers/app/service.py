@@ -5108,11 +5108,27 @@ class AppServiceController(AppBaseController):
                 )
 
             with request.env.cr.savepoint():
+                # La búsqueda anterior limita el ticket al responsable
+                # autenticado. El cierre conserva los permisos del usuario.
                 action = ticket.action_finalizar()
                 ticket.invalidate_recordset()
-                service = self._service_serialize_service_detail(ticket)
 
-            if ticket.estado != "finalizado":
+                # Las reglas de registro pueden impedir leer el ticket
+                # inmediatamente después de cambiarlo a finalizado.
+                # Elevar solo la lectura de este ticket para la respuesta
+                # del cierre, nunca la ejecución de action_finalizar().
+                closed_ticket = ticket.sudo()
+                finalized = closed_ticket.estado == "finalizado"
+                if finalized:
+                    if closed_ticket.responsable.id != user.id:
+                        raise UserError(
+                            "El servicio ya no está asignado a este usuario."
+                        )
+                    service = self._service_serialize_service_detail(closed_ticket)
+                else:
+                    service = self._service_serialize_service_detail(ticket)
+
+            if not finalized:
                 # El modelo devuelve una notificación y conserva el borrador
                 # generado cuando el cliente aún debe revisarlo y firmarlo.
                 params = action.get("params", {}) if isinstance(action, dict) else {}
