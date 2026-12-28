@@ -340,58 +340,67 @@ Se te ha asignado la inspección y elaboración del informe de la máquina que s
         return msg
 
     def enviar_mensaje_whatsapp_reparaciones(self):
-        """
-        Acción actual:
-        - obtiene labels de selections,
-        - envía correo con plantilla sat.email_template_reparaciones,
-        - genera URL del registro y galería,
-        - envía WhatsApp al responsable,
-        - cambia estado a en_revision,
-        - cierra ventana.
-
-        Se mantiene la lógica original.
-        """
+        """Confirmar la asignación antes de enviar correo o WhatsApp."""
         self.ensure_one()
-
-        selection_labels = self.get_selection_labels()
-
-        context = dict(self.env.context or {})
-        context.update({
-            'selection_labels': selection_labels,
-        })
-
-        template = self.env.ref('sat.email_template_reparaciones')
-        template.with_context(**context).send_mail(self.id, force_send=True)
-
-        msg = self._build_whatsapp_msg_reparacion_asignada(selection_labels)
-
-        phone_number = self._get_responsable_phone_raw()
-        if self.responsable_id and self._whatsapp_clean_phone(phone_number):
-            result = self.send_whatsapp_message(phone_number, msg)
-
-            if not result.get('success'):
-                self.message_post(
-                    body=_(
-                        "⚠️ No se pudo enviar WhatsApp al responsable.<br/>"
-                        "<b>Número:</b> %(phone)s<br/>"
-                        "<b>Error:</b> %(error)s"
-                    ) % {
-                        'phone': phone_number,
-                        'error': result.get('error', 'Error desconocido'),
-                    }
-                )
-        else:
-            self.message_post(
-                body=_(
-                    "⚠️ No se envió WhatsApp al responsable porque no tiene número móvil configurado."
-                )
-            )
-
         self.estado_id = 'en_revision'
+        if not self.responsable_id:
+            _logger.warning('[REPARACIONES] Sin responsable al asignar reparación %s', self.id)
+            return {'type': 'ir.actions.act_window_close'}
 
-        return {
-            'type': 'ir.actions.act_window_close',
-        }
+        registry = self.env.registry
+        uid = self.env.uid
+        contexto = dict(self.env.context)
+        reparacion_id = self.id
+        responsable_id = self.responsable_id.id
+        maquina_id = self.maquina_id.id
+
+        def notificar_asignacion():
+            try:
+                with registry.cursor() as cr:
+                    env = api.Environment(cr, uid, contexto)
+                    rec = env['reparaciones.reparaciones'].sudo().browse(reparacion_id).exists()
+                    # Un savepoint revertido puede dejar una función programada:
+                    # no enviar si la asignación no existe o ya fue reemplazada.
+                    if (not rec or rec.responsable_id.id != responsable_id
+                            or rec.maquina_id.id != maquina_id
+                            or rec.estado_id != 'en_revision'):
+                        _logger.info('[REPARACIONES] Notificación omitida: asignación no vigente %s', reparacion_id)
+                        return
+
+                    selection_labels = rec.get_selection_labels()
+                    context = dict(rec.env.context)
+                    context.update({'selection_labels': selection_labels})
+                    try:
+                        with cr.savepoint():
+                            env.ref('sat.email_template_reparaciones').sudo().with_context(
+                                **context
+                            ).send_mail(rec.id, force_send=False)
+                    except Exception:
+                        _logger.exception('[REPARACIONES] Error encolando correo de asignación %s', reparacion_id)
+
+                    msg = rec._build_whatsapp_msg_reparacion_asignada(selection_labels)
+                    phone_number = rec._get_responsable_phone_raw()
+                    if rec._whatsapp_clean_phone(phone_number):
+                        result = rec.send_whatsapp_message(phone_number, msg)
+                        if not result.get('success'):
+                            rec.message_post(body=_(
+                                "⚠️ No se pudo enviar WhatsApp al responsable.<br/>"
+                                "<b>Número:</b> %(phone)s<br/>"
+                                "<b>Error:</b> %(error)s"
+                            ) % {
+                                'phone': phone_number,
+                                'error': result.get('error', 'Error desconocido'),
+                            })
+                    else:
+                        rec.message_post(body=_(
+                            "⚠️ No se envió WhatsApp al responsable porque no tiene número móvil configurado."
+                        ))
+                    _logger.info('[REPARACIONES] Notificación de asignación confirmada procesada: %s', reparacion_id)
+            except Exception:
+                _logger.exception('[REPARACIONES] Error notificando asignación confirmada %s', reparacion_id)
+
+        self.env.cr.postcommit.add(notificar_asignacion)
+        return {'type': 'ir.actions.act_window_close'}
 
     # -------------------------------------------------------------------------
     # MENSAJE FINAL A ASESORA

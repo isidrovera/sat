@@ -19,6 +19,7 @@ import zipfile
 import io
 from odoo.http import request
 import uuid
+from psycopg2.errors import LockNotAvailable, SerializationFailure, UniqueViolation
 
 class Reparaciones(models.Model):
     _name = 'reparaciones.reparaciones'
@@ -1539,73 +1540,129 @@ class Reparaciones(models.Model):
             )
             return
 
-        # Verificar si el técnico tiene algún registro en estado 'en_revision'
-        if self.env['reparaciones.reparaciones'].search_count([('responsable_id', '=', self.responsable_id.id), ('estado_id', '=', 'en_revision')]) > 0:
-            _logger.info('El técnico con ID %s ya tiene un registro en estado "en_revision". Saliendo de la función.', self.responsable_id.id)
+        # No asignar otra máquina si el técnico ya tiene una revisión activa.
+        Reparacion = self.env['reparaciones.reparaciones']
+        Maquina = self.env['sat.sat']
+        responsable = self.responsable_id
+        empleado = self.env['hr.employee'].search([
+            ('user_id', '=', responsable.id),
+        ], limit=1)
+        if not empleado:
+            _logger.warning('El responsable %s no tiene empleado vinculado.', responsable.id)
             return
 
-        # Buscar la siguiente máquina en estado 'para_revision'
-        next_maquina = self.env['sat.sat'].search([
-            ('estado_ventas_id', '=', 'para_revision'),
-            ('contometro', '!=', False),
-            ('contometro', '!=', '0')
-        ], order='fecha_para_revision asc', limit=1)
+        # Serializar también las autoasignaciones simultáneas al mismo técnico.
+        self.env.cr.execute(
+            'SELECT id FROM hr_employee WHERE id = %s FOR UPDATE SKIP LOCKED',
+            (empleado.id,),
+        )
+        if not self.env.cr.fetchone():
+            _logger.info('[AUTOASIGNACION] Técnico ocupado por otra asignación: %s', responsable.id)
+            return
 
-        if not next_maquina:
-            _logger.info('No se encontró ninguna máquina en estado "para_revision", buscando máquinas "sin_revisar" y disponibles en ubicaciones específicas.')
-            next_maquina = self.env['sat.sat'].search([
+        if Reparacion.search_count([
+            ('responsable_id', '=', responsable.id),
+            ('estado_id', '=', 'en_revision'),
+        ]):
+            _logger.info('El técnico %s ya tiene una revisión activa.', responsable.id)
+            return
+
+        # Mantener el orden original de selección. No detenerse en una máquina
+        # bloqueada por otro técnico ni en una serie que ya tenga reparación.
+        criterios = [
+            ([
+                ('estado_ventas_id', '=', 'para_revision'),
+                ('contometro', '!=', False),
+                ('contometro', '!=', '0'),
+            ], 'fecha_para_revision asc, id asc'),
+            ([
                 ('estado_ventas_id', '=', 'sin_revisar'),
                 ('disponibilidad_id', '=', 'disponible'),
                 ('ubicacion_id', 'in', ['primer_piso', 'tercer_piso']),
                 ('contometro', '!=', False),
-                ('contometro', '!=', '0')
-            ], order='create_date asc', limit=1)
+                ('contometro', '!=', '0'),
+            ], 'create_date asc, id asc'),
+        ]
 
-        if next_maquina:
-            _logger.info('Máquina seleccionada con ID %s para revisión.', next_maquina.id)
-            
-            # La verificación del contómetro ya no es necesaria aquí porque está incluida en las búsquedas
+        for dominio, orden in criterios:
+            for maquina in Maquina.search(dominio, order=orden):
+                if Reparacion.search_count([('serie_id', '=', maquina.serie_id)]):
+                    continue
+                try:
+                    with self.env.cr.savepoint():
+                        # El bloqueo dura hasta que Odoo confirme la transacción.
+                        # Otra petición simultánea salta esta máquina.
+                        self.env.cr.execute(
+                            'SELECT id FROM sat_sat WHERE id = %s FOR UPDATE SKIP LOCKED',
+                            (maquina.id,),
+                        )
+                        if not self.env.cr.fetchone():
+                            continue
+                        maquina.invalidate_recordset()
 
-            # Verificar duplicado de serie_id
-            existing_record = self.env['reparaciones.reparaciones'].search([('serie_id', '=', next_maquina.serie_id)])
-            if existing_record:
-                _logger.error('Ya existe un registro con el serie_id %s', next_maquina.serie_id)
-                _logger.info('No se creará una nueva reparación debido a serie duplicada. Finalizando proceso.')
-                return  # En lugar de lanzar error, simplemente salimos
+                        # Revalidar después de obtener el bloqueo.
+                        if not Maquina.search_count(dominio + [('id', '=', maquina.id)]):
+                            continue
+                        if Reparacion.search_count([('serie_id', '=', maquina.serie_id)]):
+                            continue
+                        if Reparacion.search_count([
+                            ('responsable_id', '=', responsable.id),
+                            ('estado_id', '=', 'en_revision'),
+                        ]):
+                            return
 
-            empleado = self.env['hr.employee'].search([('user_id', '=', self.responsable_id.id)], limit=1)
-            if empleado:
-                _logger.info('Empleado encontrado con ID %s vinculado al usuario responsable.', empleado.id)
-                next_maquina.write({
-                    'estado_ventas_id': 'en_revision',
-                    'trabajadores_id': empleado.id
-                })
-                _logger.info('Estado de la máquina con ID %s actualizado a "en_revision" y asignado al empleado con ID %s.', next_maquina.id, empleado.id)
-                
-                nueva_reparacion = self.env['reparaciones.reparaciones'].create({
-                    'maquina_id': next_maquina.id,
-                    'responsable_id': self.responsable_id.id,
-                    'contometro_inicial': next_maquina.contometro,
-                    'contometrok_id': next_maquina.contometro
-                })
-                _logger.info('Nueva reparación creada con ID %s.', nueva_reparacion.id)
-                
-                nueva_reparacion.enviar_mensaje_whatsapp_reparaciones()
-                _logger.info('Mensaje de WhatsApp enviado para la reparación con ID %s.', nueva_reparacion.id)
-            else:
-                _logger.error('El responsable con ID %s no está vinculado a ningún empleado.', self.responsable_id.id)
-                _logger.info('No se creará una nueva reparación debido a falta de empleado. Finalizando proceso.')
-                return  # En lugar de lanzar error, simplemente salimos
-        else:
-            _logger.info('No se encontró ninguna máquina que cumpla con los criterios de selección.')
-    
-    
+                        maquina.write({
+                            'estado_ventas_id': 'en_revision',
+                            'trabajadores_id': empleado.id,
+                        })
+                        nueva_reparacion = Reparacion.create({
+                            'maquina_id': maquina.id,
+                            'responsable_id': responsable.id,
+                            'contometro_inicial': maquina.contometro,
+                            'contometrok_id': maquina.contometro,
+                        })
+                        # El método registra el envío para después del commit.
+                        nueva_reparacion.enviar_mensaje_whatsapp_reparaciones()
+                        _logger.info(
+                            '[AUTOASIGNACION] Máquina %s asignada al usuario %s; reparación %s',
+                            maquina.id, responsable.id, nueva_reparacion.id,
+                        )
+                    return
+                except SerializationFailure:
+                    # La máquina cambió en otra transacción después de nuestra
+                    # búsqueda. No reutilizar el registro ni el estado anterior.
+                    _logger.info('[AUTOASIGNACION] Máquina %s modificada concurrentemente; omitida.', maquina.id)
+                    continue
+                except UniqueViolation as exc:
+                    # Mantener la restricción SQL de serie como última defensa.
+                    if 'serie_id' not in (exc.diag.constraint_name or ''):
+                        raise
+                    _logger.info('[AUTOASIGNACION] Serie ya asignada en otra transacción; máquina %s omitida.', maquina.id)
+                    continue
+
+        _logger.info('[AUTOASIGNACION] No hay otra máquina disponible para el usuario %s.', responsable.id)
+
+
     def action_finalizar_reparacion(self):
         """
         Finaliza la reparación validando todos los requisitos necesarios.
         """
         self.ensure_one()
-        
+
+        # Impedir dos finalizaciones concurrentes de la misma máquina.
+        if self.maquina_id:
+            try:
+                with self.env.cr.savepoint():
+                    self.env.cr.execute(
+                        'SELECT id FROM sat_sat WHERE id = %s FOR UPDATE NOWAIT',
+                        (self.maquina_id.id,),
+                    )
+                    if not self.env.cr.fetchone():
+                        raise UserError(_('La máquina ya no está disponible.'))
+            except (LockNotAvailable, SerializationFailure):
+                raise UserError(_('Ya hay una operación en curso sobre esta máquina. Actualice la reparación antes de continuar.'))
+            self.invalidate_recordset()
+
         _logger.info(
             "[action_finalizar_reparacion] Iniciando proceso de finalización para reparación ID: %s",
             self.id,
@@ -1668,7 +1725,6 @@ class Reparaciones(models.Model):
 
         # ====== OPERACIONES NO CRÍTICAS ======
         self._generar_reporte_qr()
-        self._enviar_notificaciones()
 
         # ====== CAMBIO DE ESTADO (CORRECCIÓN CLAVE) ======
         _logger.info(
@@ -1691,13 +1747,20 @@ class Reparaciones(models.Model):
             self.id,
         )
 
+        # Registrar notificaciones de finalización con la reparación ya marcada.
+        # El técnico puede perder acceso por sus reglas al cambiar el estado.
+        self_sudo._enviar_notificaciones()
+
         # ====== CREAR SIGUIENTE REPARACIÓN ======
         try:
             _logger.info(
                 "[action_finalizar_reparacion] Creando siguiente reparación para ID: %s",
                 self.id,
             )
-            self_sudo._create_next_reparacion()
+            # Un fallo de autoasignación no debe dejar la próxima máquina
+            # modificada parcialmente ni revertir la reparación finalizada.
+            with self.env.cr.savepoint():
+                self_sudo._create_next_reparacion()
             _logger.info(
                 "[action_finalizar_reparacion] Siguiente reparación creada exitosamente para ID: %s",
                 self.id,
@@ -2107,22 +2170,43 @@ class Reparaciones(models.Model):
 
 
     def _enviar_notificaciones(self):
-        """Envía todas las notificaciones de finalización (operación no crítica)"""
-        
-        try:
-            _logger.info(f"Enviando mensaje a la asesora para reparación ID: {self.id}")
-            self.enviar_mensaje_finalizacion_asesora()
-            _logger.info(f"Mensaje enviado exitosamente a la asesora")
-        except Exception as e:
-            _logger.error(f"Error enviando mensaje a la asesora para reparación ID {self.id}: {e}")
-        
-        try:
-            _logger.info(f"Enviando correo de finalización para reparación ID: {self.id}")
-            template_id = self.env.ref('sat.email_template_finalizacion_reparacion')
-            template_id.send_mail(self.id, force_send=True)
-            _logger.info(f"Correo de finalización enviado exitosamente")
-        except Exception as e:
-            _logger.error(f"Error enviando correo de finalización para reparación ID {self.id}: {e}")
+        """Enviar notificaciones de finalización solo si Odoo confirma el registro."""
+        self.ensure_one()
+        registry = self.env.registry
+        uid = self.env.uid
+        contexto = dict(self.env.context)
+        reparacion_id = self.id
+        maquina_id = self.maquina_id.id
+        responsable_id = self.responsable_id.id
+
+        def notificar_confirmado():
+            try:
+                with registry.cursor() as cr:
+                    env = api.Environment(cr, uid, contexto)
+                    # Operación interna iniciada por la finalización autorizada.
+                    rec = env['reparaciones.reparaciones'].sudo().browse(reparacion_id).exists()
+                    if (not rec or rec.maquina_id.id != maquina_id
+                            or rec.responsable_id.id != responsable_id
+                            or rec.estado_id != 'finalizado'
+                            or not rec.fecha_finalizacion):
+                        return
+                    try:
+                        with cr.savepoint():
+                            rec.enviar_mensaje_finalizacion_asesora()
+                    except Exception:
+                        _logger.exception('[REPARACION] Error notificando a asesora: %s', reparacion_id)
+                    try:
+                        with cr.savepoint():
+                            env.ref('sat.email_template_finalizacion_reparacion').sudo().send_mail(
+                                rec.id, force_send=False,
+                            )
+                    except Exception:
+                        _logger.exception('[REPARACION] Error encolando correo de finalización: %s', reparacion_id)
+            except Exception:
+                _logger.exception('[REPARACION] Error de notificación postcommit: %s', reparacion_id)
+
+        self.env.cr.postcommit.add(notificar_confirmado)
+
 
     def imprimir_reporte_qr(self):
         self.ensure_one()
