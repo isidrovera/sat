@@ -10,57 +10,31 @@
             <field name="arch" type="xml">
                 <form string="Gestión de Tickets" class="o_mobile_ticket_form sat_ticket_form">
                     <header class="sat_ticket_header">
-                        <field name="estado" widget="statusbar" options="{'clickable': False}"/>
-                        <button name="action_regenerar_informe" type="object" string="Generar informe" class="btn-primary" invisible="estado == 'finalizado' or conformidad_registrada"/>
-                        <button name="action_limpiar_informe" type="object" string="Limpiar informe" class="btn-secondary" invisible="estado == 'finalizado' or conformidad_registrada or not (informe_generado or informe_id)" confirm="Se eliminará el texto visible del informe. Si existe un respaldo de generación, se conservará. ¿Continuar?"/>
-                        <button name="action_en_ruta" string="🚗 En Ruta" type="object" class="btn-primary" invisible="not requiere_control_externo or estado != 'proceso'" confirm="¿Confirmar que está en ruta hacia el cliente?" groups="base.group_system"/>
-                        <button name="action_en_sitio" string="📍 Llegué al sitio" type="object" class="btn-primary" invisible="not requiere_control_externo or estado not in ('proceso', 'en_ruta')" confirm="¿Confirmar llegada al sitio del cliente?" groups="base.group_system"/>
-                        <button name="action_en_revision" string="🔧 Iniciar Revisión" type="object" class="btn-warning" invisible="not requiere_control_externo or estado != 'en_sitio'" groups="base.group_system"/>
-                        <button name="action_en_revision" string="🔧 Iniciar Revisión" type="object" class="btn-warning" invisible="requiere_control_externo or estado != 'proceso'"/>
-                        <button string="Cerrar" name="action_finalizar" type="object" class="btn btn-info" icon="fa-wrench" invisible="estado not in ['proceso', 'en_ruta', 'en_sitio', 'en_revision']"/>
-                        <button name="action_cargar_contadores" type="object" string="🔄 Cargar Contadores" class="btn-primary" icon="fa-download" options="{'no_required_fields_validation': true}" confirm="¿Está seguro de que desea cargar los contadores desde el equipo?" help="Carga automáticamente los contadores desde el equipo"/>
-                        <button class="oe_highlight" name="action_asignar_ticket" type="object" icon="fa-paper-plane" string="Asignar Ticket" invisible="estado != 'nuevo'" groups="base.group_system"/>
-                        <button name="action_crear_evaluacion" string="Generar Evaluación" type="object" icon="fa-check-circle" groups="base.group_system"/>
-                        <button string="Proceso" name="action_proceso" type="object" class="oe_highlight" groups="base.group_system"/>
-                        <button string="Nuevo" name="action_nuevo" type="object" class="oe_highlight" groups="base.group_system" options="{'no_required_fields_validation': true}"/>
-                        <button
-                                    name="action_completar_evaluaciones_manualmente"
-                                    type="object"
-                                    string="Completar componentes y accesorios"
-                                    icon="fa-refresh"
-                                    class="btn-secondary"
-                                    confirm="¿Desea crear los componentes y accesorios faltantes? No se modificarán las evaluaciones existentes."
-                                />
-                                                        <button name="action_enviar_informe_administracion" type="object" string="📤 Enviar Informe a Administración" class="btn-primary" confirm="¿Enviar el informe técnico al área de administración para decisión?"/>
-                        <button name="action_verificar_configuracion_sms"
-        string="Revisar SMS"
-        type="object"
-        icon="fa-cog"
-        groups="base.group_system"/>
+                        <!-- La barra manual usa el método seguro del modelo; solo jefes SAT. -->
+                        <field name="estado" invisible="1" groups="sat.sat_jefes_group_user"/>
+                        <field name="estado_manual" widget="statusbar"
+                               options="{'clickable': True}"
+                               statusbar_visible="nuevo,proceso,en_ruta,en_sitio,en_revision"
+                               readonly="estado == 'finalizado'"
+                               groups="sat.sat_jefes_group_user"/>
+                        <field name="estado" widget="statusbar"
+                               options="{'clickable': False}" readonly="1"
+                               statusbar_visible="nuevo,proceso,en_ruta,en_sitio,en_revision,finalizado"
+                               groups="!sat.sat_jefes_group_user"/>
 
-<button name="action_probar_sms"
-        string="SMS al técnico"
-        type="object"
-        icon="fa-comment"
-        groups="base.group_system"
-        confirm="Se enviará un SMS real al técnico responsable. ¿Continuar?"/>
-
-<button name="action_probar_sms_conformidad"
-        string="SMS al visto bueno"
-        type="object"
-        icon="fa-check-circle"
-        groups="base.group_system"
-        confirm="Se enviará un SMS real a la persona que dio el visto bueno. ¿Continuar?"/>
-
-<button name="action_probar_sms_usuario"
-        string="SMS a usuario"
-        type="object"
-        icon="fa-user"
-        groups="base.group_system"
-        confirm="Se enviará un SMS real al usuario seleccionado para pruebas. ¿Continuar?"/>
-
-
-                        <button name="action_crear_pedido_manual" type="object" string="Crear Pedido Manual" class="btn-primary"/>
+                        <!-- Acciones operativas principales; el GPS conserva su flujo automático. -->
+                        <button name="action_asignar_ticket" type="object" string="Asignar ticket"
+                                class="oe_highlight" icon="fa-paper-plane"
+                                groups="base.group_system" invisible="estado != 'nuevo'"/>
+                        <button name="action_en_revision" type="object" string="Iniciar revisión"
+                                class="oe_highlight" icon="fa-wrench"
+                                invisible="requiere_control_externo or estado != 'proceso'"/>
+                        <button name="action_finalizar" type="object" string="Finalizar ticket"
+                                class="oe_highlight" icon="fa-check"
+                                invisible="estado != 'en_revision' and (requiere_control_externo or estado != 'proceso')"/>
+                        <button name="action_crear_evaluacion" type="object" string="Generar evaluación"
+                                class="btn-secondary" icon="fa-check-circle"
+                                groups="base.group_system" invisible="estado != 'finalizado'"/>
                     </header>
                     <sheet>
                         <field name="requiere_control_externo" invisible="1"/>
@@ -69,23 +43,23 @@
                         <field name="conformidad_registrada" invisible="1"/>
                         <field name="name" widget="mobile_layout" class="o_mobile_ticket_anchor" invisible="0" nolabel="1"/>
                         <div name="button_box" class="oe_button_box sat_ticket_button_box">
-                            <button class="oe_stat_button" type="object" name="get_pedidos" icon="fa-cart-plus">
+                            <button class="oe_stat_button" type="object" name="get_pedidos" icon="fa-cart-plus" invisible="pedidos_count == 0">
                                 <field string="Pedidos" name="pedidos_count" widget="statinfo"/>
                             </button>
-                            <button class="oe_stat_button" type="object" name="get_repuestos_ticket" icon="fa-cogs">
+                            <button class="oe_stat_button" type="object" name="get_repuestos_ticket" icon="fa-cogs" invisible="repuestos_count_ticket == 0">
                                 <field string="Repuestos" name="repuestos_count_ticket" widget="statinfo"/>
                             </button>
-                            <button class="oe_stat_button" type="object" name="action_ver_componentes_ticket" icon="fa-wrench">
+                            <button class="oe_stat_button" type="object" name="action_ver_componentes_ticket" icon="fa-wrench" invisible="ticket_componente_eval_count == 0">
                                 <field string="Componentes" name="ticket_componente_eval_count" widget="statinfo"/>
                             </button>
-                            <button class="oe_stat_button" type="object" name="action_ver_accesorios_ticket" icon="fa-puzzle-piece">
+                            <button class="oe_stat_button" type="object" name="action_ver_accesorios_ticket" icon="fa-puzzle-piece" invisible="ticket_accesorio_eval_count == 0">
                                 <field string="Accesorios" name="ticket_accesorio_eval_count" widget="statinfo"/>
                             </button>
-                            <button class="oe_stat_button" type="object" name="action_ver_pedidos_ticket" icon="fa-shopping-cart">
+                            <button class="oe_stat_button" type="object" name="action_ver_pedidos_ticket" icon="fa-shopping-cart" invisible="ticket_pedido_count == 0">
                                 <field string="Pedidos Rep." name="ticket_pedido_count" widget="statinfo"/>
                             </button>
                             <!-- NUEVO — pedido origen como stat button simple -->
-                            <button class="oe_stat_button" icon="fa-link" invisible="not pedido_origen_id" type="object" name="action_ver_pedidos_ticket">
+                            <button class="oe_stat_button" icon="fa-link" invisible="not pedido_origen_id" type="object" name="action_ver_pedido_origen">
                                 <div class="o_stat_info">
                                     <span class="o_stat_text">Pedido Origen</span>
                                     <span class="o_stat_value">
@@ -104,15 +78,6 @@
                             </strong>.
                             Al cerrarlo se registrará el historial de durabilidad
                             con los contómetros reales de la instalación.
-                        </div>
-                        <div class="alert alert-info sat_ticket_alert sat_ticket_alert_info" invisible="estado != 'proceso' or mostrar_boton_contadores == True">
-                            <strong>ℹ️ Información:</strong> Los contadores se pueden
-                            cargar automáticamente cuando el ticket esté en proceso
-                            y existan lecturas disponibles.
-                        </div>
-                        <div class="alert alert-success sat_ticket_alert sat_ticket_alert_success" invisible="mostrar_boton_contadores == False">
-                            <strong>✅ Disponible:</strong>
-                            Se encontraron contadores para cargar automáticamente.
                         </div>
                         <!-- IDENTIDAD PRINCIPAL DEL TICKET -->
                         <div class="oe_title"><div class="sat_ticket_identity">
@@ -177,9 +142,15 @@
                                 <field name="marca_id_r"/>
                                 <field name="product_alquiler" readonly="1"/>
                                 <field name="serie_id_r"/>
-                                <field name="contometrok_id"/>
-                                <field name="contometroc_id" invisible="tipo_id != 'color'" readonly="estado == 'finalizado'"/>
-                                <field name="contometros_id"/>
+                                <field name="contometrok_id" readonly="estado == 'finalizado' or conformidad_registrada"/>
+                                <field name="contometroc_id" invisible="tipo_id != 'color'" readonly="estado == 'finalizado' or conformidad_registrada"/>
+                                <field name="contometros_id" readonly="estado == 'finalizado' or conformidad_registrada"/>
+                                <button name="action_cargar_contadores" type="object" string="Cargar contadores"
+                                        class="btn-secondary" icon="fa-download" colspan="2"
+                                        invisible="not mostrar_boton_contadores or estado not in ('proceso', 'en_sitio', 'en_revision') or conformidad_registrada"
+                                        options="{'no_required_fields_validation': true}"
+                                        confirm="¿Está seguro de que desea cargar los contadores desde el equipo?"
+                                        help="Carga automáticamente los contadores desde el equipo"/>
                                 <field name="pedido_especial" invisible="estado == 'finalizado'" widget="boolean_toggle"/>
                                 <field name="total_copias_id" invisible="1"/>
                                 <field name="tipo_id" invisible="1"/>
@@ -202,7 +173,6 @@
                             </group>
                         </group>
                         <notebook class="sat_ticket_notebook">
-                           
                             <page string="Problema reportado" class="sat_ticket_page">
                                 <group>
                                     <group>
@@ -214,19 +184,116 @@
                                         <field name="problem_photo" widget="image" readonly="estado == 'proceso' or estado == 'finalizado'"/>
                                     </group>
                                 </group>
-                                 <group string="Pruebas SMS"
-                                    groups="base.group_system">
-
-                                    <field name="sms_prueba_usuario_id"
-                                        options="{'no_create': True}"
-                                        placeholder="Seleccione un usuario para la prueba"/>
-
-                                    <field name="sms_prueba_mensaje"
-                                        placeholder="Opcional: escriba el texto del SMS. Si está vacío, se enviará un mensaje de prueba con el número del ticket."/>
-
-                                </group>
+                                 
                             </page>
+                            <page string="Componentes" name="componentes_dinamicos" class="sat_ticket_page">
+                                <div class="mb-3" invisible="estado == 'finalizado' or conformidad_registrada or not product_alquiler">
+                                    <button name="action_completar_evaluaciones_manualmente" type="object"
+                                            string="Completar componentes y accesorios" icon="fa-refresh"
+                                            class="btn-secondary"
+                                            confirm="¿Desea crear los componentes y accesorios faltantes? No se modificarán las evaluaciones existentes."/>
+                                </div>
+    <div class="sat_ticket_eval_intro"><i class="fa fa-cogs"/><div><strong>Evaluación de componentes</strong><span>Registre el estado y las observaciones de cada componente revisado.</span></div></div>
+    <field name="ticket_componente_eval_ids" readonly="estado == 'finalizado' or conformidad_registrada" context="{'default_ticket_id': id}" mode="kanban">
+        <kanban class="o_componente_eval_kanban sat_ticket_eval_kanban" records_draggable="0">
+            <field name="componente_tipo_id"/>
+            <field name="color_id"/>
+            <field name="estado_id"/>
+            <field name="observaciones"/>
+            <templates>
+                <t t-name="card">
+                    <div class="o_componente_card" t-attf-class="#{!record.estado_id.raw_value ? 'o_card_danger' : (record.estado_id.raw_value and record.estado_id.value.includes('cambio') ? 'o_card_warning' : 'o_card_success')}">
+
+                        <div class="o_card_header">
+                            <div class="o_card_title">
+                                <field name="componente_tipo_id" readonly="1"/>
+                            </div>
+                            <div class="o_card_subtitle">
+                                <field name="color_id" readonly="1"/>
+                            </div>
+                            <a type="delete" class="o_card_delete" title="Eliminar">✕</a>
+                        </div>
+
+                        <div class="o_card_field o_card_field_estado">
+                            <span class="o_card_field_label">ESTADO *</span>
+                            <field name="estado_id" widget="chip_select" required="1" options="{'filter_by_field': 'componente_tipo_id', 'filter_relation': 'componente_tipo_ids', 'shorten_labels': true}"/>
+                        </div>
+
+                        <div class="o_card_field">
+                            <span class="o_card_field_label">OBSERVACIONES</span>
+                            <field name="observaciones" placeholder="Toca para escribir..."/>
+                        </div>
+                    </div>
+                </t>
+            </templates>
+        </kanban>
+        <list editable="bottom" decoration-danger="not estado_id" decoration-warning="estado_id and estado_id.code == 'requiere_cambio'">
+            <field name="componente_tipo_id" required="1"/>
+            <field name="color_id" optional="show"/>
+            <field name="estado_id" required="1"/>
+            <field name="observaciones" optional="show"/>
+        </list>
+    </field>
+</page>
+                            <page string="Accesorios" name="accesorios_dinamicos" class="sat_ticket_page">
+    <div class="sat_ticket_eval_intro sat_ticket_eval_intro_success"><i class="fa fa-puzzle-piece"/><div><strong>Evaluación de accesorios</strong><span>Valide el estado de los accesorios instalados en el equipo.</span></div></div>
+    <field name="ticket_accesorio_eval_ids" readonly="estado == 'finalizado' or conformidad_registrada" context="{'default_ticket_id': id}" mode="kanban">
+
+        <kanban class="o_accesorio_eval_kanban sat_ticket_eval_kanban" records_draggable="0">
+            <field name="tipo_id"/>
+            <field name="estado_id"/>
+            <field name="observaciones"/>
+
+            <templates>
+                <t t-name="card">
+                    <div class="o_componente_card" t-attf-class="#{!record.estado_id.raw_value ? 'o_card_danger' : 'o_card_success'}">
+
+                        <div class="o_card_header">
+                            <div class="o_card_title">
+                                <field name="tipo_id" readonly="1"/>
+                            </div>
+
+                            <a type="delete" class="o_card_delete" title="Eliminar">✕</a>
+                        </div>
+
+                        <div class="o_card_field o_card_field_estado">
+                            <span class="o_card_field_label">ESTADO *</span>
+                            <field name="estado_id" widget="chip_select" required="1" options="{                                        'shorten_labels': false                                    }"/>
+                        </div>
+
+                        <div class="o_card_field o_card_field_observaciones">
+                            <span class="o_card_field_label">OBSERVACIONES</span>
+                            <field name="observaciones" placeholder="Toca para escribir..."/>
+                        </div>
+
+                    </div>
+                </t>
+            </templates>
+        </kanban>
+
+        <!--<list editable="bottom"
+              decoration-danger="not estado_id">
+            <field name="tipo_id" required="1"/>
+            <field name="estado_id" required="1"/>
+            <field name="observaciones" optional="show"/>
+        </list>-->
+
+    </field>
+</page>
                             <page string="Informe técnico" class="sat_ticket_page">
+                                <div class="d-flex flex-wrap gap-2 mb-3">
+                                    <button name="action_regenerar_informe" type="object" string="Generar informe"
+                                            class="btn-primary" icon="fa-file-text-o"
+                                            invisible="estado not in ('proceso', 'en_sitio', 'en_revision') or conformidad_registrada"/>
+                                    <button name="action_limpiar_informe" type="object" string="Limpiar informe"
+                                            class="btn-secondary" icon="fa-eraser"
+                                            invisible="estado == 'finalizado' or conformidad_registrada or not (informe_generado or informe_id)"
+                                            confirm="Se eliminará el texto visible del informe. Si existe un respaldo de generación, se conservará. ¿Continuar?"/>
+                                    <button name="action_enviar_informe_administracion" type="object"
+                                            string="Enviar a Administración" class="btn-secondary" icon="fa-paper-plane"
+                                            invisible="estado not in ('proceso', 'en_sitio', 'en_revision', 'finalizado') or not product_alquiler or not contometrok_id or not informe_id"
+                                            confirm="¿Enviar el informe técnico al área de administración para decisión?"/>
+                                </div>
                                 <div class="mb-3" invisible="not informe_generado">
                                     <span class="badge rounded-pill" style="background-color: #198754; color: #fff;" invisible="not informe_generado_por_ia">Generado</span>
                                     <span class="badge rounded-pill" style="background-color: #0d6efd; color: #fff;" invisible="informe_generado_por_ia">Generado</span>
@@ -315,96 +382,13 @@
     </group>
 
 </page>
-<page string="Componentes" name="componentes_dinamicos" class="sat_ticket_page">
-    <div class="sat_ticket_eval_intro"><i class="fa fa-cogs"/><div><strong>Evaluación de componentes</strong><span>Registre el estado y las observaciones de cada componente revisado.</span></div></div>
-    <field name="ticket_componente_eval_ids" readonly="estado == 'finalizado'" context="{'default_ticket_id': id}" mode="kanban">
-        <kanban class="o_componente_eval_kanban sat_ticket_eval_kanban" records_draggable="0">
-            <field name="componente_tipo_id"/>
-            <field name="color_id"/>
-            <field name="estado_id"/>
-            <field name="observaciones"/>
-            <templates>
-                <t t-name="card">
-                    <div class="o_componente_card" t-attf-class="#{!record.estado_id.raw_value ? 'o_card_danger' : (record.estado_id.raw_value and record.estado_id.value.includes('cambio') ? 'o_card_warning' : 'o_card_success')}">
-
-                        <div class="o_card_header">
-                            <div class="o_card_title">
-                                <field name="componente_tipo_id" readonly="1"/>
-                            </div>
-                            <div class="o_card_subtitle">
-                                <field name="color_id" readonly="1"/>
-                            </div>
-                            <a type="delete" class="o_card_delete" title="Eliminar">✕</a>
-                        </div>
-
-                        <div class="o_card_field o_card_field_estado">
-                            <span class="o_card_field_label">ESTADO *</span>
-                            <field name="estado_id" widget="chip_select" required="1" options="{'filter_by_field': 'componente_tipo_id', 'filter_relation': 'componente_tipo_ids', 'shorten_labels': true}"/>
-                        </div>
-
-                        <div class="o_card_field">
-                            <span class="o_card_field_label">OBSERVACIONES</span>
-                            <field name="observaciones" placeholder="Toca para escribir..."/>
-                        </div>
-                    </div>
-                </t>
-            </templates>
-        </kanban>
-        <list editable="bottom" decoration-danger="not estado_id" decoration-warning="estado_id and estado_id.code == 'requiere_cambio'">
-            <field name="componente_tipo_id" required="1"/>
-            <field name="color_id" optional="show"/>
-            <field name="estado_id" required="1"/>
-            <field name="observaciones" optional="show"/>
-        </list>
-    </field>
-</page>
-
-<page string="Accesorios" name="accesorios_dinamicos" class="sat_ticket_page">
-    <div class="sat_ticket_eval_intro sat_ticket_eval_intro_success"><i class="fa fa-puzzle-piece"/><div><strong>Evaluación de accesorios</strong><span>Valide el estado de los accesorios instalados en el equipo.</span></div></div>
-    <field name="ticket_accesorio_eval_ids" readonly="estado == 'finalizado'" context="{'default_ticket_id': id}" mode="kanban">
-
-        <kanban class="o_accesorio_eval_kanban sat_ticket_eval_kanban" records_draggable="0">
-            <field name="tipo_id"/>
-            <field name="estado_id"/>
-            <field name="observaciones"/>
-
-            <templates>
-                <t t-name="card">
-                    <div class="o_componente_card" t-attf-class="#{!record.estado_id.raw_value ? 'o_card_danger' : 'o_card_success'}">
-
-                        <div class="o_card_header">
-                            <div class="o_card_title">
-                                <field name="tipo_id" readonly="1"/>
-                            </div>
-
-                            <a type="delete" class="o_card_delete" title="Eliminar">✕</a>
-                        </div>
-
-                        <div class="o_card_field o_card_field_estado">
-                            <span class="o_card_field_label">ESTADO *</span>
-                            <field name="estado_id" widget="chip_select" required="1" options="{                                        'shorten_labels': false                                    }"/>
-                        </div>
-
-                        <div class="o_card_field o_card_field_observaciones">
-                            <span class="o_card_field_label">OBSERVACIONES</span>
-                            <field name="observaciones" placeholder="Toca para escribir..."/>
-                        </div>
-
-                    </div>
-                </t>
-            </templates>
-        </kanban>
-
-        <!--<list editable="bottom"
-              decoration-danger="not estado_id">
-            <field name="tipo_id" required="1"/>
-            <field name="estado_id" required="1"/>
-            <field name="observaciones" optional="show"/>
-        </list>-->
-
-    </field>
-</page>
-                            <page string="Pedidos de repuestos" class="sat_ticket_page" name="pedidos_repuestos" invisible="ticket_pedido_count == 0">
+                            <page string="Pedidos de repuestos" class="sat_ticket_page" name="pedidos_repuestos"
+                                  invisible="ticket_pedido_count == 0 and (estado not in ('proceso', 'en_sitio', 'en_revision') or not product_alquiler or not responsable)">
+                                <div class="mb-3">
+                                    <button name="action_crear_pedido_manual" type="object" string="Crear pedido manual"
+                                            icon="fa-cart-plus" class="btn-secondary"
+                                            invisible="estado not in ('proceso', 'en_sitio', 'en_revision') or not product_alquiler or not responsable"/>
+                                </div>
                                 <field name="ticket_pedido_ids" readonly="1">
                                     <list decoration-success="estado == 'instalado'" decoration-info="estado in ('stock_en_revision','stock_completo','en_camino','entregado')" decoration-warning="estado in ('borrador','esperando_gerencia','informe_solicitado','informe_recibido')" decoration-danger="estado in ('rechazado','cancelado')">
                                         <field name="name"/>
@@ -417,7 +401,6 @@
                                     </list>
                                 </field>
                             </page>
-                           
                             <page string="Ubicación" name="ubicacion_ticket_page" class="sat_ticket_page" invisible="not requiere_control_externo">
                                 <group invisible="not equipo_tiene_coordenadas">
                                     <group string="Dirección del equipo">
@@ -437,7 +420,7 @@
                                 </group>
                                 <div class="d-flex gap-2 mb-3" invisible="not equipo_tiene_coordenadas">
                                     <button name="action_abrir_mapa_equipo" string="🗺️ Ver en Google Maps" type="object" class="btn-info"/>
-                                    <button name="action_navegar_a_equipo" string="🧭 Navegar al equipo" type="object" class="btn-success"/>
+                                    <button name="action_navegar_a_equipo" string="Navegar al equipo" type="object" class="btn-success" invisible="estado == 'finalizado'"/>
                                 </div>
                                 <div class="alert alert-warning" invisible="equipo_tiene_coordenadas">
                                     <strong>Sin ubicación:</strong>
@@ -447,8 +430,8 @@
                             <page string="Tiempos y GPS" name="tracking_gps_page" class="sat_ticket_page">
                                 <group>
                                     <group string="Tiempos registrados">
-                                        <button name="action_crear_geocerca_manual" string="📡 Crear / Recrear Geocerca" type="object" class="btn-primary" invisible="not requiere_control_externo"/>
-                                        <button name="action_crear_vincular_visita_gps" string="Crear / Vincular visita GPS" type="object" icon="fa-map-marker" class="btn-secondary" groups="base.group_system" invisible="not requiere_control_externo"/>
+                                        <button name="action_crear_geocerca_manual" string="Crear / recrear geocerca" type="object" class="btn-secondary" icon="fa-map-marker" invisible="not requiere_control_externo or not equipo_tiene_coordenadas or not responsable or estado not in ('nuevo', 'proceso', 'en_ruta')"/>
+                                        <button name="action_crear_vincular_visita_gps" string="Crear / vincular visita GPS" type="object" icon="fa-link" class="btn-secondary" groups="base.group_system" invisible="not requiere_control_externo or gps_visita_id or not equipo_tiene_coordenadas or not responsable or not partner_id or not agenda or estado == 'finalizado'"/>
                                         <field name="gps_visita_id" readonly="1" options="{'no_create': True}" invisible="not requiere_control_externo"/>
                                         <field name="fecha_asignacion"/>
                                         <field name="fecha_en_ruta" invisible="not requiere_control_externo"/>
@@ -480,6 +463,33 @@
                                     <field name="traccar_geofence_id" readonly="1"/>
                                 </group>
                             </page>
+                            <page string="Diagnóstico SMS" name="diagnostico_sms" class="sat_ticket_page" groups="base.group_system">
+                                <group>
+                                    <group string="Configuración">
+                                        <button name="action_verificar_configuracion_sms" string="Revisar SMS"
+                                                type="object" icon="fa-cog" class="btn-secondary"/>
+                                    </group>
+                                    <group string="Pruebas de destinatario">
+                                        <button name="action_probar_sms" string="SMS al técnico" type="object"
+                                                icon="fa-comment" class="btn-secondary" invisible="not responsable"
+                                                confirm="Se enviará un SMS real al técnico responsable. ¿Continuar?"/>
+                                        <button name="action_probar_sms_conformidad" string="SMS al visto bueno"
+                                                type="object" icon="fa-check-circle" class="btn-secondary"
+                                                invisible="not conformidad_registrada"
+                                                confirm="Se enviará un SMS real a la persona que dio el visto bueno. ¿Continuar?"/>
+                                    </group>
+                                </group>
+                                <group string="Prueba personalizada">
+                                    <field name="sms_prueba_usuario_id" options="{'no_create': True}"
+                                           placeholder="Seleccione un usuario para la prueba"/>
+                                    <field name="sms_prueba_mensaje"
+                                           placeholder="Opcional: escriba el texto del SMS. Si está vacío, se enviará un mensaje de prueba con el número del ticket."/>
+                                    <button name="action_probar_sms_usuario" string="SMS a usuario" type="object"
+                                            icon="fa-user" class="btn-secondary"
+                                            invisible="not sms_prueba_usuario_id"
+                                            confirm="Se enviará un SMS real al usuario seleccionado para pruebas. ¿Continuar?"/>
+                                </group>
+                            </page>
                         </notebook>
                     </sheet>
                     <chatter/>
@@ -506,7 +516,7 @@
                     <field name="agenda" widget="remaining_days"/>
                     <field name="asistencia_id" widget="badge" optional="hide"/>
                     <field name="responsable" widget="many2one_avatar"/>
-                    <button string=" " name="action_nuevo" type="object" class="oe_highlight" icon="fa-exchange"/>
+
                     <field name="estado" widget="badge" decoration-success="estado == 'finalizado'" decoration-warning="estado == 'proceso'"/>
                 </list>
             </field>

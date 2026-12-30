@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from odoo import _, models, fields, api, exceptions
 from dateutil.relativedelta import relativedelta
-from odoo.exceptions import ValidationError, UserError
+from odoo.exceptions import AccessError, ValidationError, UserError
 from odoo.http import request
 from datetime import datetime, timedelta
 from pytz import timezone, UTC
@@ -238,6 +238,135 @@ class TicketAlquiler(models.Model):
         ('en_revision', 'En Revisión'),
         ('finalizado', 'Finalizado'),
     ], tracking=True, default='nuevo')
+
+    # Barra de estados manual: no sustituye al campo estado ni altera los
+    # writes automáticos de GPS. La autorización se valida también en servidor.
+    estado_manual = fields.Selection([
+        ('nuevo', 'Nuevo'),
+        ('proceso', 'Asignado'),
+        ('en_ruta', 'En Ruta'),
+        ('en_sitio', 'En Sitio'),
+        ('en_revision', 'En Revisión'),
+        ('finalizado', 'Finalizado'),
+    ], string='Estado', compute='_compute_estado_manual',
+        inverse='_inverse_estado_manual', groups='sat.sat_jefes_group_user')
+
+    @api.depends('estado')
+    def _compute_estado_manual(self):
+        for ticket in self:
+            ticket.estado_manual = ticket.estado
+
+    def _inverse_estado_manual(self):
+        if not self.env.user.has_group('sat.sat_jefes_group_user'):
+            raise AccessError(_('Solo los jefes del SAT pueden cambiar manualmente el estado.'))
+        self.check_access('write')
+        cambios = [(ticket, ticket.estado_manual) for ticket in self]
+        for ticket, destino in cambios:
+            if destino and destino != ticket.estado:
+                ticket._aplicar_estado_manual_sat(destino)
+
+    def _aplicar_estado_manual_sat(self, destino):
+        self.ensure_one()
+        if not self.env.user.has_group('sat.sat_jefes_group_user'):
+            raise AccessError(_('Solo los jefes del SAT pueden cambiar manualmente el estado.'))
+        self.check_access('write')
+        anterior = self.estado
+        if destino == anterior:
+            return True
+        if destino == 'finalizado' or anterior == 'finalizado':
+            raise UserError(_('Use el proceso autorizado de finalización.'))
+        modalidad = self._get_modalidad_atencion()
+        permitidos = {
+            'nuevo': ('proceso',),
+            'proceso': ('nuevo', 'en_ruta', 'en_revision'),
+            'en_ruta': ('en_sitio',),
+            'en_sitio': ('en_revision',),
+            'en_revision': (),
+        }
+        if destino not in permitidos.get(anterior, ()):
+            raise UserError(_('Cambio de estado no permitido. Siga la secuencia de atención.'))
+        if destino in ('nuevo', 'proceso'):
+            participante = self._gps_participante_responsable()
+            if participante and participante.estado != 'programada':
+                raise UserError(_('La visita ya se inició; no se puede volver a Nuevo o Asignado.'))
+            if destino == 'proceso':
+                if not self.responsable:
+                    raise UserError(_('Seleccione un técnico responsable.'))
+                self.action_proceso()
+            else:
+                self.action_nuevo()
+
+        elif modalidad in ('taller', 'remoto'):
+            if anterior != 'proceso' or destino != 'en_revision':
+                raise UserError(_('Un servicio de taller o remoto debe iniciar revisión desde Asignado.'))
+            # No registrar una llegada física ficticia para servicios sin GPS.
+            self.write({'estado': 'en_revision'})
+
+        elif modalidad == 'cliente':
+            if anterior == 'proceso' and destino == 'en_revision':
+                raise UserError(_('Registre primero la ruta y la llegada a la sede.'))
+            if not self.gps_visita_id:
+                self._gps_vincular_visita_si_corresponde()
+                self.invalidate_recordset(['gps_visita_id'])
+            visita = self.gps_visita_id
+            if not visita:
+                raise UserError(_('Vincule una visita física. Revise cliente, técnico, agenda y coordenadas.'))
+            self._gps_asegurar_responsable_participante()
+            participante = self._gps_participante_responsable()
+            if not participante:
+                raise UserError(_('El responsable no está vinculado a la visita.'))
+            principal = participante.tecnico_id == visita.tecnico_id
+            ahora = fields.Datetime.now()
+            referencia = 'odoo-user:%s' % self.env.uid
+
+            if destino == 'en_ruta':
+                if participante.estado == 'programada':
+                    if principal:
+                        visita.action_iniciar_ruta()
+                    else:
+                        participante.registrar_inicio_ruta(ahora, 'manual', referencia)
+                if self.estado != destino:
+                    self.action_en_ruta()
+
+            elif destino == 'en_sitio':
+                nueva_llegada = not participante.fecha_llegada
+                if nueva_llegada:
+                    if principal:
+                        visita.registrar_llegada_verificada(ahora, referencia, 'manual')
+                    else:
+                        participante.registrar_llegada(ahora, 'manual', referencia)
+                participante = self._gps_participante_responsable()
+                if participante.estado != 'en_sitio' or participante.fecha_salida:
+                    raise UserError(_('El técnico no tiene presencia física activa.'))
+                if self.estado != destino:
+                    self.action_en_sitio(notificar=False)
+                grupo = visita.ticket_ids.filtered(
+                    lambda t: t.responsable == self.responsable and t.estado == 'en_sitio'
+                )
+                for ticket in grupo:
+                    ticket._cancelar_tokens_retiro_pendientes()
+                # La llegada se registra una sola vez, independientemente
+                # del número de tickets atendidos por el mismo participante.
+                if nueva_llegada and grupo:
+                    try:
+                        grupo[0].notificar_en_sitio(tickets_grupo=grupo, ubicacion_actual=None)
+                    except Exception:
+                        _logger.exception('[SAT-MANUAL] Error notificando llegada visita=%s', visita.id)
+
+            elif destino == 'en_revision':
+                self.action_en_revision()
+
+        else:
+            raise UserError(_('Indique el equipo y el tipo de servicio.'))
+
+        if self.estado != destino:
+            raise UserError(_('No se pudo completar la transición manual. Revise la visita y el participante.'))
+        self.message_post(body=_(
+            'Cambio manual de estado autorizado por %s: %s → %s.'
+        ) % (self.env.user.name, anterior, destino))
+        _logger.info('[SAT-MANUAL] ticket=%s usuario=%s anterior=%s destino=%s',
+                     self.id, self.env.uid, anterior, destino)
+        return True
 
     product_alquiler = fields.Many2one('alquiler', string='Modelo', tracking=True)
 
