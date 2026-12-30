@@ -1058,7 +1058,7 @@ class EvaluacionPersonal(models.Model):
 
             tickets_servicio = len(tickets_periodo) if aplica_evaluaciones else 0
             clientes_atendidos = record._get_clientes_encuesta_bono(tickets_periodo)
-            minimo_evaluaciones = min(10, len(clientes_atendidos)) if aplica_evaluaciones else 0
+            minimo_evaluaciones = min(5, len(clientes_atendidos)) if aplica_evaluaciones else 0
             evaluaciones_respondidas = len(evaluaciones)
             evaluaciones_faltantes = max(
                 0,
