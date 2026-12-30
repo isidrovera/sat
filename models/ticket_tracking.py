@@ -13,9 +13,11 @@ import requests
 from datetime import timedelta, datetime, timezone
 
 from odoo import models, fields, api, _
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
 
 _logger = logging.getLogger(__name__)
+# Marcador privado: el contexto RPC no puede simular la identidad del objeto.
+_SAT_FECHA_REVISION_MANUAL = object()
 
 # Umbrales para confirmar salida física sin preguntar
 UMBRAL_MINUTOS_SITIO = 0    # sin permanencia mínima obligatoria
@@ -320,6 +322,160 @@ class TicketAlquilerTracking(models.Model):
                 rec._geocerca_crear()
         return records
 
+    # Datos de confirmación manual para recuperar eventos que el GPS no
+    # capturó. Son entradas temporales, solo visibles para jefes del SAT.
+    fecha_ruta_manual = fields.Datetime(
+        string='Inicio de ruta confirmado', copy=False,
+        groups='sat.sat_jefes_group_user',
+        help='Fecha y hora reales, solo si es necesario recuperar la ruta de un técnico de apoyo.',
+    )
+    fecha_llegada_manual = fields.Datetime(
+        string='Llegada física confirmada', copy=False,
+        groups='sat.sat_jefes_group_user',
+        help='Fecha y hora reales de llegada cuando no existe evento GPS. No se deduce de la agenda.',
+    )
+    fecha_revision_manual = fields.Datetime(
+        string='Inicio real de revisión', copy=False,
+        groups='sat.sat_jefes_group_user',
+        help='Fecha y hora reales de inicio de revisión para atenciones históricas.',
+    )
+
+    def web_save(self, vals, *args, **kwargs):
+        """Compatibilidad con formularios heredados que aún editan estado.
+
+        No intercepta write() automático, acciones de servidor ni crons.
+        """
+        valores = dict(vals)
+        if self and 'estado' in valores:
+            self.ensure_one()
+            destino = valores.pop('estado')
+            if destino != self.estado:
+                if not self.env.user.has_group('sat.sat_jefes_group_user'):
+                    raise AccessError(_('Solo los jefes del SAT pueden cambiar el estado desde el formulario.'))
+                if 'estado_manual' not in self._fields:
+                    raise UserError(_('Actualice el módulo SAT con la barra de estados manual.'))
+                if 'estado_manual' in valores and valores['estado_manual'] != destino:
+                    raise UserError(_('Se recibieron dos estados diferentes. Recargue el ticket.'))
+                valores['estado_manual'] = destino
+        return super().web_save(valores, *args, **kwargs)
+
+    def _sat_fecha_evento_manual(self, campo, etiqueta, permite_hoy=True):
+        self.ensure_one()
+        fecha = self[campo]
+        ahora = fields.Datetime.now()
+        desde, hasta = self._get_rango_hoy()
+        historico = bool(self.agenda and self.agenda < desde)
+        if not fecha:
+            if historico or not permite_hoy:
+                raise UserError(_('Indique la fecha y hora reales de %s en Tiempos y GPS > Confirmación manual (jefes), guarde y vuelva a seleccionar el estado.') % etiqueta)
+            fecha = ahora
+        fecha = fields.Datetime.to_datetime(fecha)
+        if fecha > ahora:
+            raise UserError(_('La fecha de %s no puede estar en el futuro.') % etiqueta)
+        return fecha
+
+    def _aplicar_estado_manual_sat(self, destino):
+        """Amplía la barra manual sin relajar las validaciones de write()."""
+        self.ensure_one()
+        if not self.env.user.has_group('sat.sat_jefes_group_user'):
+            raise AccessError(_('Solo los jefes del SAT pueden cambiar manualmente el estado.'))
+        self.check_access('write')
+        anterior = self.estado
+        if destino == anterior:
+            return True
+        if (destino not in ('en_sitio', 'en_revision')
+                or anterior not in ('proceso', 'en_ruta', 'en_sitio')
+                or self._get_modalidad_atencion() != 'cliente'):
+            return super()._aplicar_estado_manual_sat(destino)
+
+        # La selección manual de En revisión constituye una confirmación de
+        # presencia; si falta evidencia histórica se solicita su fecha real.
+        if not self.responsable:
+            raise UserError(_('Asigne un técnico responsable.'))
+        if not self.gps_visita_id:
+            self._gps_vincular_visita_si_corresponde()
+            self.invalidate_recordset(['gps_visita_id'])
+        visita = self.gps_visita_id
+        if not visita:
+            raise UserError(_('Vincule la visita física del ticket. Revise su cliente, agenda y coordenadas.'))
+        self._gps_asegurar_responsable_participante()
+        participante = self._gps_participante_responsable()
+        if not participante:
+            raise UserError(_('El técnico responsable no está vinculado a la visita.'))
+        if participante.fecha_salida or participante.estado in ('salida_pendiente', 'salida_confirmada', 'cancelada'):
+            raise UserError(_('La visita del responsable ya tiene salida o está cancelada. No se puede simular una nueva llegada.'))
+
+        referencia = 'odoo-user:%s' % self.env.uid
+        principal = participante.tecnico_id == visita.tecnico_id
+        nueva_llegada = not participante.fecha_llegada
+        if nueva_llegada:
+            fecha = self._sat_fecha_evento_manual('fecha_llegada_manual', _('llegada'))
+            if principal:
+                visita.registrar_llegada_verificada(fecha, referencia, 'manual')
+            else:
+                if participante.estado == 'programada':
+                    ruta = self._sat_fecha_evento_manual(
+                        'fecha_ruta_manual', _('inicio de ruta'), permite_hoy=False)
+                    if ruta > fecha:
+                        raise UserError(_('La ruta no puede comenzar después de la llegada.'))
+                    participante.registrar_inicio_ruta(ruta, 'manual', referencia)
+                participante.registrar_llegada(fecha, 'manual', referencia)
+
+        participante = self._gps_participante_responsable()
+        if (not participante or participante.estado != 'en_sitio'
+                or not participante.fecha_llegada or participante.fecha_salida):
+            raise UserError(_('No se pudo confirmar una llegada física activa del técnico responsable.'))
+
+        if self.estado in ('proceso', 'en_ruta'):
+            self.action_en_sitio(notificar=False)
+        if self.estado != 'en_sitio':
+            raise UserError(_('No se pudo sincronizar el ticket con la llegada manual.'))
+        # Recuperar la fecha cuando el ticket antiguo ya estaba En sitio pero
+        # no tenía fecha propia. La fuente válida es el participante.
+        if self.fecha_llegada != participante.fecha_llegada:
+            self.write({'fecha_llegada': participante.fecha_llegada})
+
+        grupo = visita.ticket_ids.filtered(
+            lambda t: t.requiere_control_externo and t.responsable == self.responsable
+            and t.estado == 'en_sitio')
+        for ticket in grupo:
+            ticket._cancelar_tokens_retiro_pendientes()
+
+        if destino == 'en_revision':
+            fecha_revision = self.fecha_inicio_revision or self._sat_fecha_evento_manual(
+                'fecha_revision_manual', _('inicio de revisión'))
+            if fecha_revision < participante.fecha_llegada:
+                raise UserError(_('El inicio de la revisión no puede ser anterior a la llegada.'))
+            if fecha_revision > fields.Datetime.now():
+                raise UserError(_('El inicio de revisión no puede estar en el futuro.'))
+            self.with_context(
+                _sat_revision_manual_marca=_SAT_FECHA_REVISION_MANUAL,
+                _sat_revision_manual_fecha=fecha_revision,
+            ).action_en_revision()
+
+        if self.estado != destino:
+            raise UserError(_('No se pudo completar el cambio manual.'))
+        # Solo se notifica una llegada nueva del día; no se envían falsos
+        # avisos de llegada actual por una regularización histórica. Si se
+        # eligió directamente En revisión, su único aviso es el de revisión.
+        desde, hasta = self._get_rango_hoy()
+        if (destino == 'en_sitio' and nueva_llegada and grupo
+                and desde <= participante.fecha_llegada <= hasta):
+            try:
+                grupo[0].notificar_en_sitio(tickets_grupo=grupo, ubicacion_actual=None)
+            except Exception:
+                _logger.exception('[SAT-MANUAL] Error notificando llegada visita=%s', visita.id)
+        limpiar = {'fecha_ruta_manual': False, 'fecha_llegada_manual': False}
+        if destino == 'en_revision':
+            limpiar['fecha_revision_manual'] = False
+        self.write(limpiar)
+        self.message_post(body=_(
+            'Cambio manual autorizado por %s: %s → %s. Llegada confirmada: %s.'
+        ) % (self.env.user.name, anterior, destino, fields.Datetime.to_string(participante.fecha_llegada)))
+        _logger.info('[SAT-MANUAL] ticket=%s usuario=%s anterior=%s destino=%s',
+                     self.id, self.env.uid, anterior, destino)
+        return True
+
     def write(self, vals):
         # Completar solo la fecha del estado que realmente se está registrando.
         # No reconstruir horarios anteriores con la hora actual.
@@ -376,7 +532,14 @@ class TicketAlquilerTracking(models.Model):
                         raise UserError(_('La revisión de taller o remota se inicia desde Asignado.'))
                     if not valores.get('responsable', rec.responsable.id):
                         raise UserError(_('Asigne un técnico responsable antes de iniciar la revisión.'))
-                valores[campo] = rec[campo] or ahora
+                fecha_revision = ahora
+                if (self.env.context.get('_sat_revision_manual_marca') is _SAT_FECHA_REVISION_MANUAL
+                        and self.env.user.has_group('sat.sat_jefes_group_user')):
+                    fecha_revision = fields.Datetime.to_datetime(
+                        self.env.context.get('_sat_revision_manual_fecha')) or ahora
+                    if fecha_revision > ahora or (modalidad == 'cliente' and fecha_revision < participante.fecha_llegada):
+                        raise UserError(_('La fecha manual de revisión no es compatible con la llegada.'))
+                valores[campo] = rec[campo] or fecha_revision
             elif campo and not valores.get(campo) and not rec[campo]:
                 valores[campo] = ahora
             if (valores.get('responsable') and not rec.fecha_asignacion
@@ -926,7 +1089,11 @@ class TicketAlquilerTracking(models.Model):
                 miembro._registrar_evento('Inicio de revisión de la visita física')
             procesados |= grupo
             try:
-                ticket.notificar_en_revision()
+                desde, hasta = ticket._get_rango_hoy()
+                fecha_manual = self.env.context.get('_sat_revision_manual_fecha') if (
+                    self.env.context.get('_sat_revision_manual_marca') is _SAT_FECHA_REVISION_MANUAL) else False
+                if not fecha_manual or desde <= fields.Datetime.to_datetime(fecha_manual) <= hasta:
+                    ticket.notificar_en_revision()
             except Exception:
                 _logger.exception('[TRACKING] Error notificando revisión visita=%s', ticket.gps_visita_id.id)
         return True
